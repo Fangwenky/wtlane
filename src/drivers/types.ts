@@ -25,6 +25,21 @@ export interface RedisResourceMeta extends ResourceMetadata {
   readonly db: number;
 }
 
+export interface DockerComposeResourceMeta extends ResourceMetadata {
+  readonly kind: "docker-compose";
+  readonly project_name: string;
+  readonly override_file?: string;
+  readonly compose_files?: string[];
+  readonly down_volumes?: boolean;
+}
+
+export type StateTemplateValue = string | Readonly<Record<string, string>>;
+export type StateTemplateVars = Readonly<Record<string, StateTemplateValue>>;
+
+export interface DriverTeardownResult {
+  readonly warnings?: readonly string[];
+}
+
 export interface DriverContext {
   readonly projectName: string;
   readonly workspaceId: string;
@@ -34,6 +49,10 @@ export interface DriverContext {
   readonly primaryWorktreePath: string;
   readonly repoCommonDir: string;
   readonly isPrimary: boolean;
+  /** Allocated host ports for this workspace (keyed by `[ports.services]` name). */
+  readonly ports?: Readonly<Record<string, number>>;
+  /** Explicit `[ports.services.<name>].env` bindings for child processes such as Docker Compose. */
+  readonly portEnvVars?: Readonly<Record<string, string>>;
   /** Base environment variables loaded from primary worktree `env.base_files`. */
   readonly baseVars: Readonly<Record<string, string>>;
   /** Host process environment (never dumped directly to `.env` or `registry.json`). */
@@ -52,7 +71,7 @@ export interface DriverProvisionResult<TMeta extends ResourceMetadata = Resource
   /** Safe metadata persisted in `registry.json` (never contains passwords/credentials). */
   readonly meta: TMeta;
   /** In-memory template variables for `{{state.<name>.*}}` (never persisted to `registry.json`). */
-  readonly templateVars: Record<string, string>;
+  readonly templateVars: Record<string, StateTemplateValue>;
   /** Whether a brand-new external state resource was created in this call (for rollback). */
   readonly created: boolean;
   /** Optional sanitized diagnostic warnings. */
@@ -86,7 +105,7 @@ export interface StateDriver<
     config: TConfig | undefined,
     meta: TMeta,
     ctx: DriverContext,
-  ): Promise<void>;
+  ): Promise<DriverTeardownResult | undefined>;
   healthcheck(
     name: string,
     config: TConfig | undefined,
@@ -103,5 +122,5 @@ export interface StateDriver<
     config: TConfig,
     meta: TMeta | undefined,
     ctx: DriverContext,
-  ): Promise<Record<string, string>>;
+  ): Promise<Record<string, StateTemplateValue>>;
 }

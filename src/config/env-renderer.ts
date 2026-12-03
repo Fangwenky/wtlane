@@ -92,13 +92,15 @@ export interface WorktreeTemplateContext {
   readonly slot: string;
 }
 
+export type EnvStateTemplateValue = string | Readonly<Record<string, string>>;
+
 export interface RenderEnvInput {
   readonly config: WtlaneConfig;
   readonly worktree: WorktreeTemplateContext;
   readonly ports: Readonly<Record<string, number>>;
   readonly baseVars: Readonly<Record<string, string>>;
   readonly hostEnv?: NodeJS.ProcessEnv;
-  readonly stateContext?: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly stateContext?: Readonly<Record<string, Readonly<Record<string, EnvStateTemplateValue>>>>;
 }
 
 export interface RenderEnvResult {
@@ -595,9 +597,25 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
   for (const [stateName, stateDef] of Object.entries(config.state)) {
     if ("url_env" in stateDef && stateDef.url_env) {
       const stateVars = stateContext[stateName];
-      if (stateVars?.url !== undefined) {
+      if (typeof stateVars?.url === "string") {
         assertValidEnvVarName(stateDef.url_env);
         overrideVars[stateDef.url_env] = stateVars.url;
+      }
+    }
+  }
+
+  // Automatically inject `COMPOSE_PROJECT_NAME` from docker-compose state entries
+  // when not explicitly overridden in `[env.vars]` (evaluated next).
+  for (const [stateName, stateDef] of Object.entries(config.state)) {
+    if (stateDef.driver === "docker-compose") {
+      const stateVars = stateContext[stateName];
+      const projectName = stateVars?.project_name;
+      if (
+        typeof projectName === "string" &&
+        projectName.length > 0 &&
+        !Object.hasOwn(overrideVars, "COMPOSE_PROJECT_NAME")
+      ) {
+        overrideVars.COMPOSE_PROJECT_NAME = projectName;
       }
     }
   }

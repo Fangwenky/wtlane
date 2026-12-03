@@ -102,25 +102,14 @@ describe("M2 state driver unit tests", () => {
   }
 
   describe("DriverRegistry", () => {
-    it("registers postgres, sqlite, and redis drivers and returns a clear M3 error for docker-compose", () => {
+    it("registers postgres, sqlite, redis, and docker-compose drivers by default", () => {
       const reg = createDefaultDriverRegistry();
       expect(reg.has("postgres")).toBe(true);
       expect(reg.has("sqlite")).toBe(true);
       expect(reg.has("redis")).toBe(true);
-      expect(reg.has("docker-compose")).toBe(false);
-      expect(reg.listKinds()).toEqual(["postgres", "sqlite", "redis"]);
-
-      let caught: unknown;
-      try {
-        reg.get("docker-compose", "infra");
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toBeInstanceOf(DriverError);
-      const err = caught as DriverError;
-      expect(err.code).toBe("DRIVER_NOT_IMPLEMENTED");
-      expect(err.driver).toBe("docker-compose");
-      expect(err.message).toContain("M3");
+      expect(reg.has("docker-compose")).toBe(true);
+      expect(reg.listKinds()).toEqual(["postgres", "sqlite", "redis", "docker-compose"]);
+      expect(reg.get("docker-compose", "infra").kind).toBe("docker-compose");
     });
   });
 

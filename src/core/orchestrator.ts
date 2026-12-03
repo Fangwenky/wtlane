@@ -23,6 +23,7 @@ import {
   type DriverRegistry,
   type RedisResourceMeta,
   resolveRedisTargetEndpoint,
+  type StateTemplateValue,
 } from "../drivers/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
@@ -148,6 +149,22 @@ export interface UpResult {
 
 function cloneWorkspaceEntry(entry: WorkspaceRegistryEntry): WorkspaceRegistryEntry {
   return structuredClone(entry);
+}
+
+function buildPortEnvVars(
+  config: WtlaneConfig,
+  ports: Readonly<Record<string, number>>,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [serviceName, serviceDef] of Object.entries(config.ports.services)) {
+    if (typeof serviceDef === "object" && serviceDef.env) {
+      const port = ports[serviceName];
+      if (port !== undefined) {
+        result[serviceDef.env] = String(port);
+      }
+    }
+  }
+  return result;
 }
 
 function withWorkspaceResourcesInView(
@@ -310,7 +327,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const configuredStateKeys = new Set(stateEntries.map(([name]) => name));
 
   const provisionedResources: Record<string, ResourceMetadata> = {};
-  const stateTemplateVars: Record<string, Record<string, string>> = {};
+  const stateTemplateVars: Record<string, Record<string, StateTemplateValue>> = {};
   const driverWarnings: string[] = [];
 
   // Preserve any previously registered resources whose config blocks were
@@ -348,6 +365,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           primaryWorktreePath: worktree.primaryWorktreePath,
           repoCommonDir: worktree.gitCommonDir,
           isPrimary: worktree.isPrimary,
+          ports: reservedAllocation.ports,
+          portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
           baseVars,
           hostEnv,
           registry: registryView,
@@ -397,6 +416,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         primaryWorktreePath: worktree.primaryWorktreePath,
         repoCommonDir: worktree.gitCommonDir,
         isPrimary: worktree.isPrimary,
+        ports: allocation.ports,
+        portEnvVars: buildPortEnvVars(config, allocation.ports),
         baseVars,
         hostEnv,
         registry: registryView,
@@ -544,6 +565,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
 
   const tornDownResources: Record<string, ResourceMetadata> = {};
   const keptResources: Record<string, ResourceMetadata> = {};
+  const teardownWarnings: string[] = [];
   let cleanup: CleanupEnvResult = {
     outputMode: loaded?.config.env.output_mode ?? "none",
     cleaned: false,
@@ -577,12 +599,16 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
           primaryWorktreePath: worktree.primaryWorktreePath,
           repoCommonDir: worktree.gitCommonDir,
           isPrimary: worktree.isPrimary,
+          ports: snapshotEntry.ports,
           baseVars,
           hostEnv,
           registry: registrySnapshot,
           existingMeta: resMeta,
         };
-        await driver.teardown(resName, stateConfig, resMeta, driverCtx);
+        const teardownRes = await driver.teardown(resName, stateConfig, resMeta, driverCtx);
+        if (teardownRes?.warnings?.length) {
+          teardownWarnings.push(...teardownRes.warnings);
+        }
         tornDownResources[resName] = resMeta;
       }
     }
@@ -657,7 +683,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     tornDownResources,
     keptResources,
     cleanup,
-    warnings: cleanup.warnings,
+    warnings: [...teardownWarnings, ...cleanup.warnings],
   };
 }
 
@@ -892,7 +918,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
 
   const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
-  const stateContext: Record<string, Record<string, string>> = {};
+  const stateContext: Record<string, Record<string, StateTemplateValue>> = {};
   const previewResources: Record<string, ResourceMetadata> = { ...(existing?.resources ?? {}) };
   let registryView: Registry = withWorkspaceResourcesInView(
     registry,
@@ -918,6 +944,8 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
       primaryWorktreePath: worktree.primaryWorktreePath,
       repoCommonDir: worktree.gitCommonDir,
       isPrimary: worktree.isPrimary,
+      ports,
+      portEnvVars: buildPortEnvVars(config, ports),
       baseVars,
       hostEnv,
       registry: registryView,
@@ -929,7 +957,13 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
 
     // Track previewed Redis DB lease in memory so multiple Redis state entries
     // in the same config preview distinct DB indices without touching disk.
-    if (stateConfig.driver === "redis" && !matchedMeta && vars.db && vars.host && vars.port) {
+    if (
+      stateConfig.driver === "redis" &&
+      !matchedMeta &&
+      typeof vars.db === "string" &&
+      typeof vars.host === "string" &&
+      typeof vars.port === "string"
+    ) {
       previewResources[stateName] = {
         kind: "redis",
         strategy: "db_index",
@@ -1266,7 +1300,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   if (composeFile) {
     lines.push(
       "",
-      "# Docker Compose state driver lands in M3; uncomment once available:",
+      "# Optional Docker Compose isolation driver (uncomment to manage Compose via wtlane):",
       "# [state.infra]",
       '# driver = "docker-compose"',
       `# compose_files = [${tomlString(composeFile)}]`,

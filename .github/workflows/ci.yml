@@ -65,11 +65,15 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+      - name: Verify Docker Compose CLI
+        run: docker compose version --short
+
       - name: Test
         env:
           WTLANE_TEST_POSTGRES_URL: postgres://wtlane:wtlane_ci_password@127.0.0.1:5432/postgres
           WTLANE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
           WTLANE_REQUIRE_CONTAINER_TESTS: "1"
+          WTLANE_REQUIRE_DOCKER_TESTS: "1"
         run: pnpm test
 
       - name: Build

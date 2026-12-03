@@ -12,6 +12,7 @@ import type {
   DriverContext,
   DriverHealthStatus,
   DriverProvisionResult,
+  DriverTeardownResult,
   RedisResourceMeta,
   StateDriver,
 } from "./types.js";
@@ -436,7 +437,7 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
     config: RedisStateConfig | undefined,
     meta: RedisResourceMeta,
     ctx: DriverContext,
-  ): Promise<void> {
+  ): Promise<DriverTeardownResult | undefined> {
     const registryMeta =
       ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
     const targetDb = getMetaDbIndex(meta) ?? -1;
@@ -461,6 +462,7 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
       }
       await client.flushdb();
     });
+    return undefined;
   }
 
   async reset(
