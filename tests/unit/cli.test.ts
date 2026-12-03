@@ -9,7 +9,6 @@ import {
   CLI_SUBCOMMANDS,
   createProgram,
   EXIT_ERROR,
-  EXIT_NOT_IMPLEMENTED,
   UNIMPLEMENTED_SUBCOMMANDS,
 } from "../../src/cli/program.js";
 
@@ -67,10 +66,22 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 9 expected subcommands", () => {
+  it("registers all 10 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
-    expect(names).toEqual(["init", "up", "down", "status", "env", "exec", "proxy", "gc", "doctor"]);
+    expect(names).toEqual([
+      "init",
+      "up",
+      "down",
+      "status",
+      "env",
+      "exec",
+      "proxy",
+      "gc",
+      "doctor",
+      "mcp",
+    ]);
+    expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });
 
   it("prints package version for --version", async () => {
@@ -80,7 +91,7 @@ describe("wtlane CLI skeleton", () => {
     expect(res.stderr).toBe("");
   });
 
-  it("prints top-level --help listing all 9 subcommands", async () => {
+  it("prints top-level --help listing all 10 subcommands", async () => {
     const res = await runCliBinary(cliBundlePath, ["--help"]);
     expect(res.code).toBe(0);
     for (const sub of CLI_SUBCOMMANDS) {
@@ -92,31 +103,6 @@ describe("wtlane CLI skeleton", () => {
     const helpRes = await runCliBinary(cliBundlePath, [subcommand, "--help"]);
     expect(helpRes.code).toBe(0);
     expect(helpRes.stdout).toContain(`Usage: wtlane ${subcommand}`);
-  });
-
-  it.each(UNIMPLEMENTED_SUBCOMMANDS)(
-    "exits with EXIT_NOT_IMPLEMENTED when unimplemented subcommand %s is invoked",
-    async (subcommand) => {
-      let stderr = "";
-      let exitCode: number | undefined;
-      const program = createProgram({
-        stderr: (msg) => {
-          stderr += msg;
-        },
-        onExitCode: (code) => {
-          exitCode = code;
-        },
-      });
-      await program.parseAsync(["node", "wtlane", subcommand]);
-      expect(exitCode).toBe(EXIT_NOT_IMPLEMENTED);
-      expect(stderr).toContain(`wtlane ${subcommand}: not implemented yet`);
-    },
-  );
-
-  it("returns exit code 2 from the spawned CLI binary on an unimplemented subcommand", async () => {
-    const res = await runCliBinary(cliBundlePath, ["doctor"]);
-    expect(res.code).toBe(EXIT_NOT_IMPLEMENTED);
-    expect(res.stderr).toContain("wtlane doctor: not implemented yet");
   });
 
   it("supports proxy subcommand help flags", async () => {

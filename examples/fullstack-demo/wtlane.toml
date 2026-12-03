@@ -1,0 +1,58 @@
+version = 1
+
+[project]
+name = "fullstack-demo"
+description = "Zero-dependency fullstack demo with isolated Compose Redis and .localhost routes"
+
+[ports]
+pool = [40000, 59999]
+slot_size = 10
+
+[ports.services]
+web = 0
+api = 1
+redis = 2
+
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+protect_main_db = true
+
+[env.vars]
+WEB_PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+API_URL = "{{routes.api.url}}"
+CORS_ORIGINS = "{{routes.web.url}}"
+REDIS_HOST = "127.0.0.1"
+REDIS_PORT = "{{state.infra.ports.redis}}"
+REDIS_URL = "redis://127.0.0.1:{{state.infra.ports.redis}}/0"
+WORKTREE_SLUG = "{{worktree.slug}}"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_demo_"
+override_file = ".wtlane/docker-compose.override.yml"
+up_args = ["--wait", "--remove-orphans"]
+
+[state.infra.volumes]
+strategy = "project_scoped"
+external_policy = "warn"
+down_volumes = true
+
+[[state.infra.services.redis.ports]]
+container = 6379
+port_ref = "redis"
+
+[proxy]
+mode = "auto"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"

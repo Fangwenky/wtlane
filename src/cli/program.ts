@@ -17,6 +17,7 @@ import {
 } from "../config/env-renderer.js";
 import { loadWtlaneConfig } from "../config/loader.js";
 import type { ProxyConfig } from "../config/schema.js";
+import { runDoctor } from "../core/doctor.js";
 import { runGc } from "../core/gc.js";
 import {
   prepareExecContext,
@@ -28,6 +29,7 @@ import {
 } from "../core/orchestrator.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import type { WorktreeInfo } from "../core/worktree.js";
+import { runMcpStdioServer } from "../mcp/index.js";
 import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
 import {
   CliError,
@@ -85,9 +87,13 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     name: "doctor",
     description: "Diagnose local toolchain, state backends, registry, and proxy health",
   },
+  {
+    name: "mcp",
+    description: "Start the read-only MCP stdio server for AI coding agents",
+  },
 ] as const;
 
-export const UNIMPLEMENTED_SUBCOMMANDS = ["doctor"] as const;
+export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
 
 export interface CreateProgramOptions {
   stdout?: (message: string) => void;
@@ -969,19 +975,106 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 9. Unimplemented M5 command (doctor)
-  for (const name of UNIMPLEMENTED_SUBCOMMANDS) {
-    const def = CLI_SUBCOMMANDS.find((sub) => sub.name === name);
-    program
-      .command(name)
-      .description(def?.description ?? "")
-      .action(() => {
-        writeStderr(
-          `wtlane ${name}: not implemented yet (scaffolded in M0; implementation lands in upcoming milestones).\n`,
-        );
-        setExitCode(EXIT_NOT_IMPLEMENTED);
-      });
-  }
+  // 9. doctor
+  program
+    .command("doctor")
+    .description(getSubcommandDescription("doctor"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--fix", "Automatically fix supported issues (such as missing .gitignore entries)")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { worktree?: string; fix?: boolean; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const result = await runDoctor({
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          fix: Boolean(cmdOpts.fix),
+          registry: registryOpts,
+          env: baseEnv,
+        });
+
+        const workspace = toWorkspaceInfo(result.worktree);
+        const payload = {
+          config_path: result.configPath,
+          summary: result.summary,
+          checks: result.checks,
+        };
+
+        if (asJson) {
+          if (result.hasErrors) {
+            const envelope = createErrorEnvelope(
+              "doctor",
+              workspace,
+              {
+                code: "DOCTOR_CHECKS_FAILED",
+                message: `Doctor found ${result.summary.error} unfixed error(s)`,
+              },
+              [],
+              payload,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+            setExitCode(EXIT_ERROR);
+            return;
+          }
+          const envelope = createSuccessEnvelope("doctor", workspace, payload);
+          writeStdout(formatJsonEnvelope(envelope));
+          setExitCode(EXIT_OK);
+          return;
+        }
+
+        for (const check of result.checks) {
+          const badge = check.fixed
+            ? "[FIXED]"
+            : check.severity === "pass"
+              ? "[PASS] "
+              : check.severity === "warn"
+                ? "[WARN] "
+                : "[ERROR]";
+          const line = `${badge} (${check.category}) ${check.id}: ${check.message}\n`;
+          if (check.severity === "error") {
+            writeStderr(line);
+            if (check.fix_hint) {
+              writeStderr(`        hint: ${check.fix_hint}\n`);
+            }
+          } else {
+            writeStdout(line);
+            if (check.fix_hint) {
+              writeStdout(`        hint: ${check.fix_hint}\n`);
+            }
+          }
+        }
+
+        const fixedNote = result.summary.fixed > 0 ? `, ${result.summary.fixed} fixed` : "";
+        const summaryLine = `Doctor summary: ${result.summary.pass} passed, ${result.summary.warn} warning(s), ${result.summary.error} error(s)${fixedNote}.\n`;
+        if (result.hasErrors) {
+          writeStderr(summaryLine);
+          setExitCode(EXIT_ERROR);
+        } else {
+          writeStdout(summaryLine);
+          setExitCode(EXIT_OK);
+        }
+      } catch (error) {
+        handleCommandError("doctor", asJson, error);
+      }
+    });
+
+  // 10. mcp (read-only JSON-RPC 2.0 stdio server)
+  program
+    .command("mcp")
+    .description(getSubcommandDescription("mcp"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .action(async (cmdOpts: { worktree?: string }) => {
+      try {
+        await runMcpStdioServer({
+          cwd: cmdOpts.worktree ?? baseCwd,
+          env: baseEnv,
+          ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+          stderr: writeStderr,
+        });
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("mcp", false, error);
+      }
+    });
 
   return program;
 }

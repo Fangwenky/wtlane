@@ -1,0 +1,13 @@
+services:
+  redis:
+    image: redis:7-alpine
+    # Intentionally hardcoded host port 6379: wtlane isolates this per worktree
+    # via Compose v2.20+ `!override` in .wtlane/docker-compose.override.yml
+    # without modifying this file.
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 15

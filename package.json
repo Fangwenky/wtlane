@@ -4,6 +4,23 @@
   "description": "Declarative runtime resource, port, database & Docker Compose isolation orchestrator for parallel git worktrees and coding agents",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "git",
+    "worktree",
+    "worktrunk",
+    "portless",
+    "docker-compose",
+    "postgres",
+    "redis",
+    "sqlite",
+    "mcp",
+    "devtools",
+    "cli"
+  ],
+  "homepage": "https://github.com/Fangwenky/wtlane#readme",
+  "bugs": {
+    "url": "https://github.com/Fangwenky/wtlane/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Fangwenky/wtlane.git"
