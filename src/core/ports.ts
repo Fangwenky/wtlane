@@ -162,7 +162,7 @@ export async function allocatePortSlot(
   const occupiedEmptySlots = new Set<number>();
 
   for (const other of Object.values(registry.workspaces)) {
-    if (other.workspace_id === workspaceId) {
+    if (other.workspace_id === workspaceId || other.state === "stopped") {
       continue;
     }
     const active = await isWorktreeActive(other);
@@ -194,8 +194,14 @@ export async function allocatePortSlot(
   };
 
   // 1. Reuse existing slot deterministically for idempotent `wtlane up` (zero drift).
+  // Stopped entries have already released their ports/slots and re-allocate cleanly.
   const existing = registry.workspaces[workspaceId];
-  if (existing && existing.slot >= 0 && existing.slot < totalSlots) {
+  if (
+    existing &&
+    existing.state !== "stopped" &&
+    existing.slot >= 0 &&
+    existing.slot < totalSlots
+  ) {
     if (!slotConflictsWithRegistry(existing.slot)) {
       try {
         const candidatePorts = computeSlotPorts(

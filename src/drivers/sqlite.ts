@@ -1,0 +1,589 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, copyFile, mkdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { EnvPathSecurityError, resolvePathInsideRoot } from "../config/env-renderer.js";
+import type { SqliteStateConfig } from "../config/schema.js";
+import type { ResourceMetadata } from "../core/registry-schema.js";
+import { canonicalizePath } from "../core/worktree.js";
+import { DriverError, formatSanitizedError } from "./errors.js";
+import type {
+  DriverContext,
+  DriverHealthStatus,
+  DriverProvisionResult,
+  SqliteResourceMeta,
+  StateDriver,
+} from "./types.js";
+
+const execFileAsync = promisify(execFile);
+
+export type SqliteBackupFn = (sourcePath: string, tempDestPath: string) => Promise<void>;
+
+export interface SqliteDriverOptions {
+  /** Override Tier 1 (`node:sqlite` VACUUM INTO) for testing fallback behavior. */
+  readonly nodeSqliteBackup?: SqliteBackupFn | null;
+  /** Override Tier 2 (`sqlite3` CLI `.backup`) for testing fallback behavior. */
+  readonly cliBackup?: SqliteBackupFn | null;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSqliteStrategy(config: SqliteStateConfig): "copy" | "empty" {
+  return config.strategy ?? config.mode;
+}
+
+/**
+ * Rejects any path containing ASCII control characters (0x00–0x1F, 0x7F),
+ * including NUL bytes, newlines (`\n`, `\r`), and tabs (`\t`), preventing
+ * dot-command or SQL newline injection in SQLite backups.
+ */
+export function assertSafeSqlitePathChars(value: string, label = "path", stateName?: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new DriverError(
+        "SQLITE_PATH_SECURITY",
+        "sqlite",
+        `SQLite ${label} contains forbidden control characters (0x${code.toString(16).padStart(2, "0")})`,
+        { stateName },
+      );
+    }
+  }
+}
+
+async function resolveSafeSqlitePath(
+  rootDir: string,
+  relPath: string,
+  label: string,
+  stateName: string,
+): Promise<string> {
+  assertSafeSqlitePathChars(relPath, label, stateName);
+  try {
+    const resolved = await resolvePathInsideRoot(rootDir, relPath);
+    assertSafeSqlitePathChars(resolved, label, stateName);
+    return resolved;
+  } catch (error) {
+    if (error instanceof EnvPathSecurityError) {
+      throw new DriverError(
+        "SQLITE_PATH_SECURITY",
+        "sqlite",
+        `SQLite ${label} path "${relPath}" for state "${stateName}" failed security check: ${error.message}`,
+        { stateName, cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+function escapeSqlSingleQuotes(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+export function escapeSqliteCliArg(value: string): string {
+  assertSafeSqlitePathChars(value, "CLI backup path");
+  // Double-quote argument for sqlite3 dot-command `.backup "..."`
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * Tier 1 online WAL-safe backup using Node 22 built-in `node:sqlite`
+ * (`DatabaseSync` + `VACUUM INTO`).
+ */
+export async function backupWithNodeSqlite(
+  sourcePath: string,
+  tempDestPath: string,
+): Promise<void> {
+  assertSafeSqlitePathChars(sourcePath, "source path");
+  assertSafeSqlitePathChars(tempDestPath, "backup destination path");
+
+  const sqliteModule = await import("node:sqlite");
+  const { DatabaseSync } = sqliteModule;
+
+  const escapedDest = escapeSqlSingleQuotes(tempDestPath);
+  const runVacuum = (readOnly: boolean): void => {
+    const db = new DatabaseSync(sourcePath, readOnly ? { readOnly: true } : undefined);
+    try {
+      db.exec("PRAGMA busy_timeout = 5000;");
+      db.exec(`VACUUM INTO '${escapedDest}';`);
+    } finally {
+      db.close();
+    }
+  };
+
+  try {
+    runVacuum(true);
+  } catch (error) {
+    // If WAL recovery requires opening `-shm` with write access on a cleanly
+    // closed WAL database, retry without `readOnly` while still writing the
+    // snapshot only to `tempDestPath`.
+    const message = error instanceof Error ? error.message : String(error);
+    if (/readonly|unable to open/i.test(message)) {
+      await rm(tempDestPath, { force: true });
+      runVacuum(false);
+    } else {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Tier 2 online WAL-safe backup using the `sqlite3` CLI `.backup` dot-command
+ * invoked via `execFile` with array arguments (never a shell).
+ */
+export async function backupWithSqliteCli(sourcePath: string, tempDestPath: string): Promise<void> {
+  await execFileAsync(
+    "sqlite3",
+    ["-cmd", ".timeout 5000", sourcePath, `.backup ${escapeSqliteCliArg(tempDestPath)}`],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+}
+
+async function hasNonEmptyWalFile(sourcePath: string): Promise<boolean> {
+  const walPath = `${sourcePath}-wal`;
+  try {
+    const info = await stat(walPath);
+    return info.isFile() && info.size > 0;
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+function isInsideRoot(realRoot: string, candidate: string): boolean {
+  const rel = path.relative(realRoot, candidate);
+  return (
+    rel !== "" &&
+    rel !== "." &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Enforces double guardrails before deleting a SQLite database file:
+ * 1. `meta.path` must match the registered `registryMeta.path`.
+ * 2. `meta.path` must resolve strictly inside `worktreePath` (rejecting traversal & symlinks).
+ * 3. `meta.path` must never equal the configured `source` database (or reside in `primaryWorktreePath` for linked worktrees).
+ */
+export async function assertSqliteTeardownAllowed(params: {
+  readonly targetPath: string;
+  readonly registryMeta: ResourceMetadata | undefined;
+  readonly worktreePath: string;
+  readonly primaryWorktreePath: string;
+  readonly isPrimary: boolean;
+  readonly config?: SqliteStateConfig;
+  readonly stateName?: string;
+}): Promise<string> {
+  const {
+    targetPath,
+    registryMeta,
+    worktreePath,
+    primaryWorktreePath,
+    isPrimary,
+    config,
+    stateName,
+  } = params;
+
+  if (!targetPath || targetPath.trim().length === 0) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "sqlite",
+      `Refusing to delete SQLite database for state "${stateName ?? "sqlite"}": target path is empty`,
+      { stateName },
+    );
+  }
+
+  const registeredPath = registryMeta?.path;
+  if (!registeredPath) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "sqlite",
+      `Refusing to delete SQLite database "${targetPath}": resource is not registered in registry metadata`,
+      { stateName },
+    );
+  }
+
+  const canonicalTarget = await canonicalizePath(targetPath);
+  const canonicalRegistered = await canonicalizePath(registeredPath);
+  if (canonicalTarget !== canonicalRegistered) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "sqlite",
+      `Refusing to delete SQLite database "${targetPath}": does not match registered path "${registeredPath}"`,
+      { stateName },
+    );
+  }
+
+  const realWorktree = await realpath(path.resolve(worktreePath));
+  const relFromWorktree = path.relative(realWorktree, targetPath);
+  if (
+    relFromWorktree === "" ||
+    relFromWorktree === "." ||
+    relFromWorktree === ".." ||
+    relFromWorktree.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relFromWorktree)
+  ) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "sqlite",
+      `Refusing to delete SQLite database "${targetPath}": path is outside worktree "${realWorktree}"`,
+      { stateName },
+    );
+  }
+
+  // Re-verify through resolvePathInsideRoot to catch any intermediate or leaf symlink escapes.
+  let safeTarget: string;
+  try {
+    safeTarget = await resolvePathInsideRoot(realWorktree, relFromWorktree);
+  } catch (error) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "sqlite",
+      `Refusing to delete SQLite database "${targetPath}": ${formatSanitizedError(error)}`,
+      { stateName, cause: error },
+    );
+  }
+
+  if (!isPrimary) {
+    const realPrimary = await realpath(path.resolve(primaryWorktreePath));
+    if (isInsideRoot(realPrimary, safeTarget)) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "sqlite",
+        `Refusing to delete SQLite database "${safeTarget}": path resolves inside primary worktree "${realPrimary}"`,
+        { stateName },
+      );
+    }
+  }
+
+  if (config?.source) {
+    const safeSource = await resolveSafeSqlitePath(
+      primaryWorktreePath,
+      config.source,
+      "source",
+      stateName ?? "sqlite",
+    );
+    const canonicalSource = await canonicalizePath(safeSource);
+    if (
+      canonicalTarget === canonicalSource ||
+      (await canonicalizePath(safeTarget)) === canonicalSource
+    ) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "sqlite",
+        `Refusing to delete SQLite source database "${safeSource}"`,
+        { stateName },
+      );
+    }
+  }
+
+  return safeTarget;
+}
+
+function buildSqliteTemplateVars(targetPath: string): Record<string, string> {
+  return {
+    path: targetPath,
+    url: `file:${targetPath}`,
+  };
+}
+
+export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResourceMeta> {
+  readonly kind = "sqlite" as const;
+  private readonly nodeSqliteBackup: SqliteBackupFn | null;
+  private readonly cliBackup: SqliteBackupFn | null;
+
+  constructor(options: SqliteDriverOptions = {}) {
+    this.nodeSqliteBackup =
+      options.nodeSqliteBackup === undefined ? backupWithNodeSqlite : options.nodeSqliteBackup;
+    this.cliBackup = options.cliBackup === undefined ? backupWithSqliteCli : options.cliBackup;
+  }
+
+  validateConfig(name: string, config: SqliteStateConfig): void {
+    const strategy = resolveSqliteStrategy(config);
+    if (!config.target || config.target.trim().length === 0) {
+      throw new DriverError(
+        "DRIVER_CONFIG_INVALID",
+        "sqlite",
+        `SQLite state "${name}" requires a non-empty target path`,
+        { stateName: name },
+      );
+    }
+    if (strategy === "copy" && (!config.source || config.source.trim().length === 0)) {
+      throw new DriverError(
+        "DRIVER_CONFIG_INVALID",
+        "sqlite",
+        `SQLite state "${name}" with strategy "copy" requires a non-empty source path`,
+        { stateName: name },
+      );
+    }
+  }
+
+  async provision(
+    name: string,
+    config: SqliteStateConfig,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<SqliteResourceMeta>> {
+    this.validateConfig(name, config);
+
+    const strategy = resolveSqliteStrategy(config);
+    const targetPath = await resolveSafeSqlitePath(ctx.worktreePath, config.target, "target", name);
+
+    let sourcePath: string | undefined;
+    if (strategy === "copy") {
+      if (!config.source) {
+        throw new DriverError(
+          "DRIVER_CONFIG_INVALID",
+          "sqlite",
+          `SQLite state "${name}" with strategy "copy" requires a source path`,
+          { stateName: name },
+        );
+      }
+      sourcePath = await resolveSafeSqlitePath(
+        ctx.primaryWorktreePath,
+        config.source,
+        "source",
+        name,
+      );
+
+      const [canonicalSource, canonicalTarget] = await Promise.all([
+        canonicalizePath(sourcePath),
+        canonicalizePath(targetPath),
+      ]);
+      if (canonicalSource === canonicalTarget) {
+        throw new DriverError(
+          "SQLITE_PATH_SECURITY",
+          "sqlite",
+          `SQLite target path "${config.target}" resolves to the same file as source "${config.source}"`,
+          { stateName: name },
+        );
+      }
+    }
+
+    // Idempotent reuse if target already exists.
+    if (await pathExists(targetPath)) {
+      const meta: SqliteResourceMeta = {
+        kind: "sqlite",
+        path: targetPath,
+        strategy,
+      };
+      return {
+        meta,
+        templateVars: buildSqliteTemplateVars(targetPath),
+        created: false,
+      };
+    }
+
+    // Ensure parent directory exists inside worktreePath and re-verify target containment.
+    await mkdir(path.dirname(targetPath), { recursive: true });
+    const verifiedTargetPath = await resolveSafeSqlitePath(
+      ctx.worktreePath,
+      config.target,
+      "target",
+      name,
+    );
+
+    const tempDestPath = path.join(
+      path.dirname(verifiedTargetPath),
+      `.${path.basename(verifiedTargetPath)}.wtlane-tmp-${process.pid}-${randomUUID()}`,
+    );
+    const warnings: string[] = [];
+
+    try {
+      if (strategy === "empty") {
+        await writeFile(tempDestPath, "", { mode: 0o600 });
+        await rename(tempDestPath, verifiedTargetPath);
+      } else {
+        if (!sourcePath) {
+          throw new DriverError(
+            "SQLITE_SOURCE_MISSING",
+            "sqlite",
+            `SQLite source path is missing for state "${name}"`,
+            { stateName: name },
+          );
+        }
+
+        let sourceStat: Awaited<ReturnType<typeof stat>>;
+        try {
+          sourceStat = await stat(sourcePath);
+        } catch (error) {
+          if (isErrnoException(error) && error.code === "ENOENT") {
+            throw new DriverError(
+              "SQLITE_SOURCE_MISSING",
+              "sqlite",
+              `SQLite source database does not exist: "${sourcePath}"`,
+              { stateName: name },
+            );
+          }
+          throw error;
+        }
+        if (!sourceStat.isFile()) {
+          throw new DriverError(
+            "SQLITE_SOURCE_MISSING",
+            "sqlite",
+            `SQLite source path is not a regular file: "${sourcePath}"`,
+            { stateName: name },
+          );
+        }
+
+        await this.performSafeBackup(sourcePath, tempDestPath, name, warnings);
+        await rename(tempDestPath, verifiedTargetPath);
+      }
+    } catch (error) {
+      await Promise.all([
+        rm(tempDestPath, { force: true }),
+        rm(`${tempDestPath}-wal`, { force: true }),
+        rm(`${tempDestPath}-shm`, { force: true }),
+      ]);
+      if (error instanceof DriverError) {
+        throw error;
+      }
+      throw new DriverError(
+        "SQLITE_OPERATION_FAILED",
+        "sqlite",
+        `Failed to provision SQLite database for state "${name}": ${formatSanitizedError(error)}`,
+        { stateName: name, cause: error },
+      );
+    }
+
+    const meta: SqliteResourceMeta = {
+      kind: "sqlite",
+      path: verifiedTargetPath,
+      strategy,
+    };
+
+    return {
+      meta,
+      templateVars: buildSqliteTemplateVars(verifiedTargetPath),
+      created: true,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  private async performSafeBackup(
+    sourcePath: string,
+    tempDestPath: string,
+    stateName: string,
+    warnings: string[],
+  ): Promise<void> {
+    const errors: string[] = [];
+
+    // Tier 1: Node 22 built-in `node:sqlite` (`VACUUM INTO`)
+    if (this.nodeSqliteBackup !== null) {
+      try {
+        await this.nodeSqliteBackup(sourcePath, tempDestPath);
+        return;
+      } catch (error) {
+        errors.push(`node:sqlite VACUUM INTO failed: ${formatSanitizedError(error)}`);
+        await rm(tempDestPath, { force: true });
+      }
+    }
+
+    // Tier 2: `sqlite3` CLI `.backup`
+    if (this.cliBackup !== null) {
+      try {
+        await this.cliBackup(sourcePath, tempDestPath);
+        return;
+      } catch (error) {
+        errors.push(`sqlite3 CLI .backup failed: ${formatSanitizedError(error)}`);
+        await rm(tempDestPath, { force: true });
+      }
+    }
+
+    // Tier 3: Static copy fallback — ONLY allowed when there is NO non-empty `-wal` file.
+    if (await hasNonEmptyWalFile(sourcePath)) {
+      throw new DriverError(
+        "SQLITE_WAL_UNSAFE_COPY",
+        "sqlite",
+        `Cannot safely copy SQLite database "${sourcePath}" for state "${stateName}": ` +
+          `a non-empty WAL file ("${sourcePath}-wal") exists and no online SQLite backup backend succeeded` +
+          (errors.length > 0 ? ` (${errors.join("; ")})` : "") +
+          ". Refusing raw file copy to prevent database corruption.",
+        { stateName },
+      );
+    }
+
+    await copyFile(sourcePath, tempDestPath);
+    warnings.push(
+      `SQLite state "${stateName}" fell back to static file copy (no non-empty WAL file detected; online backup backends unavailable).`,
+    );
+  }
+
+  async teardown(
+    name: string,
+    config: SqliteStateConfig | undefined,
+    meta: SqliteResourceMeta,
+    ctx: DriverContext,
+  ): Promise<void> {
+    const registryMeta =
+      ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
+
+    const safeTarget = await assertSqliteTeardownAllowed({
+      targetPath: meta.path,
+      registryMeta,
+      worktreePath: ctx.worktreePath,
+      primaryWorktreePath: ctx.primaryWorktreePath,
+      isPrimary: ctx.isPrimary,
+      config,
+      stateName: name,
+    });
+
+    // Remove the database file and its WAL/SHM sidecar files (ignoring ENOENT).
+    await Promise.all([
+      rm(safeTarget, { force: true }),
+      rm(`${safeTarget}-wal`, { force: true }),
+      rm(`${safeTarget}-shm`, { force: true }),
+    ]);
+  }
+
+  async reset(
+    name: string,
+    config: SqliteStateConfig,
+    meta: SqliteResourceMeta,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<SqliteResourceMeta>> {
+    await this.teardown(name, config, meta, ctx);
+    return this.provision(name, config, ctx);
+  }
+
+  async healthcheck(
+    _name: string,
+    _config: SqliteStateConfig | undefined,
+    meta: SqliteResourceMeta,
+    _ctx: DriverContext,
+  ): Promise<DriverHealthStatus> {
+    if (await pathExists(meta.path)) {
+      return { healthy: true };
+    }
+    return {
+      healthy: false,
+      message: `SQLite database file not found at "${meta.path}"`,
+    };
+  }
+
+  async resolveTemplateVars(
+    name: string,
+    config: SqliteStateConfig,
+    meta: SqliteResourceMeta | undefined,
+    ctx: DriverContext,
+  ): Promise<Record<string, string>> {
+    this.validateConfig(name, config);
+    const targetPath =
+      meta?.path ?? (await resolveSafeSqlitePath(ctx.worktreePath, config.target, "target", name));
+    return buildSqliteTemplateVars(targetPath);
+  }
+}

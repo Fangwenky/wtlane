@@ -15,12 +15,30 @@ import {
   type WorktreeTemplateContext,
 } from "../config/env-renderer.js";
 import { loadWtlaneConfig, parseWtlaneConfig } from "../config/loader.js";
-import type { WtlaneConfig } from "../config/schema.js";
+import type { StateDriverConfig, WtlaneConfig } from "../config/schema.js";
+import {
+  allocateRedisDbIndex,
+  createDefaultDriverRegistry,
+  type DriverContext,
+  type DriverRegistry,
+  type RedisResourceMeta,
+  resolveRedisTargetEndpoint,
+} from "../drivers/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
-import { allocatePortSlot } from "./ports.js";
+import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
 import { assertPrimaryFuse } from "./primary-fuse.js";
-import { type RegistryOptions, readRegistry, updateRegistry } from "./registry.js";
-import type { WorkspaceRegistryEntry } from "./registry-schema.js";
+import {
+  type RegistryOptions,
+  readRegistry,
+  readRegistryLocked,
+  updateRegistry,
+} from "./registry.js";
+import {
+  assertRegistrySafe,
+  type Registry,
+  type ResourceMetadata,
+  type WorkspaceRegistryEntry,
+} from "./registry-schema.js";
 import {
   detectWorktree,
   type GitWorktreeEntry,
@@ -35,6 +53,7 @@ export interface CommonWorkflowOptions {
   readonly worktreePath?: string;
   readonly registry?: RegistryOptions;
   readonly env?: NodeJS.ProcessEnv;
+  readonly driverRegistry?: DriverRegistry;
 }
 
 export interface LoadedWorktreeConfig {
@@ -108,6 +127,8 @@ function buildWorktreeTemplateContext(
 }
 
 export interface UpOptions extends CommonWorkflowOptions {
+  readonly resetState?: boolean;
+  readonly forceTerminate?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
 }
 
@@ -118,10 +139,44 @@ export interface UpResult {
   readonly slot: number;
   readonly reusedSlot: boolean;
   readonly ports: Record<string, number>;
+  readonly resources: Record<string, ResourceMetadata>;
   readonly routes: Record<string, RenderedRoute>;
   readonly env: Record<string, string>;
   readonly delivery: DeliverEnvResult;
   readonly warnings: readonly string[];
+}
+
+function cloneWorkspaceEntry(entry: WorkspaceRegistryEntry): WorkspaceRegistryEntry {
+  return structuredClone(entry);
+}
+
+function withWorkspaceResourcesInView(
+  registry: Registry,
+  worktree: WorktreeInfo,
+  slug: string,
+  slot: number,
+  ports: Record<string, number>,
+  resources: Record<string, ResourceMetadata>,
+): Registry {
+  const existing = registry.workspaces[worktree.workspaceId];
+  return {
+    ...registry,
+    workspaces: {
+      ...registry.workspaces,
+      [worktree.workspaceId]: {
+        workspace_id: worktree.workspaceId,
+        repo_common_dir: worktree.gitCommonDir,
+        worktree_path: worktree.path,
+        slug,
+        state: existing?.state ?? "active",
+        slot,
+        ports,
+        resources: { ...resources },
+        routes: existing?.routes ?? {},
+        updated_at: existing?.updated_at ?? new Date().toISOString(),
+      },
+    },
+  };
 }
 
 export async function runUp(options: UpOptions = {}): Promise<UpResult> {
@@ -131,26 +186,256 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     worktree.primaryWorktreePath,
   );
   const hostEnv = options.env ?? process.env;
+  const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
 
-  let result: UpResult | undefined;
+  const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
+  const stateEntries = Object.entries(config.state);
+  driverRegistry.validateAll(config.state);
+
+  // Phase 1 (short lock): allocate/reuse port slot and reserve exclusive Redis
+  // db_index leases in registry.json, then immediately release registry.lock
+  // before any external DB/SQLite/Redis I/O begins.
+  let originalEntry: WorkspaceRegistryEntry | undefined;
+  let slug = "";
+  let allocation: PortAllocationResult | undefined;
+  const reservedRedisMeta: Record<string, RedisResourceMeta> = {};
+  let phase1RegistrySnapshot: Registry | undefined;
 
   await updateRegistry(async (current) => {
     const existing = current.workspaces[worktree.workspaceId];
-    const slug =
+    originalEntry = existing ? cloneWorkspaceEntry(existing) : undefined;
+
+    slug =
       existing && !isSlugOccupiedByOther(existing.slug, worktree.workspaceId, current)
         ? existing.slug
         : resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, current);
-    const allocation = await allocatePortSlot({
+
+    allocation = await allocatePortSlot({
       workspaceId: worktree.workspaceId,
       portsConfig: config.ports,
       registry: current,
     });
 
-    const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
+    const reservedResources: Record<string, ResourceMetadata> = {
+      ...(existing?.resources ?? {}),
+    };
+    let reservationView = withWorkspaceResourcesInView(
+      current,
+      worktree,
+      slug,
+      allocation.slot,
+      allocation.ports,
+      reservedResources,
+    );
+
+    for (const [stateName, stateConfig] of stateEntries) {
+      if (stateConfig.driver !== "redis") {
+        continue;
+      }
+      const existingMeta = existing?.resources[stateName];
+      const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+      const matchedExisting = existingKind === "redis" ? existingMeta : undefined;
+      const endpoint = resolveRedisTargetEndpoint(stateName, stateConfig, matchedExisting, {
+        baseVars,
+        hostEnv,
+      });
+      const lease = allocateRedisDbIndex({
+        stateName,
+        workspaceId: worktree.workspaceId,
+        host: endpoint.host,
+        port: endpoint.port,
+        range: endpoint.range,
+        registry: reservationView,
+        existingMeta: matchedExisting,
+      });
+
+      const meta: RedisResourceMeta = {
+        kind: "redis",
+        strategy: "db_index",
+        host: endpoint.host,
+        port: endpoint.port,
+        db: lease.db,
+      };
+      reservedRedisMeta[stateName] = meta;
+      reservedResources[stateName] = meta;
+      reservationView = withWorkspaceResourcesInView(
+        reservationView,
+        worktree,
+        slug,
+        allocation.slot,
+        allocation.ports,
+        reservedResources,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const reservedEntry: WorkspaceRegistryEntry = {
+      workspace_id: worktree.workspaceId,
+      repo_common_dir: worktree.gitCommonDir,
+      worktree_path: worktree.path,
+      slug,
+      state: "active",
+      slot: allocation.slot,
+      ports: allocation.ports,
+      resources: reservedResources,
+      routes: existing?.routes ?? {},
+      updated_at: now,
+    };
+
+    const nextRegistry: Registry = {
+      ...current,
+      workspaces: {
+        ...current.workspaces,
+        [worktree.workspaceId]: reservedEntry,
+      },
+      updated_at: now,
+    };
+    phase1RegistrySnapshot = nextRegistry;
+    return nextRegistry;
+  }, registryOptions);
+
+  if (!allocation || !phase1RegistrySnapshot) {
+    throw new CliError("INTERNAL_ERROR", "wtlane up failed to reserve workspace slot");
+  }
+  const reservedAllocation = allocation;
+
+  // Unlocked external I/O phase: provision/reset state drivers, render env,
+  // check primary-db fuse, and write env output without holding registry.lock.
+  const preExistingResources = originalEntry?.resources ?? {};
+  const preExistingResourceKeys = new Set(Object.keys(preExistingResources));
+  const configuredStateKeys = new Set(stateEntries.map(([name]) => name));
+
+  const provisionedResources: Record<string, ResourceMetadata> = {};
+  const stateTemplateVars: Record<string, Record<string, string>> = {};
+  const driverWarnings: string[] = [];
+
+  // Preserve any previously registered resources whose config blocks were
+  // removed from wtlane.toml so they are never silently orphaned.
+  for (const [staleName, staleMeta] of Object.entries(preExistingResources)) {
+    if (!configuredStateKeys.has(staleName)) {
+      provisionedResources[staleName] = staleMeta;
+      const staleKind = staleMeta.kind ?? staleMeta.driver ?? "unknown";
+      driverWarnings.push(
+        `State resource "${staleName}" (${staleKind}) is still registered from a previous configuration but removed from wtlane.toml; preserving its metadata in registry.json. Run "wtlane down" to destroy it or restore [state.${staleName}] in wtlane.toml.`,
+      );
+    }
+  }
+
+  const newlyCreated: Array<{
+    readonly name: string;
+    readonly config: StateDriverConfig;
+    readonly meta: ResourceMetadata;
+  }> = [];
+
+  let registryView: Registry = phase1RegistrySnapshot;
+
+  const rollbackAfterFailure = async (): Promise<void> => {
+    // 1. Best-effort external teardown ONLY for truly brand-new resources not
+    //    previously registered in `originalEntry.resources`.
+    for (const item of [...newlyCreated].reverse()) {
+      try {
+        const driver = driverRegistry.get(item.config.driver, item.name);
+        const rollbackCtx: DriverContext = {
+          projectName: config.project.name,
+          workspaceId: worktree.workspaceId,
+          slug,
+          slot: reservedAllocation.slot,
+          worktreePath: worktree.path,
+          primaryWorktreePath: worktree.primaryWorktreePath,
+          repoCommonDir: worktree.gitCommonDir,
+          isPrimary: worktree.isPrimary,
+          baseVars,
+          hostEnv,
+          registry: registryView,
+          existingMeta: item.meta,
+          forceTerminate: Boolean(options.forceTerminate),
+        };
+        await driver.teardown(item.name, item.config, item.meta, rollbackCtx);
+      } catch {
+        // Best-effort rollback so the original failure is preserved.
+      }
+    }
+
+    // 2. Short-lock registry rollback: undo Phase 1 reservation without
+    //    clobbering concurrent updates to other workspaces.
+    try {
+      await updateRegistry((current) => {
+        const nextWorkspaces = { ...current.workspaces };
+        if (originalEntry) {
+          nextWorkspaces[worktree.workspaceId] = originalEntry;
+        } else {
+          delete nextWorkspaces[worktree.workspaceId];
+        }
+        return {
+          ...current,
+          workspaces: nextWorkspaces,
+          updated_at: new Date().toISOString(),
+        };
+      }, registryOptions);
+    } catch {
+      // Best-effort registry rollback; preserve original failure.
+    }
+  };
+
+  try {
+    for (const [stateName, stateConfig] of stateEntries) {
+      const driver = driverRegistry.get(stateConfig.driver, stateName);
+      const existingMeta = preExistingResources[stateName];
+      const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+      const reservedMeta = reservedRedisMeta[stateName];
+
+      const driverCtx: DriverContext = {
+        projectName: config.project.name,
+        workspaceId: worktree.workspaceId,
+        slug,
+        slot: allocation.slot,
+        worktreePath: worktree.path,
+        primaryWorktreePath: worktree.primaryWorktreePath,
+        repoCommonDir: worktree.gitCommonDir,
+        isPrimary: worktree.isPrimary,
+        baseVars,
+        hostEnv,
+        registry: registryView,
+        existingMeta,
+        reservedMeta,
+        forceTerminate: Boolean(options.forceTerminate),
+      };
+
+      const provisionResult =
+        options.resetState && existingMeta && existingKind === stateConfig.driver
+          ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
+          : await driver.provision(stateName, stateConfig, driverCtx);
+
+      provisionedResources[stateName] = provisionResult.meta;
+      stateTemplateVars[stateName] = provisionResult.templateVars;
+      if (provisionResult.warnings?.length) {
+        driverWarnings.push(...provisionResult.warnings);
+      }
+      if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
+        newlyCreated.push({
+          name: stateName,
+          config: stateConfig,
+          meta: provisionResult.meta,
+        });
+      }
+
+      registryView = withWorkspaceResourcesInView(
+        registryView,
+        worktree,
+        slug,
+        allocation.slot,
+        allocation.ports,
+        {
+          ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
+          ...provisionedResources,
+        },
+      );
+    }
+
     const wtContext = buildWorktreeTemplateContext(worktree, slug, allocation.slot);
     const rendered = renderEnv({
       config,
@@ -158,6 +443,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ports: allocation.ports,
       baseVars,
       hostEnv,
+      stateContext: stateTemplateVars,
     });
 
     const fuse = await assertPrimaryFuse({
@@ -170,58 +456,72 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       allowPrimaryState: options.unsafeAllowPrimaryState,
     });
 
-    const delivery = await deliverEnvFile(worktree.path, config, rendered);
-
     const now = new Date().toISOString();
     const nextEntry: WorkspaceRegistryEntry = {
       workspace_id: worktree.workspaceId,
       repo_common_dir: worktree.gitCommonDir,
       worktree_path: worktree.path,
       slug,
+      state: "active",
       slot: allocation.slot,
       ports: allocation.ports,
-      resources: existing?.resources ?? {},
+      resources: provisionedResources,
       routes: rendered.routeRegistryEntries,
       updated_at: now,
     };
 
-    result = {
+    // Validate registry safety before delivering env files or committing Phase 2.
+    assertRegistrySafe(nextEntry);
+
+    const delivery = await deliverEnvFile(worktree.path, config, rendered);
+
+    // Phase 2 (short lock): commit final active workspace entry to registry.json.
+    await updateRegistry(
+      (current) => ({
+        ...current,
+        workspaces: {
+          ...current.workspaces,
+          [worktree.workspaceId]: nextEntry,
+        },
+        updated_at: now,
+      }),
+      registryOptions,
+    );
+
+    const warnings = [...driverWarnings, ...fuse.warnings];
+
+    return {
       worktree,
       configPath,
       slug,
       slot: allocation.slot,
       reusedSlot: allocation.reused,
       ports: allocation.ports,
+      resources: provisionedResources,
       routes: rendered.routes,
       env: rendered.mergedVars,
       delivery,
-      warnings: fuse.warnings,
+      warnings,
     };
-
-    return {
-      ...current,
-      workspaces: {
-        ...current.workspaces,
-        [worktree.workspaceId]: nextEntry,
-      },
-      updated_at: now,
-    };
-  }, registryOptions);
-
-  if (!result) {
-    throw new CliError("INTERNAL_ERROR", "wtlane up failed to produce a workspace result");
+  } catch (error) {
+    await rollbackAfterFailure();
+    throw error;
   }
-
-  return result;
 }
 
-export type DownOptions = CommonWorkflowOptions;
+export interface DownOptions extends CommonWorkflowOptions {
+  readonly keepState?: boolean;
+}
 
 export interface DownResult {
   readonly worktree: WorktreeInfo;
   readonly removed: boolean;
+  readonly keepState: boolean;
+  readonly workspaceState: "removed" | "stopped" | "unregistered";
   readonly releasedSlot: number | null;
   readonly releasedPorts: Record<string, number>;
+  readonly tornDownResources: Record<string, ResourceMetadata>;
+  readonly keptResources: Record<string, ResourceMetadata>;
   readonly cleanup: CleanupEnvResult;
   readonly warnings: readonly string[];
 }
@@ -230,14 +530,20 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const worktree = await detectWorktree(options.worktreePath);
   const loaded = await tryFindAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
+  const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+  const keepState = Boolean(options.keepState);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
 
-  let removed = false;
-  let releasedSlot: number | null = null;
-  let releasedPorts: Record<string, number> = {};
+  // Phase 1 (short lock): read current workspace entry and release lock before
+  // performing any external teardown or filesystem cleanup.
+  const registrySnapshot = await readRegistryLocked(registryOptions);
+  const snapshotEntry = registrySnapshot.workspaces[worktree.workspaceId];
+
+  const tornDownResources: Record<string, ResourceMetadata> = {};
+  const keptResources: Record<string, ResourceMetadata> = {};
   let cleanup: CleanupEnvResult = {
     outputMode: loaded?.config.env.output_mode ?? "none",
     cleaned: false,
@@ -245,19 +551,91 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     warnings: [],
   };
 
-  await updateRegistry(async (current) => {
-    const existing = current.workspaces[worktree.workspaceId];
-    if (loaded) {
-      cleanup = await cleanupEnvFile(worktree.path, loaded.config);
-    }
+  // Unlocked external I/O phase: teardown external state drivers (unless
+  // --keep-state) and clean managed env files without holding registry.lock.
+  if (snapshotEntry && Object.keys(snapshotEntry.resources).length > 0) {
+    if (keepState) {
+      Object.assign(keptResources, snapshotEntry.resources);
+    } else {
+      const baseVars = loaded
+        ? await loadBaseEnvFiles(worktree.primaryWorktreePath, loaded.config.env.base_files)
+        : {};
 
+      for (const [resName, resMeta] of Object.entries(snapshotEntry.resources)) {
+        const kind = resMeta.kind ?? resMeta.driver;
+        if (!kind) {
+          continue;
+        }
+        const driver = driverRegistry.get(kind, resName);
+        const stateConfig = loaded?.config.state[resName];
+        const driverCtx: DriverContext = {
+          projectName: loaded?.config.project.name ?? path.basename(worktree.primaryWorktreePath),
+          workspaceId: worktree.workspaceId,
+          slug: snapshotEntry.slug,
+          slot: snapshotEntry.slot,
+          worktreePath: worktree.path,
+          primaryWorktreePath: worktree.primaryWorktreePath,
+          repoCommonDir: worktree.gitCommonDir,
+          isPrimary: worktree.isPrimary,
+          baseVars,
+          hostEnv,
+          registry: registrySnapshot,
+          existingMeta: resMeta,
+        };
+        await driver.teardown(resName, stateConfig, resMeta, driverCtx);
+        tornDownResources[resName] = resMeta;
+      }
+    }
+  }
+
+  if (loaded) {
+    cleanup = await cleanupEnvFile(worktree.path, loaded.config);
+  }
+
+  // Phase 2 (short lock): commit final removal or `state: "stopped"` record.
+  let removed = false;
+  let workspaceState: "removed" | "stopped" | "unregistered" = "unregistered";
+  let releasedSlot: number | null = null;
+  let releasedPorts: Record<string, number> = {};
+
+  await updateRegistry((current) => {
+    const existing = current.workspaces[worktree.workspaceId];
     if (!existing) {
       return current;
     }
 
+    const wasActive = existing.state !== "stopped";
+    const hasResources = Object.keys(existing.resources).length > 0;
+    const now = new Date().toISOString();
+
+    if (keepState && hasResources) {
+      removed = wasActive;
+      workspaceState = "stopped";
+      releasedSlot = wasActive ? existing.slot : null;
+      releasedPorts = wasActive ? { ...existing.ports } : {};
+
+      const stoppedEntry: WorkspaceRegistryEntry = {
+        ...existing,
+        state: "stopped",
+        ports: {},
+        routes: {},
+        updated_at: now,
+      };
+
+      return {
+        ...current,
+        workspaces: {
+          ...current.workspaces,
+          [worktree.workspaceId]: stoppedEntry,
+        },
+        updated_at: now,
+      };
+    }
+
     removed = true;
-    releasedSlot = existing.slot;
-    releasedPorts = { ...existing.ports };
+    workspaceState = "removed";
+    releasedSlot = wasActive ? existing.slot : null;
+    releasedPorts = wasActive ? { ...existing.ports } : {};
 
     const nextWorkspaces = { ...current.workspaces };
     delete nextWorkspaces[worktree.workspaceId];
@@ -265,15 +643,19 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     return {
       ...current,
       workspaces: nextWorkspaces,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     };
   }, registryOptions);
 
   return {
     worktree,
     removed,
+    keepState,
+    workspaceState,
     releasedSlot,
     releasedPorts,
+    tornDownResources,
+    keptResources,
     cleanup,
     warnings: cleanup.warnings,
   };
@@ -298,10 +680,11 @@ export interface StatusWorkspaceItem {
   readonly repo_common_dir: string;
   readonly slug: string;
   readonly path: string;
-  readonly health: "active" | "orphaned";
+  readonly health: "active" | "stopped" | "orphaned";
   readonly is_current: boolean;
   readonly slot: number;
   readonly ports: Record<string, number>;
+  readonly resources: Record<string, ResourceMetadata>;
   readonly routes: Record<string, StatusRoutePreview>;
   readonly updated_at: string;
 }
@@ -382,7 +765,11 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
 
   for (const entry of filteredEntries) {
     const pathPresent = await fileExists(entry.worktree_path);
-    let health: "active" | "orphaned" = pathPresent ? "active" : "orphaned";
+    let health: "active" | "stopped" | "orphaned" = pathPresent
+      ? entry.state === "stopped"
+        ? "stopped"
+        : "active"
+      : "orphaned";
 
     if (pathPresent) {
       const gitWorktrees = await getLiveGitWorktrees(entry);
@@ -426,6 +813,7 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
       is_current: currentWorktree?.workspaceId === entry.workspace_id,
       slot: entry.slot,
       ports: entry.ports,
+      resources: entry.resources,
       routes,
       updated_at: entry.updated_at,
     });
@@ -465,12 +853,13 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
 
   const registry = await readRegistry(registryOptions);
   const existing = registry.workspaces[worktree.workspaceId];
+  const isActive = Boolean(existing && existing.state !== "stopped");
 
   let slug: string;
   let slot: number;
   let ports: Record<string, number>;
 
-  if (existing) {
+  if (existing && isActive) {
     slug = existing.slug;
     const allConfiguredPresent = Object.keys(config.ports.services).every((svc) =>
       Object.hasOwn(existing.ports, svc),
@@ -488,7 +877,10 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
       ports = allocation.ports;
     }
   } else {
-    slug = resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, registry);
+    slug =
+      existing && !isSlugOccupiedByOther(existing.slug, worktree.workspaceId, registry)
+        ? existing.slug
+        : resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, registry);
     const allocation = await allocatePortSlot({
       workspaceId: worktree.workspaceId,
       portsConfig: config.ports,
@@ -499,6 +891,63 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
   }
 
   const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
+  const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+  const stateContext: Record<string, Record<string, string>> = {};
+  const previewResources: Record<string, ResourceMetadata> = { ...(existing?.resources ?? {}) };
+  let registryView: Registry = withWorkspaceResourcesInView(
+    registry,
+    worktree,
+    slug,
+    slot,
+    ports,
+    previewResources,
+  );
+
+  for (const [stateName, stateConfig] of Object.entries(config.state)) {
+    const driver = driverRegistry.get(stateConfig.driver, stateName);
+    const existingMeta = existing?.resources[stateName];
+    const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+    const matchedMeta = existingKind === stateConfig.driver ? existingMeta : undefined;
+
+    const driverCtx: DriverContext = {
+      projectName: config.project.name,
+      workspaceId: worktree.workspaceId,
+      slug,
+      slot,
+      worktreePath: worktree.path,
+      primaryWorktreePath: worktree.primaryWorktreePath,
+      repoCommonDir: worktree.gitCommonDir,
+      isPrimary: worktree.isPrimary,
+      baseVars,
+      hostEnv,
+      registry: registryView,
+      existingMeta: matchedMeta,
+    };
+
+    const vars = await driver.resolveTemplateVars(stateName, stateConfig, matchedMeta, driverCtx);
+    stateContext[stateName] = vars;
+
+    // Track previewed Redis DB lease in memory so multiple Redis state entries
+    // in the same config preview distinct DB indices without touching disk.
+    if (stateConfig.driver === "redis" && !matchedMeta && vars.db && vars.host && vars.port) {
+      previewResources[stateName] = {
+        kind: "redis",
+        strategy: "db_index",
+        host: vars.host,
+        port: Number.parseInt(vars.port, 10),
+        db: Number.parseInt(vars.db, 10),
+      };
+      registryView = withWorkspaceResourcesInView(
+        registryView,
+        worktree,
+        slug,
+        slot,
+        ports,
+        previewResources,
+      );
+    }
+  }
+
   const wtContext = buildWorktreeTemplateContext(worktree, slug, slot);
   const rendered = renderEnv({
     config,
@@ -506,6 +955,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
     ports,
     baseVars,
     hostEnv,
+    stateContext,
   });
 
   const fuse = await assertPrimaryFuse({
@@ -525,7 +975,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
     ports,
     rendered,
     warnings: fuse.warnings,
-    registered: Boolean(existing),
+    registered: isActive,
   };
 }
 
@@ -567,24 +1017,27 @@ export async function prepareExecContext(
 
   const registry = await readRegistry(registryOptions);
   const existing = registry.workspaces[worktree.workspaceId];
+  const isActive = Boolean(existing && existing.state !== "stopped");
 
   let slug: string;
   let renderedEnv: Record<string, string>;
   let priorWarnings: readonly string[];
   let autoUpped: boolean;
 
-  if (!existing) {
+  if (!isActive) {
     if (options.autoUp === false) {
-      throw new CliError(
-        "WORKTREE_NOT_INITIALIZED",
-        `Worktree "${worktree.path}" is not initialized in wtlane registry. Run "wtlane up" first or omit --no-auto-up.`,
-      );
+      const reason =
+        existing?.state === "stopped"
+          ? `Worktree "${worktree.path}" is stopped (state kept via --keep-state). Run "wtlane up" first or omit --no-auto-up.`
+          : `Worktree "${worktree.path}" is not initialized in wtlane registry. Run "wtlane up" first or omit --no-auto-up.`;
+      throw new CliError("WORKTREE_NOT_INITIALIZED", reason);
     }
 
     const upResult = await runUp({
       worktreePath: worktree.path,
       registry: registryOptions,
       env: hostEnv,
+      driverRegistry: options.driverRegistry,
       unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
     });
 
@@ -597,6 +1050,7 @@ export async function prepareExecContext(
       worktreePath: worktree.path,
       registry: registryOptions,
       env: hostEnv,
+      driverRegistry: options.driverRegistry,
       unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
     });
 
@@ -812,10 +1266,11 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   if (composeFile) {
     lines.push(
       "",
-      "[state.infra]",
-      'driver = "docker-compose"',
-      `compose_files = [${tomlString(composeFile)}]`,
-      `project_name_prefix = ${tomlString(`wtlane_${prefixSegment}`)}`,
+      "# Docker Compose state driver lands in M3; uncomment once available:",
+      "# [state.infra]",
+      '# driver = "docker-compose"',
+      `# compose_files = [${tomlString(composeFile)}]`,
+      `# project_name_prefix = ${tomlString(`wtlane_${prefixSegment}`)}`,
     );
   }
 

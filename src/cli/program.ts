@@ -15,6 +15,7 @@ import {
   runStatus,
   runUp,
 } from "../core/orchestrator.js";
+import type { ResourceMetadata } from "../core/registry-schema.js";
 import type { WorktreeInfo } from "../core/worktree.js";
 import {
   CliError,
@@ -96,6 +97,32 @@ function toWorkspaceInfo(worktree: WorktreeInfo | null, slug?: string): JsonWork
     is_primary: worktree.isPrimary,
     branch: worktree.branch ?? worktree.shortHead ?? undefined,
   };
+}
+
+function formatResourceSummary(name: string, meta: ResourceMetadata): string {
+  const kind = meta.kind ?? meta.driver ?? "unknown";
+  if (kind === "postgres") {
+    const target = meta.schema
+      ? `${meta.database ?? ""}/${meta.schema}`
+      : (meta.database ?? meta.name ?? "");
+    const endpoint = meta.host && meta.port ? `@${meta.host}:${meta.port}` : "";
+    return `${name}=postgres:${target}${endpoint}`;
+  }
+  if (kind === "sqlite") {
+    return `${name}=sqlite:${meta.path ?? meta.name ?? ""}`;
+  }
+  if (kind === "redis") {
+    const db = meta.db ?? meta.db_index;
+    const endpoint = meta.host && meta.port ? `${meta.host}:${meta.port}` : "redis";
+    return `${name}=redis:${endpoint}/db${db ?? "?"}`;
+  }
+  return `${name}=${kind}:${meta.project_name ?? meta.name ?? ""}`;
+}
+
+function formatResourcesList(resources: Readonly<Record<string, ResourceMetadata>>): string {
+  return Object.entries(resources)
+    .map(([name, meta]) => formatResourceSummary(name, meta))
+    .join(", ");
 }
 
 function isEnvShellFormat(value: string): value is EnvShellFormat {
@@ -270,19 +297,32 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("up")
     .description(getSubcommandDescription("up"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--reset-state", "Destroy and re-provision isolated state resources for this worktree")
+    .option(
+      "--force-terminate",
+      "Allow terminating active connections on PostgreSQL template database when error 55006 occurs",
+    )
     .option(
       "--unsafe-allow-primary-state",
       "Allow writing env even if linked worktree points to primary database state",
     )
     .option("--json", "Output machine-readable JSON envelope")
     .action(
-      async (cmdOpts: { worktree?: string; unsafeAllowPrimaryState?: boolean; json?: boolean }) => {
+      async (cmdOpts: {
+        worktree?: string;
+        resetState?: boolean;
+        forceTerminate?: boolean;
+        unsafeAllowPrimaryState?: boolean;
+        json?: boolean;
+      }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
           const result = await runUp({
             worktreePath: cmdOpts.worktree ?? baseCwd,
             registry: registryOpts,
             env: baseEnv,
+            resetState: Boolean(cmdOpts.resetState),
+            forceTerminate: Boolean(cmdOpts.forceTerminate),
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
           });
 
@@ -297,6 +337,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 slot: result.slot,
                 reused_slot: result.reusedSlot,
                 ports: result.ports,
+                resources: result.resources,
                 routes: result.routes,
                 output_mode: result.delivery.outputMode,
                 env_file: result.delivery.targetPath,
@@ -311,6 +352,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             const portEntries = Object.entries(result.ports);
             if (portEntries.length > 0) {
               writeStdout(`  Ports: ${portEntries.map(([k, v]) => `${k}=${v}`).join(", ")}\n`);
+            }
+            const resourceSummary = formatResourcesList(result.resources);
+            if (resourceSummary) {
+              writeStdout(`  State: ${resourceSummary}\n`);
             }
             const routeEntries = Object.entries(result.routes);
             if (routeEntries.length > 0) {
@@ -336,14 +381,19 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("down")
     .description(getSubcommandDescription("down"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option(
+      "--keep-state",
+      "Keep isolated state resources intact while cleaning env files and releasing ports",
+    )
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { worktree?: string; json?: boolean }) => {
+    .action(async (cmdOpts: { worktree?: string; keepState?: boolean; json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
         const result = await runDown({
           worktreePath: cmdOpts.worktree ?? baseCwd,
           registry: registryOpts,
           env: baseEnv,
+          keepState: Boolean(cmdOpts.keepState),
         });
 
         emitWarnings(result.warnings);
@@ -355,8 +405,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             workspace,
             {
               removed: result.removed,
+              keep_state: result.keepState,
+              workspace_state: result.workspaceState,
               released_slot: result.releasedSlot,
               released_ports: result.releasedPorts,
+              torn_down_resources: result.tornDownResources,
+              kept_resources: result.keptResources,
               env_cleaned: result.cleanup.cleaned,
               env_file: result.cleanup.targetPath,
               output_mode: result.cleanup.outputMode,
@@ -365,14 +419,30 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           );
           writeStdout(formatJsonEnvelope(envelope));
         } else if (result.removed) {
-          writeStdout(
-            `Workspace "${result.worktree.baseSlug}" torn down (released slot ${result.releasedSlot})\n`,
-          );
+          const slotNote =
+            result.releasedSlot !== null
+              ? `released slot ${result.releasedSlot}`
+              : "ports already released";
+          const actionLabel =
+            result.workspaceState === "stopped" ? "stopped (state kept)" : "torn down";
+          writeStdout(`Workspace "${result.worktree.baseSlug}" ${actionLabel} (${slotNote})\n`);
+          const tornDownSummary = formatResourcesList(result.tornDownResources);
+          if (tornDownSummary) {
+            writeStdout(`  Destroyed state: ${tornDownSummary}\n`);
+          }
+          const keptSummary = formatResourcesList(result.keptResources);
+          if (keptSummary) {
+            writeStdout(`  Kept state (--keep-state): ${keptSummary}\n`);
+          }
           if (result.cleanup.cleaned && result.cleanup.targetPath) {
             writeStdout(
               `  Cleaned env (${result.cleanup.outputMode}): ${result.cleanup.targetPath}\n`,
             );
           }
+        } else if (result.workspaceState === "stopped") {
+          writeStdout(
+            `Workspace "${result.worktree.baseSlug}" is already stopped with kept state resources (run "wtlane down" without --keep-state to destroy them)\n`,
+          );
         } else {
           writeStdout(
             `Workspace "${result.worktree.baseSlug}" is not registered (nothing to remove)\n`,
@@ -422,12 +492,16 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             const portSummary = Object.entries(ws.ports)
               .map(([k, v]) => `${k}:${v}`)
               .join(", ");
+            const resourceSummary = formatResourcesList(ws.resources);
             const routeSummary = Object.entries(ws.routes)
               .map(([k, r]) => `${k}=${r.url}`)
               .join(", ");
             writeStdout(`${marker} ${ws.slug} [${ws.health}] slot=${ws.slot} ${ws.path}\n`);
             if (portSummary) {
               writeStdout(`    ports:  ${portSummary}\n`);
+            }
+            if (resourceSummary) {
+              writeStdout(`    state:  ${resourceSummary}\n`);
             }
             if (routeSummary) {
               writeStdout(`    routes: ${routeSummary}\n`);

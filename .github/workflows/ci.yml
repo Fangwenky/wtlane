@@ -20,7 +20,29 @@ jobs:
     name: CI (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # M2 integration tests will add postgres:16-alpine and redis:7-alpine services here.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wtlane
+          POSTGRES_PASSWORD: wtlane_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wtlane -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,6 +66,10 @@ jobs:
         run: pnpm typecheck
 
       - name: Test
+        env:
+          WTLANE_TEST_POSTGRES_URL: postgres://wtlane:wtlane_ci_password@127.0.0.1:5432/postgres
+          WTLANE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          WTLANE_REQUIRE_CONTAINER_TESTS: "1"
         run: pnpm test
 
       - name: Build

@@ -8,9 +8,10 @@ import {
 import { ConfigValidationError } from "../config/errors.js";
 import { LockTimeoutError } from "../core/lock.js";
 import { PortAllocationError } from "../core/ports.js";
-import { PrimaryFuseError } from "../core/primary-fuse.js";
+import { PrimaryFuseError, sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import { RegistrySecurityError } from "../core/registry-schema.js";
 import { GitWorktreeError } from "../core/worktree.js";
+import { DriverError } from "../drivers/errors.js";
 
 export interface JsonWorkspaceInfo {
   readonly workspace_id?: string;
@@ -58,9 +59,21 @@ export function classifyCliError(error: unknown): {
   if (error instanceof CliError) {
     return {
       code: error.code,
-      message: error.message,
+      message: sanitizeDiagnosticText(error.message),
       details: error.details,
       exitCode: error.exitCode,
+    };
+  }
+  if (error instanceof DriverError) {
+    return {
+      code: error.code,
+      message: sanitizeDiagnosticText(error.message),
+      details: {
+        driver: error.driver,
+        ...(error.stateName ? { state: error.stateName } : {}),
+        ...(typeof error.details === "object" && error.details !== null ? error.details : {}),
+      },
+      exitCode: 1,
     };
   }
   if (error instanceof PrimaryFuseError) {
@@ -155,13 +168,13 @@ export function classifyCliError(error: unknown): {
   if (error instanceof Error) {
     return {
       code: "INTERNAL_ERROR",
-      message: error.message,
+      message: sanitizeDiagnosticText(error.message),
       exitCode: 1,
     };
   }
   return {
     code: "INTERNAL_ERROR",
-    message: String(error),
+    message: sanitizeDiagnosticText(String(error)),
     exitCode: 1,
   };
 }

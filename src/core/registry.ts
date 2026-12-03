@@ -70,6 +70,19 @@ export async function readRegistry(options: RegistryOptions = {}): Promise<Regis
   return readRegistryUnlocked(registryPath);
 }
 
+/**
+ * Reads `registry.json` under a brief `registry.lock` critical section without
+ * modifying or rewriting the file on disk.
+ */
+export async function readRegistryLocked(options: RegistryOptions = {}): Promise<Registry> {
+  const stateDir = resolveStateDir(options);
+  await ensureStateDir(stateDir);
+  const registryPath = resolveRegistryPath({ stateDir });
+  const lockPath = resolveRegistryLockPath({ stateDir });
+
+  return withFileLock(lockPath, () => readRegistryUnlocked(registryPath), options.lock);
+}
+
 export async function writeRegistry(
   registry: Registry,
   options: RegistryOptions = {},

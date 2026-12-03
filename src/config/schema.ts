@@ -111,11 +111,15 @@ export const envConfigSchema = z
 export const postgresStateSchema = z
   .object({
     driver: z.literal("postgres"),
-    mode: z.enum(["database", "schema"]).default("database"),
+    mode: z.enum(["database", "template", "schema"]).default("database"),
+    strategy: z.enum(["template", "schema"]).optional(),
     admin_url_env: z.string().trim().min(1).default("WTLANE_PG_ADMIN_URL"),
     url_env: z.string().trim().min(1).default("DATABASE_URL"),
     prefix: dbPrefixSchema.default(WTLANE_DB_PREFIX),
     template: z.string().trim().min(1).optional(),
+    template_db: z.string().trim().min(1).optional(),
+    maintenance_db: z.string().trim().min(1).optional(),
+    terminate_template_connections: z.boolean().optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
     seed_cmd: z.string().trim().min(1).optional(),
     host: z.string().trim().min(1).optional(),
@@ -127,6 +131,7 @@ export const sqliteStateSchema = z
   .object({
     driver: z.literal("sqlite"),
     mode: z.enum(["copy", "empty"]).default("copy"),
+    strategy: z.enum(["copy", "empty"]).optional(),
     source: z.string().trim().min(1).optional(),
     target: z.string().trim().min(1),
     url_env: z.string().trim().min(1).optional(),
@@ -137,12 +142,16 @@ export const sqliteStateSchema = z
 export const redisStateSchema = z
   .object({
     driver: z.literal("redis"),
-    mode: z.enum(["db-index", "key-prefix", "instance"]).default("db-index"),
+    mode: z.enum(["db-index", "db_index", "key-prefix", "instance"]).default("db-index"),
+    strategy: z.enum(["db_index", "db-index"]).optional(),
     url_env: z.string().trim().min(1).default("REDIS_URL"),
     admin_url_env: z.string().trim().min(1).optional(),
     prefix: dbPrefixSchema.default(WTLANE_DB_PREFIX),
     db_min: z.number().int().min(0).max(15).default(1),
     db_max: z.number().int().min(0).max(15).default(15),
+    db_range: z
+      .tuple([z.number().int().min(0).max(15), z.number().int().min(0).max(15)])
+      .optional(),
     host: z.string().trim().min(1).optional(),
     port: portSchema.optional(),
   })
@@ -265,14 +274,27 @@ export const wtlaneConfigSchema = z
     }
 
     for (const [stateName, stateDef] of Object.entries(config.state)) {
-      if (stateDef.driver === "redis" && stateDef.db_min > stateDef.db_max) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["state", stateName, "db_min"],
-          message: `db_min (${stateDef.db_min}) must be <= db_max (${stateDef.db_max})`,
-        });
+      if (stateDef.driver === "redis") {
+        if (stateDef.db_min > stateDef.db_max) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["state", stateName, "db_min"],
+            message: `db_min (${stateDef.db_min}) must be <= db_max (${stateDef.db_max})`,
+          });
+        }
+        if (stateDef.db_range && stateDef.db_range[0] > stateDef.db_range[1]) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["state", stateName, "db_range"],
+            message: `db_range start (${stateDef.db_range[0]}) must be <= end (${stateDef.db_range[1]})`,
+          });
+        }
       }
-      if (stateDef.driver === "sqlite" && stateDef.mode === "copy" && !stateDef.source) {
+      if (
+        stateDef.driver === "sqlite" &&
+        (stateDef.strategy ?? stateDef.mode) === "copy" &&
+        !stateDef.source
+      ) {
         ctx.addIssue({
           code: "custom",
           path: ["state", stateName, "source"],

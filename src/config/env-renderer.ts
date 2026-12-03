@@ -590,6 +590,18 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
     }
   }
 
+  // Populate default state `url_env` bindings when state template variables are available.
+  // Explicit `[env.vars]` entries evaluated next can still override or customize them.
+  for (const [stateName, stateDef] of Object.entries(config.state)) {
+    if ("url_env" in stateDef && stateDef.url_env) {
+      const stateVars = stateContext[stateName];
+      if (stateVars?.url !== undefined) {
+        assertValidEnvVarName(stateDef.url_env);
+        overrideVars[stateDef.url_env] = stateVars.url;
+      }
+    }
+  }
+
   // Render `[env.vars]` in declared order, allowing references to base vars,
   // earlier overrides, and host `process.env` without dumping host env into output.
   for (const [varName, rawTemplate] of Object.entries(config.env.vars)) {

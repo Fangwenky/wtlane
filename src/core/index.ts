@@ -59,6 +59,7 @@ export {
   type PrimaryFuseViolation,
   type PrimaryFuseViolationKind,
   safeDecodeURIComponent,
+  sanitizeDiagnosticText,
   sanitizeUrlCredentials,
 } from "./primary-fuse.js";
 export {
@@ -66,6 +67,7 @@ export {
   parseRegistryData,
   type RegistryOptions,
   readRegistry,
+  readRegistryLocked,
   updateRegistry,
   writeRegistry,
 } from "./registry.js";
@@ -81,7 +83,9 @@ export {
   resourceMetadataSchema,
   routeRegistryEntrySchema,
   type WorkspaceRegistryEntry,
+  type WorkspaceState,
   workspaceRegistryEntrySchema,
+  workspaceStateSchema,
 } from "./registry-schema.js";
 export {
   canonicalizePath,
