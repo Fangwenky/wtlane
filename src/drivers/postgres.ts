@@ -71,6 +71,9 @@ function defaultClientFactory(connectionString: string): PostgresClientLike {
         connectionTimeoutMillis: 10_000,
         query_timeout: 30_000,
       });
+      // Prevent unhandled 'error' events from crashing Node if the backend
+      // terminates the connection asynchronously (query promises still reject).
+      client.on("error", () => {});
       await client.connect();
     },
     query: async (text: string, values?: readonly unknown[]) => {

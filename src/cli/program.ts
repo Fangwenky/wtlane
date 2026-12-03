@@ -406,6 +406,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             {
               removed: result.removed,
               keep_state: result.keepState,
+              workspace_state: result.workspaceState,
               released_slot: result.releasedSlot,
               released_ports: result.releasedPorts,
               torn_down_resources: result.tornDownResources,
@@ -418,9 +419,13 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           );
           writeStdout(formatJsonEnvelope(envelope));
         } else if (result.removed) {
-          writeStdout(
-            `Workspace "${result.worktree.baseSlug}" torn down (released slot ${result.releasedSlot})\n`,
-          );
+          const slotNote =
+            result.releasedSlot !== null
+              ? `released slot ${result.releasedSlot}`
+              : "ports already released";
+          const actionLabel =
+            result.workspaceState === "stopped" ? "stopped (state kept)" : "torn down";
+          writeStdout(`Workspace "${result.worktree.baseSlug}" ${actionLabel} (${slotNote})\n`);
           const tornDownSummary = formatResourcesList(result.tornDownResources);
           if (tornDownSummary) {
             writeStdout(`  Destroyed state: ${tornDownSummary}\n`);
@@ -434,6 +439,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               `  Cleaned env (${result.cleanup.outputMode}): ${result.cleanup.targetPath}\n`,
             );
           }
+        } else if (result.workspaceState === "stopped") {
+          writeStdout(
+            `Workspace "${result.worktree.baseSlug}" is already stopped with kept state resources (run "wtlane down" without --keep-state to destroy them)\n`,
+          );
         } else {
           writeStdout(
             `Workspace "${result.worktree.baseSlug}" is not registered (nothing to remove)\n`,

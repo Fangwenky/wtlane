@@ -154,6 +154,21 @@ function resolveRedisUrls(
   return { connectUrl, templateBaseUrl, host, port };
 }
 
+export function resolveRedisTargetEndpoint(
+  stateName: string,
+  config: RedisStateConfig | undefined,
+  meta: ResourceMetadata | undefined,
+  ctx: Pick<DriverContext, "baseVars" | "hostEnv">,
+): {
+  readonly host: string;
+  readonly port: number;
+  readonly range: readonly [number, number];
+} {
+  const { host, port } = resolveRedisUrls(stateName, config, meta, ctx as DriverContext);
+  const range = resolveRedisDbRange(config, stateName);
+  return { host, port, range };
+}
+
 export function buildRedisConnectionUrl(baseUrl: URL, db: number): string {
   const url = new URL(baseUrl.toString());
   url.pathname = `/${db}`;

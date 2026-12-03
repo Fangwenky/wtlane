@@ -449,5 +449,27 @@ protect_main_db = false
     });
     expect(malformedPctTrip.blocked).toBe(true);
     expect(JSON.stringify(malformedPctTrip.violations)).not.toContain("topsecret");
+
+    // 6. When admin_url_env collides with state url_env (e.g. both set to DATABASE_URL),
+    //    the app database variable must NEVER be excluded from primary-db fuse checks.
+    const sameAdminAndAppConfig = parseWtlaneConfig(`
+version = 1
+[project]
+name = "admin-url-collision"
+[state.db]
+driver = "postgres"
+admin_url_env = "DATABASE_URL"
+url_env = "DATABASE_URL"
+`);
+    const collisionRes = await evaluatePrimaryFuse({
+      config: sameAdminAndAppConfig,
+      isPrimary: false,
+      primaryWorktreePath: "/repo/main",
+      worktreePath: "/repo/wt",
+      primaryEnv: { DATABASE_URL: "postgres://admin:secret@127.0.0.1:5432/prod_db" },
+      candidateEnv: { DATABASE_URL: "postgres://admin:secret@127.0.0.1:5432/prod_db" },
+    });
+    expect(collisionRes.blocked).toBe(true);
+    expect(collisionRes.violations[0]?.candidateKey).toBe("DATABASE_URL");
   });
 });

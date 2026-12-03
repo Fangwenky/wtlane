@@ -348,28 +348,50 @@ function extractSearchPathFromOptions(optionsStr: string | null | undefined): st
   return lastRawValue !== null ? normalizeSearchPathValue(lastRawValue) : null;
 }
 
-function collectControlPlaneEnvKeys(config: WtlaneConfig): Set<string> {
-  const keys = new Set<string>(["WTLANE_PG_ADMIN_URL"]);
-  for (const stateDef of Object.values(config.state)) {
-    if ("admin_url_env" in stateDef && stateDef.admin_url_env) {
-      keys.add(stateDef.admin_url_env);
-    }
-  }
-  return keys;
+interface ControlPlaneFilter {
+  readonly ignoredKeys: ReadonlySet<string>;
+  readonly appUrlEnvKeys: ReadonlySet<string>;
 }
 
-function isControlPlaneEnvKey(key: string, ignoredKeys: ReadonlySet<string>): boolean {
-  return ignoredKeys.has(key) || key.startsWith("WTLANE_");
+function collectControlPlaneEnvFilter(config: WtlaneConfig): ControlPlaneFilter {
+  const appUrlEnvKeys = new Set<string>();
+  for (const stateDef of Object.values(config.state)) {
+    if ("url_env" in stateDef && stateDef.url_env) {
+      appUrlEnvKeys.add(stateDef.url_env);
+    }
+  }
+
+  const ignoredKeys = new Set<string>();
+  if (!appUrlEnvKeys.has("WTLANE_PG_ADMIN_URL")) {
+    ignoredKeys.add("WTLANE_PG_ADMIN_URL");
+  }
+  for (const stateDef of Object.values(config.state)) {
+    if (
+      "admin_url_env" in stateDef &&
+      stateDef.admin_url_env &&
+      !appUrlEnvKeys.has(stateDef.admin_url_env)
+    ) {
+      ignoredKeys.add(stateDef.admin_url_env);
+    }
+  }
+  return { ignoredKeys, appUrlEnvKeys };
+}
+
+function isControlPlaneEnvKey(key: string, filter: ControlPlaneFilter): boolean {
+  if (filter.appUrlEnvKeys.has(key)) {
+    return false;
+  }
+  return filter.ignoredKeys.has(key) || key.startsWith("WTLANE_");
 }
 
 function extractPostgresTargets(
   env: Readonly<Record<string, string>>,
-  ignoredKeys: ReadonlySet<string>,
+  filter: ControlPlaneFilter,
 ): PostgresTarget[] {
   const targets: PostgresTarget[] = [];
 
   for (const [key, rawValue] of Object.entries(env)) {
-    if (isControlPlaneEnvKey(key, ignoredKeys)) {
+    if (isControlPlaneEnvKey(key, filter)) {
       continue;
     }
     const value = rawValue.trim();
@@ -425,12 +447,12 @@ function extractPostgresTargets(
 
 function extractRedisTargets(
   env: Readonly<Record<string, string>>,
-  ignoredKeys: ReadonlySet<string>,
+  filter: ControlPlaneFilter,
 ): RedisTarget[] {
   const targets: RedisTarget[] = [];
 
   for (const [key, rawValue] of Object.entries(env)) {
-    if (isControlPlaneEnvKey(key, ignoredKeys)) {
+    if (isControlPlaneEnvKey(key, filter)) {
       continue;
     }
     const value = rawValue.trim();
@@ -542,12 +564,12 @@ function extractSqliteRawPath(key: string, rawValue: string): string | null {
 async function extractSqliteTargets(
   env: Readonly<Record<string, string>>,
   baseDir: string,
-  ignoredKeys: ReadonlySet<string>,
+  filter: ControlPlaneFilter,
 ): Promise<SqliteTarget[]> {
   const targets: SqliteTarget[] = [];
 
   for (const [key, rawValue] of Object.entries(env)) {
-    if (isControlPlaneEnvKey(key, ignoredKeys)) {
+    if (isControlPlaneEnvKey(key, filter)) {
       continue;
     }
     const rawPath = extractSqliteRawPath(key, rawValue);
@@ -592,11 +614,11 @@ export async function evaluatePrimaryFuse(
     }
   };
 
-  const ignoredKeys = collectControlPlaneEnvKeys(input.config);
+  const controlPlaneFilter = collectControlPlaneEnvFilter(input.config);
 
   // 1. PostgreSQL equivalence check
-  const primaryPg = extractPostgresTargets(input.primaryEnv, ignoredKeys);
-  const candidatePg = extractPostgresTargets(input.candidateEnv, ignoredKeys);
+  const primaryPg = extractPostgresTargets(input.primaryEnv, controlPlaneFilter);
+  const candidatePg = extractPostgresTargets(input.candidateEnv, controlPlaneFilter);
   for (const cand of candidatePg) {
     for (const prim of primaryPg) {
       if (
@@ -618,8 +640,8 @@ export async function evaluatePrimaryFuse(
   }
 
   // 2. Redis equivalence check
-  const primaryRedis = extractRedisTargets(input.primaryEnv, ignoredKeys);
-  const candidateRedis = extractRedisTargets(input.candidateEnv, ignoredKeys);
+  const primaryRedis = extractRedisTargets(input.primaryEnv, controlPlaneFilter);
+  const candidateRedis = extractRedisTargets(input.candidateEnv, controlPlaneFilter);
   for (const cand of candidateRedis) {
     for (const prim of primaryRedis) {
       if (cand.host === prim.host && cand.port === prim.port && cand.db === prim.db) {
@@ -637,8 +659,8 @@ export async function evaluatePrimaryFuse(
 
   // 3. SQLite canonical file path equivalence check
   const [primarySqlite, candidateSqlite] = await Promise.all([
-    extractSqliteTargets(input.primaryEnv, input.primaryWorktreePath, ignoredKeys),
-    extractSqliteTargets(input.candidateEnv, input.worktreePath, ignoredKeys),
+    extractSqliteTargets(input.primaryEnv, input.primaryWorktreePath, controlPlaneFilter),
+    extractSqliteTargets(input.candidateEnv, input.worktreePath, controlPlaneFilter),
   ]);
   for (const cand of candidateSqlite) {
     for (const prim of primarySqlite) {

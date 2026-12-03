@@ -67,6 +67,7 @@ export {
   parseRegistryData,
   type RegistryOptions,
   readRegistry,
+  readRegistryLocked,
   updateRegistry,
   writeRegistry,
 } from "./registry.js";
@@ -82,7 +83,9 @@ export {
   resourceMetadataSchema,
   routeRegistryEntrySchema,
   type WorkspaceRegistryEntry,
+  type WorkspaceState,
   workspaceRegistryEntrySchema,
+  workspaceStateSchema,
 } from "./registry-schema.js";
 export {
   canonicalizePath,

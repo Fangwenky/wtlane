@@ -9,6 +9,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,14 +28,19 @@ import {
   allocateRedisDbIndex,
   assertPgTeardownAllowed,
   assertRedisFlushAllowed,
+  assertSafeSqlitePathChars,
   assertSqliteTeardownAllowed,
+  backupWithNodeSqlite,
+  backupWithSqliteCli,
   buildPostgresConnectionUrl,
   buildPostgresIsolatedName,
   buildRedisConnectionUrl,
   createDefaultDriverRegistry,
   type DriverContext,
   DriverError,
+  DriverRegistry,
   encodeRespCommand,
+  escapeSqliteCliArg,
   PG_DROP_RETRY_BACKOFF_MS,
   PG_MAX_IDENTIFIER_BYTES,
   type PgQueryResult,
@@ -46,9 +52,11 @@ import {
   type RedisClientLike,
   RedisDriver,
   type RedisResourceMeta,
+  RespRedisClient,
   SqliteDriver,
   type SqliteResourceMeta,
 } from "../../src/drivers/index.js";
+import { resolveRegistryLockPath } from "../../src/utils/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -923,6 +931,337 @@ target = ".wtlane/dev.db"
       const downOk = await runDown({ worktreePath: linkedDir, registry: { stateDir } });
       expect(downOk.removed).toBe(true);
       await expect(access(path.join(linkedDir, ".wtlane", "dev.db"))).rejects.toThrow();
+    });
+
+    it("supports quotes and backslashes in SQLite filenames while rejecting control characters at all 3 backup entry points", async () => {
+      const root = await makeTempDir("wtlane-sqlite-chars-");
+      const primaryDir = path.join(root, "primary");
+      const wtDir = path.join(root, "wt");
+      await mkdir(primaryDir, { recursive: true });
+      await mkdir(wtDir, { recursive: true });
+
+      const specialName = `dev'quote"slash\\db.sqlite`;
+      const sourcePath = path.join(primaryDir, specialName);
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(sourcePath);
+      db.exec("PRAGMA journal_mode = WAL; CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('ok');");
+
+      try {
+        // Legal filename with `'`, `"`, and `\` succeeds via Tier 1 (`node:sqlite`) AND Tier 2 (`sqlite3` CLI).
+        const destTier1 = path.join(wtDir, `copy1'quote"slash\\db.sqlite`);
+        await backupWithNodeSqlite(sourcePath, destTier1);
+        const check1 = new DatabaseSync(destTier1, { readOnly: true });
+        expect(check1.prepare("SELECT v FROM t").all()).toEqual([{ v: "ok" }]);
+        check1.close();
+
+        const destTier2 = path.join(wtDir, `copy2'quote"slash\\db.sqlite`);
+        await backupWithSqliteCli(sourcePath, destTier2);
+        const check2 = new DatabaseSync(destTier2, { readOnly: true });
+        expect(check2.prepare("SELECT v FROM t").all()).toEqual([{ v: "ok" }]);
+        check2.close();
+      } finally {
+        db.close();
+      }
+
+      // Control characters (`\n`, `\r`, `\0`, `\t`, DEL) rejected at all 3 entry points.
+      const forbiddenInputs = [
+        "dev\n.shell id.db",
+        "dev\r.backup evil.db",
+        "dev\0evil.db",
+        "dev\tevil.db",
+        "dev\x7fevil.db",
+      ];
+      const driver = new SqliteDriver();
+      const ctx = makeBaseContext({ primaryWorktreePath: primaryDir, worktreePath: wtDir });
+
+      for (const bad of forbiddenInputs) {
+        expect(() => assertSafeSqlitePathChars(bad)).toThrow(DriverError);
+        expect(() => escapeSqliteCliArg(bad)).toThrow(DriverError);
+        await expect(backupWithNodeSqlite(bad, path.join(wtDir, "out.db"))).rejects.toMatchObject({
+          code: "SQLITE_PATH_SECURITY",
+        });
+        await expect(backupWithNodeSqlite(sourcePath, bad)).rejects.toMatchObject({
+          code: "SQLITE_PATH_SECURITY",
+        });
+        await expect(
+          driver.provision(
+            "local",
+            { driver: "sqlite", mode: "copy", source: specialName, target: bad },
+            ctx,
+          ),
+        ).rejects.toMatchObject({ code: "SQLITE_PATH_SECURITY" });
+      }
+    });
+
+    it("handles TCP frame fragmentation, coalescing, invalid RESP lengths, and socket cleanup on ACL AUTH failure", async () => {
+      // Strict numeric header validation rejects trailing garbage in `:`, `$`, `*`.
+      for (const malformed of ["$12abc\r\n", ":12x\r\n", "*3foo\r\n", ": 5\r\n", "$+4\r\n"]) {
+        expect(() => parseRespFrame(Buffer.from(malformed))).toThrow(DriverError);
+      }
+
+      // 1. Local mock TCP server sending fragmented (1-byte chunks) AND coalesced (pipelined) frames.
+      const frameServer = net.createServer((socket) => {
+        let seen = 0;
+        socket.on("data", () => {
+          seen += 1;
+          if (seen === 1) {
+            // Split `$4\r\nPONG\r\n` into tiny 1-byte TCP chunks.
+            const bytes = Buffer.from("$4\r\nPONG\r\n");
+            bytes.forEach((b, idx) => {
+              setTimeout(() => {
+                if (!socket.destroyed) {
+                  socket.write(Buffer.from([b]));
+                }
+              }, idx * 5);
+            });
+          } else if (seen === 2) {
+            // Coalesce TWO frames (`+OK\r\n` + `:7\r\n`) into a single TCP write!
+            socket.write(Buffer.from("+OK\r\n:7\r\n"));
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) => frameServer.listen(0, "127.0.0.1", resolve));
+      const frameAddr = frameServer.address();
+      if (!frameAddr || typeof frameAddr === "string") {
+        throw new Error("Expected TCP server address");
+      }
+
+      const client = new RespRedisClient({
+        host: "127.0.0.1",
+        port: frameAddr.port,
+        tls: false,
+        timeoutMs: 2_000,
+      });
+
+      try {
+        await client.connect();
+        expect(await client.ping()).toBe("PONG");
+        // Queue two commands so the server coalesces both responses into a single chunk.
+        const [sel, num] = await Promise.all([client.select(2), client.command(["DBSIZE"])]);
+        expect(sel).toBe("OK");
+        expect(num).toBe(7);
+      } finally {
+        await client.close();
+        // Calling close() a second time on an already-closed socket must resolve immediately.
+        await client.close();
+        await new Promise<void>((resolve) => frameServer.close(() => resolve()));
+      }
+
+      // 2. Local mock TCP server rejecting ACL AUTH -> client closes socket immediately without leaking handles.
+      let serverSawSocketClose = false;
+      let resolveServerClosed: (() => void) | undefined;
+      const serverClosedPromise = new Promise<void>((resolve) => {
+        resolveServerClosed = resolve;
+      });
+
+      const authFailServer = net.createServer((socket) => {
+        socket.on("close", () => {
+          serverSawSocketClose = true;
+          resolveServerClosed?.();
+        });
+        socket.once("data", () => {
+          socket.write(Buffer.from("-WRONGPASS invalid username-password pair\r\n"));
+        });
+      });
+
+      await new Promise<void>((resolve) => authFailServer.listen(0, "127.0.0.1", resolve));
+      const authAddr = authFailServer.address();
+      if (!authAddr || typeof authAddr === "string") {
+        throw new Error("Expected TCP server address");
+      }
+
+      const badAuthClient = new RespRedisClient({
+        host: "127.0.0.1",
+        port: authAddr.port,
+        tls: false,
+        username: "alice",
+        password: "wrong-password",
+        timeoutMs: 2_000,
+      });
+
+      try {
+        await expect(badAuthClient.connect()).rejects.toMatchObject({
+          code: "REDIS_OPERATION_FAILED",
+        });
+        // Server must observe socket closure promptly (no leaked socket handle).
+        await Promise.race([
+          serverClosedPromise,
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("Socket was not closed after AUTH failure")), 1_500),
+          ),
+        ]);
+        expect(serverSawSocketClose).toBe(true);
+        // Subsequent close() must not hang on already-destroyed socket.
+        await badAuthClient.close();
+      } finally {
+        await new Promise<void>((resolve) => authFailServer.close(() => resolve()));
+      }
+    });
+
+    it("preserves pre-existing resources on --reset-state mid-failure, warns on removed state config, and releases registry.lock during external driver I/O", async () => {
+      const root = await makeTempDir("wtlane-p1-orchestrator-");
+      const stateDir = await makeTempDir("wtlane-p1-orchestrator-state-");
+      const mainDir = path.join(root, "main");
+      const linkedDir = path.join(root, "linked");
+      await mkdir(mainDir, { recursive: true });
+
+      await git(mainDir, ["init", "-b", "main"]);
+      const { DatabaseSync } = await import("node:sqlite");
+      const srcDb = new DatabaseSync(path.join(mainDir, "dev.db"));
+      srcDb.exec("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('seed');");
+      srcDb.close();
+
+      await writeFile(
+        path.join(mainDir, "wtlane.toml"),
+        `
+version = 1
+[project]
+name = "p1-checks"
+[ports]
+pool = [56100, 56199]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+[env.vars]
+PORT = "{{ports.web}}"
+SQLITE_URL = "{{state.local.url}}"
+REDIS_URL = "{{state.cache.url}}"
+[state.local]
+driver = "sqlite"
+mode = "copy"
+source = "dev.db"
+target = ".wtlane/dev.db"
+[state.cache]
+driver = "redis"
+mode = "db-index"
+url_env = "REDIS_URL"
+db_range = [1, 5]
+`,
+        "utf8",
+      );
+      await git(mainDir, ["add", "."]);
+      await git(mainDir, ["commit", "-m", "init"]);
+      await git(mainDir, ["worktree", "add", "-b", "feat/p1", linkedDir]);
+
+      const lockPath = resolveRegistryLockPath({ stateDir });
+      let lockPresentDuringProvision = false;
+      let lockPresentDuringTeardown = false;
+      let failRedisReset = false;
+
+      const makeMockRedis = (): RedisClientLike => ({
+        connect: async () => {
+          try {
+            await access(lockPath);
+            lockPresentDuringProvision = true;
+          } catch {
+            // Expected: registry.lock MUST NOT be held during external Redis I/O!
+          }
+        },
+        ping: async () => "PONG",
+        select: async () => "OK",
+        flushdb: async () => {
+          if (failRedisReset) {
+            throw new Error("simulated redis reset failure");
+          }
+          try {
+            await access(lockPath);
+            lockPresentDuringTeardown = true;
+          } catch {
+            // Expected: registry.lock MUST NOT be held during external teardown!
+          }
+          return "OK";
+        },
+        close: async () => {},
+      });
+
+      const driverRegistry = new DriverRegistry()
+        .register(new PostgresDriver())
+        .register(new SqliteDriver())
+        .register(new RedisDriver({ clientFactory: makeMockRedis }));
+
+      // 1. Initial `up`: succeeds and never holds registry.lock during external Redis I/O.
+      const initialUp = await runUp({
+        worktreePath: linkedDir,
+        registry: { stateDir },
+        driverRegistry,
+      });
+      expect(lockPresentDuringProvision).toBe(false);
+      const localDbPath = initialUp.resources.local?.path;
+      expect(localDbPath).toBeDefined();
+
+      // 2. `--reset-state` where SQLite resets cleanly (`created: true`) and Redis fails:
+      //    pre-existing SQLite DB MUST NOT be deleted by rollback, and registry MUST preserve both resources!
+      failRedisReset = true;
+      await expect(
+        runUp({
+          worktreePath: linkedDir,
+          registry: { stateDir },
+          driverRegistry,
+          resetState: true,
+        }),
+      ).rejects.toThrow(/simulated redis reset failure/);
+      failRedisReset = false;
+
+      // Pre-existing SQLite file must STILL exist on disk!
+      if (localDbPath) {
+        await expect(access(localDbPath)).resolves.toBeUndefined();
+      }
+      const regAfterFailedReset = await readRegistry({ stateDir });
+      const wsEntry = Object.values(regAfterFailedReset.workspaces)[0];
+      expect(wsEntry?.resources.local?.kind).toBe("sqlite");
+      expect(wsEntry?.resources.cache?.kind).toBe("redis");
+
+      // 3. Remove `[state.cache]` from wtlane.toml and re-run `up`:
+      //    old `cache` metadata MUST be preserved in registry.json with a clear warning!
+      await writeFile(
+        path.join(linkedDir, "wtlane.toml"),
+        `
+version = 1
+[project]
+name = "p1-checks"
+[ports]
+pool = [56100, 56199]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+[env.vars]
+PORT = "{{ports.web}}"
+SQLITE_URL = "{{state.local.url}}"
+[state.local]
+driver = "sqlite"
+mode = "copy"
+source = "dev.db"
+target = ".wtlane/dev.db"
+`,
+        "utf8",
+      );
+      const upAfterConfigRemove = await runUp({
+        worktreePath: linkedDir,
+        registry: { stateDir },
+        driverRegistry,
+      });
+      expect(upAfterConfigRemove.resources.cache?.kind).toBe("redis");
+      expect(upAfterConfigRemove.warnings.some((w) => w.includes('"cache"'))).toBe(true);
+      expect(upAfterConfigRemove.warnings.some((w) => w.includes("wtlane down"))).toBe(true);
+
+      // 4. `down` tears down BOTH `local` and preserved `cache` without holding registry.lock!
+      const downRes = await runDown({
+        worktreePath: linkedDir,
+        registry: { stateDir },
+        driverRegistry,
+      });
+      expect(lockPresentDuringTeardown).toBe(false);
+      expect(downRes.tornDownResources.local?.kind).toBe("sqlite");
+      expect(downRes.tornDownResources.cache?.kind).toBe("redis");
+      const regAfterDown = await readRegistry({ stateDir });
+      expect(Object.keys(regAfterDown.workspaces)).toHaveLength(0);
     });
   });
 });

@@ -25,6 +25,7 @@ export {
   RedisDriver,
   type RedisDriverOptions,
   resolveRedisDbRange,
+  resolveRedisTargetEndpoint,
 } from "./redis.js";
 export {
   encodeRespCommand,
@@ -42,9 +43,11 @@ export {
   DriverRegistry,
 } from "./registry.js";
 export {
+  assertSafeSqlitePathChars,
   assertSqliteTeardownAllowed,
   backupWithNodeSqlite,
   backupWithSqliteCli,
+  escapeSqliteCliArg,
   resolveSqliteStrategy,
   type SqliteBackupFn,
   SqliteDriver,

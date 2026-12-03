@@ -253,12 +253,17 @@ export const routeRegistryEntrySchema = z
   })
   .strict();
 
+export const workspaceStateSchema = z.enum(["active", "stopped"]);
+export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
+
 export const workspaceRegistryEntrySchema = z
   .object({
     workspace_id: z.string().min(1),
     repo_common_dir: z.string().min(1),
     worktree_path: z.string().min(1),
     slug: z.string().min(1),
+    /** Lifecycle state; omitted entries default to `"active"` for backwards compatibility. */
+    state: workspaceStateSchema.optional(),
     slot: z.number().int().min(0),
     ports: z.record(z.string().min(1), portSchema),
     resources: z.record(z.string().min(1), resourceMetadataSchema),

@@ -39,6 +39,23 @@ function isRespError(value: ParsedRespItem): value is RespErrorPayload {
   );
 }
 
+const RESP_INTEGER_PATTERN = /^-?\d+$/;
+
+function parseStrictRespInt(line: string, label: string): number {
+  if (!RESP_INTEGER_PATTERN.test(line)) {
+    throw new DriverError("REDIS_PROTOCOL_ERROR", "redis", `Invalid RESP2 ${label}: "${line}"`);
+  }
+  const num = Number.parseInt(line, 10);
+  if (!Number.isSafeInteger(num)) {
+    throw new DriverError(
+      "REDIS_PROTOCOL_ERROR",
+      "redis",
+      `Out-of-range RESP2 ${label}: "${line}"`,
+    );
+  }
+  return num;
+}
+
 function findCrlf(buf: Buffer, start: number): number {
   for (let i = start; i + 1 < buf.length; i += 1) {
     if (buf[i] === 0x0d && buf[i + 1] === 0x0a) {
@@ -78,27 +95,13 @@ export function parseRespFrame(buf: Buffer, offset = 0): ParseResult | null {
 
   // `:` Integer
   if (prefix === 0x3a) {
-    const num = Number.parseInt(line, 10);
-    if (Number.isNaN(num)) {
-      throw new DriverError(
-        "REDIS_PROTOCOL_ERROR",
-        "redis",
-        `Invalid RESP2 integer response: "${line}"`,
-      );
-    }
+    const num = parseStrictRespInt(line, "integer response");
     return { value: num, nextOffset: afterLine };
   }
 
   // `$` Bulk String
   if (prefix === 0x24) {
-    const byteLen = Number.parseInt(line, 10);
-    if (Number.isNaN(byteLen)) {
-      throw new DriverError(
-        "REDIS_PROTOCOL_ERROR",
-        "redis",
-        `Invalid RESP2 bulk string length: "${line}"`,
-      );
-    }
+    const byteLen = parseStrictRespInt(line, "bulk string length");
     if (byteLen === -1) {
       return { value: null, nextOffset: afterLine };
     }
@@ -128,14 +131,7 @@ export function parseRespFrame(buf: Buffer, offset = 0): ParseResult | null {
 
   // `*` Array
   if (prefix === 0x2a) {
-    const count = Number.parseInt(line, 10);
-    if (Number.isNaN(count)) {
-      throw new DriverError(
-        "REDIS_PROTOCOL_ERROR",
-        "redis",
-        `Invalid RESP2 array length: "${line}"`,
-      );
-    }
+    const count = parseStrictRespInt(line, "array length");
     if (count === -1) {
       return { value: null, nextOffset: afterLine };
     }
@@ -303,7 +299,12 @@ export class RespRedisClient implements RedisClientLike {
       socket.once("error", onConnectError);
     });
 
-    await this.authenticateIfNeeded();
+    try {
+      await this.authenticateIfNeeded();
+    } catch (error) {
+      await this.close().catch(() => {});
+      throw error;
+    }
   }
 
   private async authenticateIfNeeded(): Promise<void> {
@@ -507,6 +508,10 @@ export class RespRedisClient implements RedisClientLike {
       new DriverError("REDIS_OPERATION_FAILED", "redis", "Redis connection closed"),
     );
     await new Promise<void>((resolve) => {
+      if (socket.destroyed || socket.closed) {
+        resolve();
+        return;
+      }
       socket.once("close", () => resolve());
       socket.end();
       socket.destroy();

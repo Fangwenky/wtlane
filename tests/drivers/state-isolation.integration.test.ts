@@ -216,9 +216,29 @@ target = ".wtlane/dev.db"
       });
       expect(downKeep.removed).toBe(true);
       expect(downKeep.keepState).toBe(true);
+      expect(downKeep.workspaceState).toBe("stopped");
       expect(downKeep.keptResources.local?.path).toBe(alphaDbPath);
       expect(downKeep.tornDownResources).toEqual({});
       await expect(access(path.join(wtAlpha, ".env.wtlane"))).rejects.toThrow();
+
+      // Stopped entry must remain in registry.json with empty ports/routes & preserved resources.
+      const regWhileStopped = await readRegistry({ stateDir });
+      const stoppedAlpha = Object.values(regWhileStopped.workspaces).find(
+        (w) => w.worktree_path === wtAlpha,
+      );
+      expect(stoppedAlpha?.state).toBe("stopped");
+      expect(stoppedAlpha?.ports).toEqual({});
+      expect(stoppedAlpha?.routes).toEqual({});
+      expect(stoppedAlpha?.resources.local?.path).toBe(alphaDbPath);
+
+      // `status` reports `stopped`; `env` reports `registered: false`; `exec --no-auto-up` refuses.
+      const statusStopped = await runStatus({ worktreePath: mainDir, registry: { stateDir } });
+      expect(statusStopped.workspaces.find((w) => w.slug === "feat-alpha")?.health).toBe("stopped");
+      const envStopped = await runEnv({ worktreePath: wtAlpha, registry: { stateDir } });
+      expect(envStopped.registered).toBe(false);
+      await expect(
+        prepareExecContext({ worktreePath: wtAlpha, registry: { stateDir }, autoUp: false }),
+      ).rejects.toThrow(/stopped/i);
 
       const checkAKept = new DatabaseSync(alphaDbPath, { readOnly: true });
       expect(checkAKept.prepare("SELECT label FROM items ORDER BY id").all()).toEqual([
@@ -227,19 +247,26 @@ target = ".wtlane/dev.db"
       ]);
       checkAKept.close();
 
-      // Re-up reuses kept DB; normal `down` removes target DB + -wal/-shm.
-      await runUp({ worktreePath: wtAlpha, registry: { stateDir } });
+      // Re-up reuses kept DB and restores active state; normal `down` removes target DB + -wal/-shm.
+      const resumedAlpha = await runUp({ worktreePath: wtAlpha, registry: { stateDir } });
+      expect(resumedAlpha.slug).toBe(upAlpha.slug);
       await writeFile(`${alphaDbPath}-wal`, "wal", "utf8");
       await writeFile(`${alphaDbPath}-shm`, "shm", "utf8");
       const downFull = await runDown({ worktreePath: wtAlpha, registry: { stateDir } });
+      expect(downFull.workspaceState).toBe("removed");
       expect(downFull.tornDownResources.local?.path).toBe(alphaDbPath);
       await expect(access(alphaDbPath)).rejects.toThrow();
       await expect(access(`${alphaDbPath}-wal`)).rejects.toThrow();
       await expect(access(`${alphaDbPath}-shm`)).rejects.toThrow();
 
-      // Clean up beta too.
-      await runDown({ worktreePath: wtBeta, registry: { stateDir } });
+      // Clean up beta directly from `stopped` state (down --keep-state -> down).
+      await runDown({ worktreePath: wtBeta, registry: { stateDir }, keepState: true });
+      const betaFinalDown = await runDown({ worktreePath: wtBeta, registry: { stateDir } });
+      expect(betaFinalDown.workspaceState).toBe("removed");
+      expect(betaFinalDown.tornDownResources.local?.path).toBe(betaDbPath);
       await expect(access(betaDbPath)).rejects.toThrow();
+      const regFinal = await readRegistry({ stateDir });
+      expect(Object.keys(regFinal.workspaces)).toHaveLength(0);
     } finally {
       primaryWriter.close();
     }
@@ -871,6 +898,144 @@ db_range = [1, 2]
 
         // Re-up wt1 and then full `down` to leave zero residue.
         await runUp({ worktreePath: wt1, registry: { stateDir } });
+      } finally {
+        await runDown({ worktreePath: wt1, registry: { stateDir } }).catch(() => {});
+        await runDown({ worktreePath: wt2, registry: { stateDir } }).catch(() => {});
+      }
+    });
+
+    it("keeps stopped workspace resources and Redis db_index leases across down --keep-state while releasing ports and supporting teardown from stopped", async () => {
+      const templateUrl = replacePgDb(PG_TEST_URL, templateDbName);
+      // 1-slot port pool [56500, 56509] proves stopped entries release ports for other worktrees!
+      const { mainDir, stateDir, worktrees } = await createRepoWithWorktrees(
+        `
+version = 1
+[project]
+name = "keep-state-lease"
+[ports]
+pool = [56500, 56509]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+[state.db]
+driver = "postgres"
+strategy = "template"
+template = "${templateDbName}"
+admin_url_env = "WTLANE_PG_ADMIN_URL"
+url_env = "DATABASE_URL"
+[state.local]
+driver = "sqlite"
+mode = "copy"
+source = "dev.db"
+target = ".wtlane/dev.db"
+[state.cache]
+driver = "redis"
+mode = "db-index"
+url_env = "REDIS_URL"
+db_range = [1, 4]
+`,
+        `DATABASE_URL=${templateUrl}\nWTLANE_PG_ADMIN_URL=${PG_TEST_URL}\nREDIS_URL=${REDIS_TEST_URL}\n`,
+        ["feat/wt1", "feat/wt2"],
+      );
+
+      const { DatabaseSync } = await import("node:sqlite");
+      const srcDb = new DatabaseSync(path.join(mainDir, "dev.db"));
+      srcDb.exec("PRAGMA journal_mode = WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);");
+      srcDb.close();
+
+      const wt1 = requireDefined(worktrees["feat/wt1"], "wt1");
+      const wt2 = requireDefined(worktrees["feat/wt2"], "wt2");
+
+      try {
+        // 1. Provision wt1 -> occupies sole port slot 0, PG DB, SQLite, and Redis DB 1.
+        const up1 = await runUp({ worktreePath: wt1, registry: { stateDir } });
+        const wt1PgDb = requireDefined(up1.resources.db?.database, "wt1 PG db");
+        const wt1SqlitePath = requireDefined(up1.resources.local?.path, "wt1 SQLite path");
+        const wt1RedisDb = requireDefined(up1.resources.cache?.db, "wt1 Redis db");
+        const wt1DbUrl = requireDefined(up1.env.DATABASE_URL, "wt1 DATABASE_URL");
+
+        await withPgClient(wt1DbUrl, async (c) => {
+          await c.query("INSERT INTO notes (label) VALUES ('wt1-persisted')");
+        });
+        const sq1 = new DatabaseSync(wt1SqlitePath);
+        sq1.exec("INSERT INTO kv VALUES ('k', 'wt1-sqlite-kept');");
+        sq1.close();
+        await withRedisClient(REDIS_TEST_URL, wt1RedisDb, async (r) => {
+          await r.command(["SET", "lease_guard", "wt1-redis-kept"]);
+        });
+
+        // 2. `down --keep-state` on wt1 -> registry retains `state: "stopped"`, clears ports/routes, keeps all 3 resources.
+        const downKeep = await runDown({
+          worktreePath: wt1,
+          registry: { stateDir },
+          keepState: true,
+        });
+        expect(downKeep.workspaceState).toBe("stopped");
+        expect(downKeep.releasedSlot).toBe(0);
+
+        const regStopped = await readRegistry({ stateDir });
+        const wt1Record = Object.values(regStopped.workspaces).find((w) => w.worktree_path === wt1);
+        expect(wt1Record?.state).toBe("stopped");
+        expect(wt1Record?.ports).toEqual({});
+        expect(wt1Record?.routes).toEqual({});
+        expect(wt1Record?.resources.db?.database).toBe(wt1PgDb);
+        expect(wt1Record?.resources.local?.path).toBe(wt1SqlitePath);
+        expect(wt1Record?.resources.cache?.db).toBe(wt1RedisDb);
+
+        const statusStopped = await runStatus({ worktreePath: mainDir, registry: { stateDir } });
+        const wt1Status = statusStopped.workspaces.find((w) => w.slug === up1.slug);
+        expect(wt1Status?.health).toBe("stopped");
+        expect(wt1Status?.resources.cache?.db).toBe(wt1RedisDb);
+
+        // 3. Provision wt2 while wt1 is stopped:
+        //    - wt2 MUST be able to allocate port slot 0 (proving stopped released ports!)
+        //    - wt2 MUST NOT steal wt1's reserved Redis db_index!
+        const up2 = await runUp({ worktreePath: wt2, registry: { stateDir } });
+        expect(up2.slot).toBe(0);
+        expect(up2.resources.cache?.db).not.toBe(wt1RedisDb);
+
+        // Clean up wt2 so slot 0 is free again.
+        await runDown({ worktreePath: wt2, registry: { stateDir } });
+
+        // 4. Re-run `up` on stopped wt1 -> reuses original slug, PG DB, SQLite, and Redis DB 1, restores `active`.
+        const reUp1 = await runUp({ worktreePath: wt1, registry: { stateDir } });
+        expect(reUp1.slug).toBe(up1.slug);
+        expect(reUp1.resources.db?.database).toBe(wt1PgDb);
+        expect(reUp1.resources.local?.path).toBe(wt1SqlitePath);
+        expect(reUp1.resources.cache?.db).toBe(wt1RedisDb);
+        expect(
+          await withRedisClient(REDIS_TEST_URL, wt1RedisDb, (r) =>
+            r.command(["GET", "lease_guard"]),
+          ),
+        ).toBe("wt1-redis-kept");
+
+        // 5. Enter `stopped` once more, then run normal `down` directly on stopped wt1 -> destroys ALL resources & removes entry.
+        await runDown({ worktreePath: wt1, registry: { stateDir }, keepState: true });
+        const finalDown = await runDown({ worktreePath: wt1, registry: { stateDir } });
+        expect(finalDown.removed).toBe(true);
+        expect(finalDown.workspaceState).toBe("removed");
+        expect(finalDown.tornDownResources.db?.database).toBe(wt1PgDb);
+        expect(finalDown.tornDownResources.local?.path).toBe(wt1SqlitePath);
+        expect(finalDown.tornDownResources.cache?.db).toBe(wt1RedisDb);
+
+        const pgRemaining = await withPgClient(
+          PG_TEST_URL,
+          async (c) =>
+            (await c.query("SELECT 1 FROM pg_database WHERE datname = $1", [wt1PgDb])).rowCount,
+        );
+        expect(pgRemaining).toBe(0);
+        await expect(access(wt1SqlitePath)).rejects.toThrow();
+        expect(
+          await withRedisClient(REDIS_TEST_URL, wt1RedisDb, (r) =>
+            r.command(["GET", "lease_guard"]),
+          ),
+        ).toBeNull();
+        const finalReg = await readRegistry({ stateDir });
+        expect(Object.keys(finalReg.workspaces)).toHaveLength(0);
       } finally {
         await runDown({ worktreePath: wt1, registry: { stateDir } }).catch(() => {});
         await runDown({ worktreePath: wt2, registry: { stateDir } }).catch(() => {});

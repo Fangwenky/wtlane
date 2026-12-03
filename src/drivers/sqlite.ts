@@ -44,14 +44,36 @@ export function resolveSqliteStrategy(config: SqliteStateConfig): "copy" | "empt
   return config.strategy ?? config.mode;
 }
 
+/**
+ * Rejects any path containing ASCII control characters (0x00–0x1F, 0x7F),
+ * including NUL bytes, newlines (`\n`, `\r`), and tabs (`\t`), preventing
+ * dot-command or SQL newline injection in SQLite backups.
+ */
+export function assertSafeSqlitePathChars(value: string, label = "path", stateName?: string): void {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new DriverError(
+        "SQLITE_PATH_SECURITY",
+        "sqlite",
+        `SQLite ${label} contains forbidden control characters (0x${code.toString(16).padStart(2, "0")})`,
+        { stateName },
+      );
+    }
+  }
+}
+
 async function resolveSafeSqlitePath(
   rootDir: string,
   relPath: string,
   label: string,
   stateName: string,
 ): Promise<string> {
+  assertSafeSqlitePathChars(relPath, label, stateName);
   try {
-    return await resolvePathInsideRoot(rootDir, relPath);
+    const resolved = await resolvePathInsideRoot(rootDir, relPath);
+    assertSafeSqlitePathChars(resolved, label, stateName);
+    return resolved;
   } catch (error) {
     if (error instanceof EnvPathSecurityError) {
       throw new DriverError(
@@ -69,7 +91,8 @@ function escapeSqlSingleQuotes(value: string): string {
   return value.replace(/'/g, "''");
 }
 
-function escapeSqliteCliArg(value: string): string {
+export function escapeSqliteCliArg(value: string): string {
+  assertSafeSqlitePathChars(value, "CLI backup path");
   // Double-quote argument for sqlite3 dot-command `.backup "..."`
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
@@ -82,6 +105,9 @@ export async function backupWithNodeSqlite(
   sourcePath: string,
   tempDestPath: string,
 ): Promise<void> {
+  assertSafeSqlitePathChars(sourcePath, "source path");
+  assertSafeSqlitePathChars(tempDestPath, "backup destination path");
+
   const sqliteModule = await import("node:sqlite");
   const { DatabaseSync } = sqliteModule;
 
