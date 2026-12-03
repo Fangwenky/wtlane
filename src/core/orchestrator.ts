@@ -11,6 +11,7 @@ import {
   parseDotenv,
   type RenderEnvResult,
   type RenderedRoute,
+  type RouteProxyResolution,
   renderEnv,
   type WorktreeTemplateContext,
 } from "../config/env-renderer.js";
@@ -25,9 +26,23 @@ import {
   resolveRedisTargetEndpoint,
   type StateTemplateValue,
 } from "../drivers/index.js";
+import {
+  createDefaultProxyManager,
+  formatRouteHost,
+  formatRouteUrl,
+  isValidSubdomain,
+  type PreparedProxyResolution,
+  type ProxyBackendKind,
+  type ProxyContext,
+  ProxyError,
+  type ProxyManager,
+  type ProxyProtocol,
+  type ProxyRouteTarget,
+  reloadBuiltinProxyIfRunning,
+} from "../proxy/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
-import { assertPrimaryFuse } from "./primary-fuse.js";
+import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
 import {
   type RegistryOptions,
   readRegistry,
@@ -55,6 +70,7 @@ export interface CommonWorkflowOptions {
   readonly registry?: RegistryOptions;
   readonly env?: NodeJS.ProcessEnv;
   readonly driverRegistry?: DriverRegistry;
+  readonly proxyManager?: ProxyManager;
 }
 
 export interface LoadedWorktreeConfig {
@@ -131,6 +147,7 @@ export interface UpOptions extends CommonWorkflowOptions {
   readonly resetState?: boolean;
   readonly forceTerminate?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
+  readonly noProxy?: boolean;
 }
 
 export interface UpResult {
@@ -142,6 +159,11 @@ export interface UpResult {
   readonly ports: Record<string, number>;
   readonly resources: Record<string, ResourceMetadata>;
   readonly routes: Record<string, RenderedRoute>;
+  readonly proxyBackend: ProxyBackendKind;
+  readonly proxyProtocol: ProxyProtocol;
+  readonly proxyPort: number;
+  readonly proxyFallbackReason?: string;
+  readonly aliases: readonly string[];
   readonly env: Record<string, string>;
   readonly delivery: DeliverEnvResult;
   readonly warnings: readonly string[];
@@ -196,6 +218,45 @@ function withWorkspaceResourcesInView(
   };
 }
 
+function collectPortlessAliasesFromEntry(entry: WorkspaceRegistryEntry): string[] {
+  const aliases = new Set<string>();
+  for (const alias of entry.aliases ?? []) {
+    if (isValidSubdomain(alias)) {
+      aliases.add(alias);
+    }
+  }
+  for (const route of Object.values(entry.routes)) {
+    if (route.proxy_mode !== "portless") {
+      continue;
+    }
+    if (route.subdomain && isValidSubdomain(route.subdomain)) {
+      aliases.add(route.subdomain);
+      continue;
+    }
+    const lowerHost = route.host.toLowerCase();
+    if (lowerHost.endsWith(".localhost")) {
+      const sub = lowerHost.slice(0, -".localhost".length);
+      if (isValidSubdomain(sub)) {
+        aliases.add(sub);
+      }
+    }
+  }
+  return Array.from(aliases);
+}
+
+function buildProxyRouteTargets(
+  routes: Readonly<Record<string, RenderedRoute>>,
+): ProxyRouteTarget[] {
+  return Object.values(routes).map((route) => ({
+    name: route.name,
+    service: route.service,
+    subdomain: route.subdomain,
+    hostname: route.hostname,
+    path: route.path,
+    port: route.port,
+  }));
+}
+
 export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const worktree = await detectWorktree(options.worktreePath);
   const { config, configPath } = await findAndLoadConfig(
@@ -204,9 +265,15 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   );
   const hostEnv = options.env ?? process.env;
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+  const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
+  };
+  const proxyCtx: ProxyContext = {
+    stateDir: registryOptions.stateDir,
+    env: hostEnv,
+    cwd: worktree.path,
   };
 
   const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
@@ -215,7 +282,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 
   // Phase 1 (short lock): allocate/reuse port slot and reserve exclusive Redis
   // db_index leases in registry.json, then immediately release registry.lock
-  // before any external DB/SQLite/Redis I/O begins.
+  // before any external DB/SQLite/Redis/Proxy I/O begins.
   let originalEntry: WorkspaceRegistryEntry | undefined;
   let slug = "";
   let allocation: PortAllocationResult | undefined;
@@ -347,10 +414,23 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     readonly config: StateDriverConfig;
     readonly meta: ResourceMetadata;
   }> = [];
+  const newlyRegisteredAliases: string[] = [];
 
   let registryView: Registry = phase1RegistrySnapshot;
 
   const rollbackAfterFailure = async (): Promise<void> => {
+    // 0. Best-effort unregister ONLY aliases newly registered during this `up`.
+    if (newlyRegisteredAliases.length > 0) {
+      try {
+        await proxyManager.portless.unregisterRoutes(
+          { workspaceId: worktree.workspaceId, aliases: newlyRegisteredAliases },
+          proxyCtx,
+        );
+      } catch {
+        // Best-effort rollback so the original failure is preserved.
+      }
+    }
+
     // 1. Best-effort external teardown ONLY for truly brand-new resources not
     //    previously registered in `originalEntry.resources`.
     for (const item of [...newlyCreated].reverse()) {
@@ -398,9 +478,32 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     } catch {
       // Best-effort registry rollback; preserve original failure.
     }
+
+    // 3. Best-effort reload of built-in proxy if running so route table stays in sync.
+    await reloadBuiltinProxyIfRunning(proxyCtx).catch(() => {});
   };
 
   try {
+    // Step 2: Select ProxyBackend and ensure proxy is started on demand (before state drivers).
+    const hasConfiguredRoutes = Object.keys(config.routes).length > 0;
+    const effectiveProxyOff = Boolean(options.noProxy) || config.proxy.mode === "off";
+    let proxyResolution: PreparedProxyResolution;
+    if (effectiveProxyOff || !hasConfiguredRoutes) {
+      proxyResolution = {
+        mode: options.noProxy ? "off" : config.proxy.mode,
+        backend: proxyManager.off,
+        kind: "off",
+        running: false,
+        protocol: "http",
+        port: config.proxy.port,
+      };
+    } else {
+      proxyResolution = await proxyManager.prepare(config.proxy, proxyCtx, {
+        noProxy: Boolean(options.noProxy),
+      });
+    }
+
+    // Step 3: Unlocked State Drivers provisioning.
     for (const [stateName, stateConfig] of stateEntries) {
       const driver = driverRegistry.get(stateConfig.driver, stateName);
       const existingMeta = preExistingResources[stateName];
@@ -457,6 +560,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       );
     }
 
+    // Step 4: Compute unified routes (`{{routes.<name>.{url,host,hostname,protocol}}}`) & render env.
     const wtContext = buildWorktreeTemplateContext(worktree, slug, allocation.slot);
     const rendered = renderEnv({
       config,
@@ -465,8 +569,15 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       baseVars,
       hostEnv,
       stateContext: stateTemplateVars,
+      proxy: {
+        kind: proxyResolution.kind,
+        protocol: proxyResolution.protocol,
+        port: proxyResolution.port,
+        backend: proxyResolution.backend,
+      },
     });
 
+    // Step 5: Primary database & Compose safety fuse.
     const fuse = await assertPrimaryFuse({
       config,
       isPrimary: worktree.isPrimary,
@@ -476,6 +587,18 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       candidateEnv: rendered.mergedVars,
       allowPrimaryState: options.unsafeAllowPrimaryState,
     });
+
+    const routeTargets = buildProxyRouteTargets(rendered.routes);
+    const priorAliases = new Set(
+      originalEntry ? collectPortlessAliasesFromEntry(originalEntry) : [],
+    );
+    const plannedAliases =
+      proxyResolution.kind === "portless"
+        ? Array.from(new Set(routeTargets.map((r) => r.subdomain)))
+        : [];
+    const sanitizedFallbackReason = proxyResolution.fallbackReason
+      ? sanitizeDiagnosticText(proxyResolution.fallbackReason)
+      : undefined;
 
     const now = new Date().toISOString();
     const nextEntry: WorkspaceRegistryEntry = {
@@ -488,26 +611,92 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ports: allocation.ports,
       resources: provisionedResources,
       routes: rendered.routeRegistryEntries,
+      proxy_backend: proxyResolution.kind,
+      ...(sanitizedFallbackReason ? { proxy_fallback_reason: sanitizedFallbackReason } : {}),
+      ...(plannedAliases.length > 0 ? { aliases: plannedAliases } : {}),
       updated_at: now,
     };
 
-    // Validate registry safety before delivering env files or committing Phase 2.
+    // Validate registry safety before delivering env files, registering routes, or committing Phase 2.
     assertRegistrySafe(nextEntry);
 
+    // Step 6: Deliver env file and register portless routes (builtin reloads after Phase 2 commit).
     const delivery = await deliverEnvFile(worktree.path, config, rendered);
 
-    // Phase 2 (short lock): commit final active workspace entry to registry.json.
+    let registeredAliases: readonly string[] = [];
+    if (proxyResolution.kind === "portless" && routeTargets.length > 0) {
+      try {
+        const regRes = await proxyResolution.backend.registerRoutes(
+          { workspaceId: worktree.workspaceId, routes: routeTargets },
+          proxyCtx,
+        );
+        registeredAliases = regRes.aliases;
+        for (const alias of registeredAliases) {
+          if (!priorAliases.has(alias)) {
+            newlyRegisteredAliases.push(alias);
+          }
+        }
+      } catch (regErr) {
+        if (
+          regErr instanceof ProxyError &&
+          typeof regErr.details === "object" &&
+          regErr.details !== null &&
+          "registeredAliases" in regErr.details &&
+          Array.isArray((regErr.details as { registeredAliases?: unknown }).registeredAliases)
+        ) {
+          for (const item of (regErr.details as { registeredAliases: unknown[] })
+            .registeredAliases) {
+            if (typeof item === "string" && !priorAliases.has(item)) {
+              newlyRegisteredAliases.push(item);
+            }
+          }
+        }
+        throw regErr;
+      }
+    }
+
+    const committedEntry: WorkspaceRegistryEntry = {
+      ...nextEntry,
+      ...(registeredAliases.length > 0 ? { aliases: [...registeredAliases] } : {}),
+    };
+
+    // Step 7: Phase 2 (short lock): commit final active workspace entry to registry.json.
     await updateRegistry(
       (current) => ({
         ...current,
         workspaces: {
           ...current.workspaces,
-          [worktree.workspaceId]: nextEntry,
+          [worktree.workspaceId]: committedEntry,
         },
         updated_at: now,
       }),
       registryOptions,
     );
+
+    // Notify built-in proxy immediately after Phase 2 commit whenever using
+    // builtin mode OR transitioning away from an entry that previously had routes
+    // (e.g. switching from builtin to `--no-proxy`, `off`, or `portless`).
+    if (
+      proxyResolution.kind === "builtin" ||
+      (originalEntry && Object.keys(originalEntry.routes).length > 0)
+    ) {
+      await reloadBuiltinProxyIfRunning(proxyCtx);
+    }
+
+    // Best-effort cleanup of any stale portless aliases that are no longer registered for this worktree.
+    const currentAliasSet = new Set(registeredAliases);
+    const staleAliases = Array.from(priorAliases).filter((alias) => !currentAliasSet.has(alias));
+    if (staleAliases.length > 0) {
+      await proxyManager.portless
+        .unregisterRoutes({ workspaceId: worktree.workspaceId, aliases: staleAliases }, proxyCtx)
+        .catch((error) => {
+          driverWarnings.push(
+            `Failed to remove stale portless alias(es) [${staleAliases.join(", ")}]: ${sanitizeDiagnosticText(
+              error instanceof Error ? error.message : String(error),
+            )}`,
+          );
+        });
+    }
 
     const warnings = [...driverWarnings, ...fuse.warnings];
 
@@ -520,6 +709,11 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ports: allocation.ports,
       resources: provisionedResources,
       routes: rendered.routes,
+      proxyBackend: proxyResolution.kind,
+      proxyProtocol: proxyResolution.protocol,
+      proxyPort: proxyResolution.port,
+      ...(sanitizedFallbackReason ? { proxyFallbackReason: sanitizedFallbackReason } : {}),
+      aliases: registeredAliases,
       env: rendered.mergedVars,
       delivery,
       warnings,
@@ -543,6 +737,8 @@ export interface DownResult {
   readonly releasedPorts: Record<string, number>;
   readonly tornDownResources: Record<string, ResourceMetadata>;
   readonly keptResources: Record<string, ResourceMetadata>;
+  readonly unregisteredAliases: readonly string[];
+  readonly proxyReloaded: boolean;
   readonly cleanup: CleanupEnvResult;
   readonly warnings: readonly string[];
 }
@@ -552,10 +748,16 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const loaded = await tryFindAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+  const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const keepState = Boolean(options.keepState);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
+  };
+  const proxyCtx: ProxyContext = {
+    stateDir: registryOptions.stateDir,
+    env: hostEnv,
+    cwd: worktree.path,
   };
 
   // Phase 1 (short lock): read current workspace entry and release lock before
@@ -566,6 +768,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const tornDownResources: Record<string, ResourceMetadata> = {};
   const keptResources: Record<string, ResourceMetadata> = {};
   const teardownWarnings: string[] = [];
+  const unregisteredAliases: string[] = [];
   let cleanup: CleanupEnvResult = {
     outputMode: loaded?.config.env.output_mode ?? "none",
     cleaned: false,
@@ -573,8 +776,30 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     warnings: [],
   };
 
-  // Unlocked external I/O phase: teardown external state drivers (unless
-  // --keep-state) and clean managed env files without holding registry.lock.
+  // Unlocked external I/O phase: unregister proxy aliases, teardown external
+  // state drivers (unless --keep-state), and clean managed env files without
+  // holding registry.lock.
+  if (snapshotEntry) {
+    const portlessAliases = collectPortlessAliasesFromEntry(snapshotEntry);
+    if (portlessAliases.length > 0) {
+      try {
+        await proxyManager.portless.unregisterRoutes(
+          { workspaceId: worktree.workspaceId, aliases: portlessAliases },
+          proxyCtx,
+        );
+        unregisteredAliases.push(...portlessAliases);
+      } catch (error) {
+        if (error instanceof ProxyError && error.code === "PORTLESS_NOT_AVAILABLE") {
+          teardownWarnings.push(
+            `Skipped removing portless alias(es) [${portlessAliases.join(", ")}]: portless binary not found.`,
+          );
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
+
   if (snapshotEntry && Object.keys(snapshotEntry.resources).length > 0) {
     if (keepState) {
       Object.assign(keptResources, snapshotEntry.resources);
@@ -640,8 +865,9 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
       releasedSlot = wasActive ? existing.slot : null;
       releasedPorts = wasActive ? { ...existing.ports } : {};
 
+      const { aliases: _droppedAliases, ...restExisting } = existing;
       const stoppedEntry: WorkspaceRegistryEntry = {
-        ...existing,
+        ...restExisting,
         state: "stopped",
         ports: {},
         routes: {},
@@ -673,6 +899,13 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     };
   }, registryOptions);
 
+  // Immediately reload built-in proxy after Phase 2 commit so removed/stopped routes drop out.
+  let proxyReloaded = false;
+  if (snapshotEntry) {
+    const reloadRes = await reloadBuiltinProxyIfRunning(proxyCtx);
+    proxyReloaded = Boolean(reloadRes?.ok);
+  }
+
   return {
     worktree,
     removed,
@@ -682,6 +915,8 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     releasedPorts,
     tornDownResources,
     keptResources,
+    unregisteredAliases,
+    proxyReloaded,
     cleanup,
     warnings: [...teardownWarnings, ...cleanup.warnings],
   };
@@ -695,8 +930,11 @@ export interface StatusRoutePreview {
   readonly name: string;
   readonly service: string;
   readonly host: string;
+  readonly hostname: string;
+  readonly protocol: ProxyProtocol;
   readonly path: string;
   readonly port: number;
+  readonly proxy_port: number;
   readonly proxy_mode: WorkspaceRegistryEntry["routes"][string]["proxy_mode"];
   readonly url: string;
 }
@@ -712,6 +950,9 @@ export interface StatusWorkspaceItem {
   readonly ports: Record<string, number>;
   readonly resources: Record<string, ResourceMetadata>;
   readonly routes: Record<string, StatusRoutePreview>;
+  readonly proxy_backend: ProxyBackendKind;
+  readonly proxy_fallback_reason?: string;
+  readonly aliases?: readonly string[];
   readonly updated_at: string;
 }
 
@@ -813,22 +1054,30 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
 
     const routes: Record<string, StatusRoutePreview> = {};
     for (const [routeName, route] of Object.entries(entry.routes)) {
-      const pathSuffix = route.path === "/" ? "" : route.path;
-      const url =
-        route.proxy_mode === "off"
-          ? `http://127.0.0.1:${route.port}${pathSuffix}`
-          : `http://${route.host}:${proxyPort}${pathSuffix}`;
+      const protocol: ProxyProtocol =
+        route.proxy_mode === "off" ? "http" : (route.protocol ?? "http");
+      const effectivePort =
+        route.proxy_mode === "off" ? route.port : (route.proxy_port ?? proxyPort);
+      const hostname = route.proxy_mode === "off" ? "127.0.0.1" : route.host;
+      const hostWithPort = formatRouteHost(protocol, hostname, effectivePort);
+      const url = formatRouteUrl(protocol, hostname, effectivePort, route.path);
 
       routes[routeName] = {
         name: routeName,
         service: route.service,
-        host: route.host,
+        host: hostWithPort,
+        hostname,
+        protocol,
         path: route.path,
         port: route.port,
+        proxy_port: effectivePort,
         proxy_mode: route.proxy_mode,
         url,
       };
     }
+
+    const firstRouteMode = Object.values(entry.routes)[0]?.proxy_mode;
+    const proxyBackend: ProxyBackendKind = entry.proxy_backend ?? firstRouteMode ?? "off";
 
     items.push({
       workspace_id: entry.workspace_id,
@@ -841,6 +1090,11 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
       ports: entry.ports,
       resources: entry.resources,
       routes,
+      proxy_backend: proxyBackend,
+      ...(entry.proxy_fallback_reason
+        ? { proxy_fallback_reason: entry.proxy_fallback_reason }
+        : {}),
+      ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
       updated_at: entry.updated_at,
     });
   }
@@ -983,6 +1237,40 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
   }
 
   const wtContext = buildWorktreeTemplateContext(worktree, slug, slot);
+  const proxyManager = options.proxyManager ?? createDefaultProxyManager();
+  const proxyCtx: ProxyContext = {
+    stateDir: registryOptions.stateDir,
+    env: hostEnv,
+    cwd: worktree.path,
+  };
+
+  let routeProxyResolution: RouteProxyResolution;
+  const existingFirstRoute = isActive ? Object.values(existing?.routes ?? {})[0] : undefined;
+  if (isActive && (existing?.proxy_backend || existingFirstRoute)) {
+    const existingKind: ProxyBackendKind =
+      existing?.proxy_backend ?? existingFirstRoute?.proxy_mode ?? "off";
+    const existingProto: ProxyProtocol =
+      existingKind === "off" ? "http" : (existingFirstRoute?.protocol ?? "http");
+    const existingPort =
+      existingKind === "off"
+        ? config.proxy.port
+        : (existingFirstRoute?.proxy_port ?? config.proxy.port);
+    routeProxyResolution = {
+      kind: existingKind,
+      protocol: existingProto,
+      port: existingPort,
+      backend: proxyManager.getBackend(existingKind),
+    };
+  } else {
+    const passive = await proxyManager.resolvePassive(config.proxy, proxyCtx);
+    routeProxyResolution = {
+      kind: passive.kind,
+      protocol: passive.protocol,
+      port: passive.port,
+      backend: proxyManager.getBackend(passive.kind),
+    };
+  }
+
   const rendered = renderEnv({
     config,
     worktree: wtContext,
@@ -990,6 +1278,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
     baseVars,
     hostEnv,
     stateContext,
+    proxy: routeProxyResolution,
   });
 
   const fuse = await assertPrimaryFuse({
@@ -1072,6 +1361,7 @@ export async function prepareExecContext(
       registry: registryOptions,
       env: hostEnv,
       driverRegistry: options.driverRegistry,
+      proxyManager: options.proxyManager,
       unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
     });
 
@@ -1085,6 +1375,7 @@ export async function prepareExecContext(
       registry: registryOptions,
       env: hostEnv,
       driverRegistry: options.driverRegistry,
+      proxyManager: options.proxyManager,
       unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
     });
 

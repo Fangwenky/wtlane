@@ -291,13 +291,33 @@ export const resourceMetadataSchema = z
     }
   });
 
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+const safeDnsSubdomainSchema = z
+  .string()
+  .min(1)
+  .max(253)
+  .refine(
+    (value) =>
+      !value.startsWith("-") &&
+      !value.startsWith(".") &&
+      !value.endsWith(".") &&
+      value.split(".").every((label) => DNS_LABEL_PATTERN.test(label)),
+    {
+      error: "Subdomain must consist of valid lowercase DNS labels (total length <= 253)",
+    },
+  );
+
 export const routeRegistryEntrySchema = z
   .object({
     service: z.string().min(1),
     host: safeHostSchema,
+    subdomain: safeDnsSubdomainSchema.optional(),
     path: z.string().startsWith("/"),
     port: portSchema,
     proxy_mode: z.enum(["portless", "builtin", "off"]),
+    protocol: z.enum(["http", "https"]).optional(),
+    proxy_port: portSchema.optional(),
   })
   .strict();
 
@@ -316,6 +336,9 @@ export const workspaceRegistryEntrySchema = z
     ports: z.record(z.string().min(1), portSchema),
     resources: z.record(z.string().min(1), resourceMetadataSchema),
     routes: z.record(z.string().min(1), routeRegistryEntrySchema),
+    proxy_backend: z.enum(["portless", "builtin", "off"]).optional(),
+    proxy_fallback_reason: z.string().min(1).optional(),
+    aliases: z.array(safeDnsSubdomainSchema).optional(),
     updated_at: isoDateTimeSchema,
   })
   .strict();

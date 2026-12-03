@@ -1,4 +1,17 @@
 export {
+  checkPathAccess,
+  type GcCleanedWorkspace,
+  type GcFailureItem,
+  type GcOptions,
+  type GcOrphanReason,
+  type GcOrphanSummary,
+  type GcResult,
+  type GcRetainedWorkspace,
+  type PathAccessChecker,
+  type PathAccessResult,
+  runGc,
+} from "./gc.js";
+export {
   acquireFileLock,
   DEFAULT_LOCK_RETRY_MS,
   DEFAULT_LOCK_STALE_MS,

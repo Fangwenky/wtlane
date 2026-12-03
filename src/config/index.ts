@@ -43,6 +43,7 @@ export {
   type RenderEnvInput,
   type RenderEnvResult,
   type RenderedRoute,
+  type RouteProxyResolution,
   removeManagedBlock,
   renderDotenvFileContent,
   renderEnv,

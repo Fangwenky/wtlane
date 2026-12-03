@@ -1,0 +1,730 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, open, readFile, unlink } from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_PROXY_PORT } from "../config/constants.js";
+import type { ProxyConfig } from "../config/schema.js";
+import { isProcessAlive, withFileLock } from "../core/lock.js";
+import { isPortAvailable } from "../core/ports.js";
+import {
+  ensureStateDir,
+  resolveProxyLockPath,
+  resolveProxyLogPath,
+  resolveProxyPidPath,
+  resolveProxySockPath,
+  resolveStateDir,
+} from "../utils/xdg.js";
+import { type ProxyPidMetadata, readProxyPidMetadata } from "./daemon.js";
+import { ProxyError } from "./errors.js";
+import type { ProxyMemoryRoute } from "./server.js";
+import {
+  assertValidSubdomain,
+  assertValidUnixSocketPath,
+  formatRouteHost,
+  formatRouteUrl,
+  type ProxyBackend,
+  type ProxyBackendStatus,
+  type ProxyContext,
+  type ProxyDetectResult,
+  type ProxyRegisterResult,
+  type ProxyRoutesRegistration,
+  type ProxyRoutesUnregistration,
+  type ProxyStartedInfo,
+  type ResolvedProxyRoute,
+  type ResolveRouteInput,
+} from "./types.js";
+
+export interface ProxyHealthResponse {
+  readonly ok: boolean;
+  readonly pid: number;
+  readonly port: number;
+  readonly token: string;
+  readonly startedAt: string;
+  readonly uptimeMs: number;
+  readonly activeRoutes: number;
+  readonly sockPath: string;
+}
+
+export interface ProxyRoutesResponse {
+  readonly ok: boolean;
+  readonly count: number;
+  readonly routes: readonly ProxyMemoryRoute[];
+}
+
+export interface ProxyReloadResponse {
+  readonly ok: boolean;
+  readonly activeRoutes: number;
+  readonly reloadedAt: string;
+}
+
+export interface ProxyShutdownResponse {
+  readonly ok: boolean;
+  readonly shuttingDown: boolean;
+  readonly pid: number;
+}
+
+export interface ProxyStopResult {
+  readonly stopped: boolean;
+  readonly pid: number | null;
+  readonly port: number | null;
+  readonly cleanedStaleFiles: boolean;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fileExists(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Performs an HTTP request strictly over a local Unix Domain Socket (`socketPath`).
+ */
+export function requestProxyUds<T>(
+  socketPath: string,
+  method: "GET" | "POST",
+  requestPath: string,
+  timeoutMs = 2_000,
+): Promise<{ statusCode: number; body: T }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath,
+        method,
+        path: requestPath,
+        headers: {
+          Accept: "application/json",
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => {
+          chunks.push(chunk);
+        });
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8").trim();
+          try {
+            const parsed = (text.length > 0 ? JSON.parse(text) : {}) as T;
+            resolve({ statusCode: res.statusCode ?? 0, body: parsed });
+          } catch (error) {
+            reject(
+              new ProxyError(
+                "PROXY_DAEMON_UNREACHABLE",
+                `Invalid JSON response from proxy control socket ${socketPath} (${method} ${requestPath}): ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+                { backend: "builtin", cause: error },
+              ),
+            );
+          }
+        });
+        res.on("error", reject);
+      },
+    );
+
+    req.on("timeout", () => {
+      req.destroy(
+        new ProxyError(
+          "PROXY_DAEMON_UNREACHABLE",
+          `Timed out after ${timeoutMs}ms calling ${method} ${requestPath} on ${socketPath}`,
+          { backend: "builtin" },
+        ),
+      );
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+export async function queryBuiltinProxyHealth(
+  sockPath: string,
+  timeoutMs = 1_500,
+): Promise<ProxyHealthResponse | null> {
+  try {
+    const res = await requestProxyUds<ProxyHealthResponse>(sockPath, "GET", "/health", timeoutMs);
+    if (res.statusCode === 200 && res.body && res.body.ok && typeof res.body.pid === "number") {
+      return res.body;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function queryBuiltinProxyRoutes(
+  sockPath: string,
+  timeoutMs = 1_500,
+): Promise<ProxyRoutesResponse | null> {
+  try {
+    const res = await requestProxyUds<ProxyRoutesResponse>(sockPath, "GET", "/routes", timeoutMs);
+    if (res.statusCode === 200 && res.body && res.body.ok) {
+      return res.body;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Triggers `POST /reload` on a running built-in proxy daemon via UDS.
+ * Returns `null` when no daemon is running.
+ */
+export async function reloadBuiltinProxyIfRunning(
+  ctx: ProxyContext = {},
+): Promise<ProxyReloadResponse | null> {
+  const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env: ctx.env });
+  const sockPath = resolveProxySockPath({ stateDir });
+  if (!(await fileExists(sockPath))) {
+    return null;
+  }
+  try {
+    const res = await requestProxyUds<ProxyReloadResponse>(sockPath, "POST", "/reload", 2_000);
+    if (res.statusCode === 200 && res.body?.ok) {
+      return res.body;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inline ESM module resolution hook used only when spawning the detached
+ * proxy daemon directly from TypeScript source (e.g. inside `vitest` before
+ * `pnpm build`). Rewrites relative `.js` imports to `.ts` when the `.js` file
+ * does not exist on disk, relying on Node 22 native TypeScript type stripping.
+ */
+const TS_SOURCE_LOADER_HOOK = `
+import { register } from "node:module";
+const hookSource = \`
+export async function resolve(specifier, context, nextResolve) {
+  try {
+    return await nextResolve(specifier, context);
+  } catch (err) {
+    if (
+      err &&
+      err.code === "ERR_MODULE_NOT_FOUND" &&
+      specifier.endsWith(".js") &&
+      (specifier.startsWith("./") || specifier.startsWith("../"))
+    ) {
+      return await nextResolve(specifier.slice(0, -3) + ".ts", context);
+    }
+    throw err;
+  }
+}
+\`;
+register("data:text/javascript," + encodeURIComponent(hookSource));
+`;
+
+interface DaemonSpawnSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+async function resolveDaemonSpawnSpec(
+  daemonArgs: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<DaemonSpawnSpec> {
+  const explicitScript = env.WTLANE_PROXY_DAEMON_SCRIPT?.trim();
+  if (explicitScript && (await fileExists(explicitScript))) {
+    return {
+      command: process.execPath,
+      args: [explicitScript, ...daemonArgs],
+    };
+  }
+
+  const currentFile = fileURLToPath(import.meta.url);
+  const currentDir = path.dirname(currentFile);
+
+  // 1. Built package or bundle with sibling `proxy-daemon.js`
+  if (currentFile.endsWith(".js") || currentFile.endsWith(".mjs")) {
+    const siblingDaemon = path.join(currentDir, "proxy-daemon.js");
+    if (await fileExists(siblingDaemon)) {
+      return {
+        command: process.execPath,
+        args: [siblingDaemon, ...daemonArgs],
+      };
+    }
+
+    // 2. Self-contained CLI bundle (e.g. `dist/cli.js` or single-file test bundle `cli.mjs`)
+    const entryArg = process.argv[1];
+    if (
+      entryArg &&
+      (entryArg.endsWith(".js") || entryArg.endsWith(".mjs")) &&
+      !entryArg.includes("vitest") &&
+      (await fileExists(entryArg))
+    ) {
+      return {
+        command: process.execPath,
+        args: [entryArg, "__proxy-daemon", ...daemonArgs],
+      };
+    }
+
+    // If `import.meta.url` itself is the CLI bundle, invoke it directly with `__proxy-daemon`.
+    return {
+      command: process.execPath,
+      args: [currentFile, "__proxy-daemon", ...daemonArgs],
+    };
+  }
+
+  // 3. Running directly from TypeScript source (e.g. vitest): spawn Node 22 with
+  //    native strip-types + lightweight `.js` -> `.ts` ESM resolver hook.
+  const tsEntry = path.join(currentDir, "daemon-entry.ts");
+  const loaderImportUrl = `data:text/javascript,${encodeURIComponent(TS_SOURCE_LOADER_HOOK)}`;
+  return {
+    command: process.execPath,
+    args: [
+      "--experimental-strip-types",
+      "--no-warnings",
+      `--import=${loaderImportUrl}`,
+      tsEntry,
+      ...daemonArgs,
+    ],
+  };
+}
+
+async function readLogTail(logPath: string, maxLines = 20): Promise<string> {
+  try {
+    const content = await readFile(logPath, "utf8");
+    const lines = content.split(/\r?\n/).filter((l) => l.length > 0);
+    return lines.slice(-maxLines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+export async function readProxyLogs(
+  ctx: ProxyContext = {},
+  lines = 50,
+): Promise<{ logPath: string; exists: boolean; content: string }> {
+  const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env: ctx.env });
+  const logPath = resolveProxyLogPath({ stateDir });
+  try {
+    const raw = await readFile(logPath, "utf8");
+    const allLines = raw.replace(/\r\n/g, "\n").split("\n");
+    if (allLines.length > 0 && allLines[allLines.length - 1] === "") {
+      allLines.pop();
+    }
+    const sliced = allLines.slice(-Math.max(1, lines));
+    return {
+      logPath,
+      exists: true,
+      content: sliced.length > 0 ? `${sliced.join("\n")}\n` : "",
+    };
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return { logPath, exists: false, content: "" };
+    }
+    throw error;
+  }
+}
+
+export class BuiltinProxyBackend implements ProxyBackend {
+  readonly kind = "builtin" as const;
+
+  async detect(config: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyDetectResult> {
+    const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env: ctx.env });
+    const sockPath = resolveProxySockPath({ stateDir });
+    const health = await queryBuiltinProxyHealth(sockPath, 1_500);
+    if (health && isProcessAlive(health.pid)) {
+      return {
+        available: true,
+        running: true,
+        protocol: "http",
+        port: health.port,
+        pid: health.pid,
+        activeRoutes: health.activeRoutes,
+        uptimeMs: health.uptimeMs,
+      };
+    }
+    return {
+      available: true,
+      running: false,
+      protocol: "http",
+      port: config.port,
+    };
+  }
+
+  async ensureStarted(config: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyStartedInfo> {
+    const env = ctx.env ?? process.env;
+    const stateDir = await ensureStateDir(resolveStateDir({ stateDir: ctx.stateDir, env }));
+    const sockPath = resolveProxySockPath({ stateDir });
+    const pidPath = resolveProxyPidPath({ stateDir });
+    const logPath = resolveProxyLogPath({ stateDir });
+    const lockPath = resolveProxyLockPath({ stateDir });
+
+    assertValidUnixSocketPath(sockPath);
+
+    return withFileLock(
+      lockPath,
+      async () => {
+        // 1. Check if a live daemon is already running for this stateDir.
+        const existingHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
+        if (existingHealth && isProcessAlive(existingHealth.pid)) {
+          if (existingHealth.port !== config.port) {
+            throw new ProxyError(
+              "PROXY_PORT_MISMATCH",
+              `Built-in wtlane proxy is already running on 127.0.0.1:${existingHealth.port} (PID ${existingHealth.pid}), which differs from requested port ${config.port}. ` +
+                'Run "wtlane proxy stop" first or update [proxy].port in wtlane.toml.',
+              {
+                backend: "builtin",
+                details: {
+                  running_port: existingHealth.port,
+                  requested_port: config.port,
+                  pid: existingHealth.pid,
+                },
+              },
+            );
+          }
+          return {
+            kind: "builtin",
+            running: true,
+            protocol: "http",
+            port: existingHealth.port,
+            pid: existingHealth.pid,
+            reusedExisting: true,
+          };
+        }
+
+        // 2. Clean up stale proxy.pid / proxy.sock from a dead daemon.
+        const staleMeta: ProxyPidMetadata | null = await readProxyPidMetadata(pidPath);
+        if (staleMeta && isProcessAlive(staleMeta.pid)) {
+          // Process alive but control socket unresponsive — wait briefly and re-probe once.
+          await sleep(150);
+          const retryHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
+          if (retryHealth) {
+            if (retryHealth.port !== config.port) {
+              throw new ProxyError(
+                "PROXY_PORT_MISMATCH",
+                `Built-in wtlane proxy is already running on 127.0.0.1:${retryHealth.port} (PID ${retryHealth.pid}), which differs from requested port ${config.port}. ` +
+                  'Run "wtlane proxy stop" first or update [proxy].port in wtlane.toml.',
+                {
+                  backend: "builtin",
+                  details: {
+                    running_port: retryHealth.port,
+                    requested_port: config.port,
+                    pid: retryHealth.pid,
+                  },
+                },
+              );
+            }
+            return {
+              kind: "builtin",
+              running: true,
+              protocol: "http",
+              port: retryHealth.port,
+              pid: retryHealth.pid,
+              reusedExisting: true,
+            };
+          }
+          throw new ProxyError(
+            "PROXY_DAEMON_UNREACHABLE",
+            `Found running proxy PID ${staleMeta.pid} in ${pidPath}, but control socket ${sockPath} is unresponsive. Run "wtlane proxy stop" or terminate PID ${staleMeta.pid}.`,
+            { backend: "builtin", details: { pid: staleMeta.pid, sock_path: sockPath } },
+          );
+        }
+
+        // Safe stale cleanup (no live owner).
+        await unlink(sockPath).catch(() => {});
+        await unlink(pidPath).catch(() => {});
+
+        // 3. Refuse to silently clobber a port already bound by a non-wtlane process.
+        const portFree = await isPortAvailable(config.port);
+        if (!portFree) {
+          throw new ProxyError(
+            "PROXY_PORT_IN_USE",
+            `Port ${config.port} on 127.0.0.1 is already in use by another process. ` +
+              'Stop the conflicting process, choose a different [proxy].port in wtlane.toml, or pass "--no-proxy".',
+            { backend: "builtin", details: { port: config.port } },
+          );
+        }
+
+        // 4. Spawn detached singleton daemon with stdout/stderr directed to proxy.log.
+        const token = randomUUID();
+        const daemonArgs = [
+          "--state-dir",
+          stateDir,
+          "--port",
+          String(config.port),
+          "--token",
+          token,
+        ];
+        const spawnSpec = await resolveDaemonSpawnSpec(daemonArgs, env);
+
+        const logHandle = await open(logPath, "a", 0o600);
+        let childPid: number | undefined;
+        let spawnError: Error | undefined;
+        const getSpawnError = (): Error | undefined => spawnError;
+        try {
+          const child = spawn(spawnSpec.command, [...spawnSpec.args], {
+            detached: true,
+            stdio: ["ignore", logHandle.fd, logHandle.fd],
+            env: {
+              ...env,
+              WTLANE_STATE_DIR: stateDir,
+            },
+          });
+          child.on("error", (err) => {
+            spawnError = err;
+          });
+          childPid = child.pid;
+          child.unref();
+        } finally {
+          await logHandle.close();
+        }
+
+        const initialSpawnErr = getSpawnError();
+        if (initialSpawnErr || !childPid) {
+          throw new ProxyError(
+            "PROXY_DAEMON_START_FAILED",
+            `Failed to spawn detached built-in proxy daemon process${
+              initialSpawnErr ? `: ${initialSpawnErr.message}` : "."
+            }`,
+            { backend: "builtin", ...(initialSpawnErr ? { cause: initialSpawnErr } : {}) },
+          );
+        }
+
+        // 5. Wait for UDS control socket `/health` readiness.
+        const deadline = Date.now() + 8_000;
+        while (Date.now() < deadline) {
+          const asyncSpawnErr = getSpawnError();
+          if (asyncSpawnErr) {
+            throw new ProxyError(
+              "PROXY_DAEMON_START_FAILED",
+              `Built-in proxy daemon spawn failed: ${asyncSpawnErr.message}`,
+              { backend: "builtin", cause: asyncSpawnErr },
+            );
+          }
+          const health = await queryBuiltinProxyHealth(sockPath, 500);
+          if (health && health.token === token) {
+            return {
+              kind: "builtin",
+              running: true,
+              protocol: "http",
+              port: health.port,
+              pid: health.pid,
+              reusedExisting: false,
+            };
+          }
+          if (!isProcessAlive(childPid)) {
+            const tail = await readLogTail(logPath, 15);
+            throw new ProxyError(
+              "PROXY_DAEMON_START_FAILED",
+              `Built-in proxy daemon (PID ${childPid}) exited unexpectedly during startup.${
+                tail ? `\nRecent proxy.log:\n${tail}` : ""
+              }`,
+              { backend: "builtin", details: { pid: childPid, log_path: logPath } },
+            );
+          }
+          await sleep(35);
+        }
+
+        // Clean up hung child process before throwing startup timeout error.
+        if (isProcessAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGTERM");
+          } catch {
+            // Process may have exited between liveness check and kill.
+          }
+        }
+
+        const tail = await readLogTail(logPath, 15);
+        throw new ProxyError(
+          "PROXY_DAEMON_START_FAILED",
+          `Timed out waiting for built-in proxy daemon (PID ${childPid}) to respond on ${sockPath}.${
+            tail ? `\nRecent proxy.log:\n${tail}` : ""
+          }`,
+          {
+            backend: "builtin",
+            details: { pid: childPid, sock_path: sockPath, log_path: logPath },
+          },
+        );
+      },
+      { timeoutMs: 12_000 },
+    );
+  }
+
+  resolveRoute(input: ResolveRouteInput): ResolvedProxyRoute {
+    const subdomain = assertValidSubdomain(input.subdomain);
+    const hostname = `${subdomain}.${input.domain}`;
+    const protocol = "http" as const;
+    const host = formatRouteHost(protocol, hostname, input.proxyPort);
+    const url = formatRouteUrl(protocol, hostname, input.proxyPort, input.path);
+
+    return {
+      name: input.name,
+      service: input.service,
+      subdomain,
+      protocol,
+      hostname,
+      host,
+      path: input.path,
+      port: input.upstreamPort,
+      proxyPort: input.proxyPort,
+      url,
+      proxyMode: "builtin",
+    };
+  }
+
+  async registerRoutes(
+    _input: ProxyRoutesRegistration,
+    ctx: ProxyContext = {},
+  ): Promise<ProxyRegisterResult> {
+    const reloaded = await reloadBuiltinProxyIfRunning(ctx);
+    return {
+      aliases: [],
+      reloaded: Boolean(reloaded?.ok),
+    };
+  }
+
+  async unregisterRoutes(_input: ProxyRoutesUnregistration, ctx: ProxyContext = {}): Promise<void> {
+    await reloadBuiltinProxyIfRunning(ctx);
+  }
+
+  async stop(ctx: ProxyContext = {}): Promise<ProxyStopResult> {
+    const env = ctx.env ?? process.env;
+    const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env });
+    const sockPath = resolveProxySockPath({ stateDir });
+    const pidPath = resolveProxyPidPath({ stateDir });
+    const lockPath = resolveProxyLockPath({ stateDir });
+
+    if (!(await fileExists(stateDir))) {
+      return { stopped: false, pid: null, port: null, cleanedStaleFiles: false };
+    }
+
+    return withFileLock(
+      lockPath,
+      async () => {
+        const pidMeta = await readProxyPidMetadata(pidPath);
+        const health = await queryBuiltinProxyHealth(sockPath, 1_500);
+        const targetPid = health?.pid ?? pidMeta?.pid ?? null;
+        const targetPort = health?.port ?? pidMeta?.port ?? null;
+
+        if (!health && (!pidMeta || !isProcessAlive(pidMeta.pid))) {
+          let cleanedStale = false;
+          if (await fileExists(sockPath)) {
+            await unlink(sockPath).catch(() => {});
+            cleanedStale = true;
+          }
+          if (await fileExists(pidPath)) {
+            await unlink(pidPath).catch(() => {});
+            cleanedStale = true;
+          }
+          return {
+            stopped: false,
+            pid: null,
+            port: null,
+            cleanedStaleFiles: cleanedStale,
+          };
+        }
+
+        // Request graceful shutdown via UDS first.
+        let shutdownAcked = false;
+        if (health) {
+          try {
+            const res = await requestProxyUds<ProxyShutdownResponse>(
+              sockPath,
+              "POST",
+              "/shutdown",
+              2_000,
+            );
+            shutdownAcked = res.statusCode === 200 && Boolean(res.body?.ok);
+          } catch {
+            shutdownAcked = false;
+          }
+        }
+
+        if (!shutdownAcked && targetPid && isProcessAlive(targetPid)) {
+          try {
+            process.kill(targetPid, "SIGTERM");
+          } catch {
+            // Process may have already exited.
+          }
+        }
+
+        // Wait up to 4.5s for graceful drain & self-cleanup of proxy.pid / proxy.sock.
+        const deadline = Date.now() + 4_500;
+        while (Date.now() < deadline) {
+          const alive = targetPid ? isProcessAlive(targetPid) : false;
+          const sockExists = await fileExists(sockPath);
+          const pidExists = await fileExists(pidPath);
+          if (!alive && !sockExists && !pidExists) {
+            return {
+              stopped: true,
+              pid: targetPid,
+              port: targetPort,
+              cleanedStaleFiles: false,
+            };
+          }
+          await sleep(30);
+        }
+
+        // If process still hung past drain timeout, send SIGTERM then SIGKILL.
+        if (targetPid && isProcessAlive(targetPid)) {
+          try {
+            process.kill(targetPid, "SIGKILL");
+          } catch {
+            // Ignore.
+          }
+          await sleep(100);
+        }
+
+        // Verify ownership before removing leftover files if daemon was forcefully killed.
+        const remainingMeta = await readProxyPidMetadata(pidPath);
+        if (!remainingMeta || remainingMeta.pid === targetPid) {
+          await unlink(pidPath).catch(() => {});
+          await unlink(sockPath).catch(() => {});
+        }
+
+        return {
+          stopped: true,
+          pid: targetPid,
+          port: targetPort,
+          cleanedStaleFiles: true,
+        };
+      },
+      { timeoutMs: 10_000 },
+    );
+  }
+
+  async status(config?: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyBackendStatus> {
+    const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env: ctx.env });
+    const sockPath = resolveProxySockPath({ stateDir });
+    const health = await queryBuiltinProxyHealth(sockPath, 1_500);
+    if (health && isProcessAlive(health.pid)) {
+      return {
+        kind: "builtin",
+        running: true,
+        protocol: "http",
+        port: health.port,
+        pid: health.pid,
+        activeRoutes: health.activeRoutes,
+        uptimeMs: health.uptimeMs,
+        sockPath,
+      };
+    }
+
+    return {
+      kind: "builtin",
+      running: false,
+      protocol: "http",
+      port: config?.port ?? DEFAULT_PROXY_PORT,
+      activeRoutes: 0,
+      sockPath,
+    };
+  }
+}

@@ -12,6 +12,7 @@ import { PrimaryFuseError, sanitizeDiagnosticText } from "../core/primary-fuse.j
 import { RegistrySecurityError } from "../core/registry-schema.js";
 import { GitWorktreeError } from "../core/worktree.js";
 import { DriverError } from "../drivers/errors.js";
+import { ProxyError } from "../proxy/errors.js";
 
 export interface JsonWorkspaceInfo {
   readonly workspace_id?: string;
@@ -71,6 +72,17 @@ export function classifyCliError(error: unknown): {
       details: {
         driver: error.driver,
         ...(error.stateName ? { state: error.stateName } : {}),
+        ...(typeof error.details === "object" && error.details !== null ? error.details : {}),
+      },
+      exitCode: 1,
+    };
+  }
+  if (error instanceof ProxyError) {
+    return {
+      code: error.code,
+      message: sanitizeDiagnosticText(error.message),
+      details: {
+        ...(error.backend ? { backend: error.backend } : {}),
         ...(typeof error.details === "object" && error.details !== null ? error.details : {}),
       },
       exitCode: 1,
@@ -195,17 +207,18 @@ export function createSuccessEnvelope<T>(
   };
 }
 
-export function createErrorEnvelope(
+export function createErrorEnvelope<T = null>(
   command: string,
   workspace: JsonWorkspaceInfo | null,
   error: JsonErrorInfo,
   warnings: readonly string[] = [],
-): JsonEnvelope<null> {
+  data: T | null = null,
+): JsonEnvelope<T | null> {
   return {
     ok: false,
     command,
     workspace,
-    data: null,
+    data,
     warnings: [...warnings],
     error,
   };

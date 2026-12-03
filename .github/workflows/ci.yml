@@ -84,6 +84,9 @@ jobs:
           ./dist/cli.js --version
           node dist/cli.js --version
           ./dist/cli.js --help
+          ./dist/cli.js proxy --help
+          ./dist/cli.js gc --help
+          test -f dist/proxy-daemon.js
 
   ci-macos:
     name: CI (macos-latest)
@@ -122,3 +125,6 @@ jobs:
           ./dist/cli.js --version
           node dist/cli.js --version
           ./dist/cli.js --help
+          ./dist/cli.js proxy --help
+          ./dist/cli.js gc --help
+          test -f dist/proxy-daemon.js

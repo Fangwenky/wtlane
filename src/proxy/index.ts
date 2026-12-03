@@ -1,26 +1,85 @@
-import type { ProxyConfig, ProxyMode } from "../config/index.js";
-import type { RouteRegistryEntry } from "../core/index.js";
-
-export type EffectiveProxyBackend = Exclude<ProxyMode, "auto">;
-
-export interface ProxyRegistration {
-  workspaceId: string;
-  routes: readonly RouteRegistryEntry[];
-}
-
-export interface ProxyStatus {
-  mode: ProxyMode;
-  backend: EffectiveProxyBackend;
-  running: boolean;
-  port: number;
-  activeRoutes: number;
-}
-
-export interface ProxyAdapter {
-  readonly backend: EffectiveProxyBackend;
-  isAvailable(): Promise<boolean>;
-  start(config: ProxyConfig): Promise<void>;
-  stop(): Promise<void>;
-  syncRoutes(registrations: readonly ProxyRegistration[]): Promise<void>;
-  status(): Promise<ProxyStatus>;
-}
+export {
+  BuiltinProxyBackend,
+  type ProxyHealthResponse,
+  type ProxyReloadResponse,
+  type ProxyRoutesResponse,
+  type ProxyShutdownResponse,
+  type ProxyStopResult,
+  queryBuiltinProxyHealth,
+  queryBuiltinProxyRoutes,
+  readProxyLogs,
+  reloadBuiltinProxyIfRunning,
+  requestProxyUds,
+} from "./builtin.js";
+export {
+  type ProxyDaemonOptions,
+  type ProxyPidMetadata,
+  parseProxyPidMetadata,
+  type RunningProxyDaemon,
+  readProxyPidMetadata,
+  runProxyDaemonCli,
+  startProxyDaemon,
+} from "./daemon.js";
+export { ProxyError, type ProxyErrorCode } from "./errors.js";
+export {
+  createDefaultProxyManager,
+  OffProxyBackend,
+  type PersistedProxyMeta,
+  type PreparedProxyResolution,
+  ProxyManager,
+  type ProxyManagerOptions,
+} from "./manager.js";
+export {
+  locatePortlessBinary,
+  type ParsedPortlessStatus,
+  PORTLESS_COMMAND_TIMEOUT_MS,
+  PORTLESS_DETECT_TIMEOUT_MS,
+  PortlessBackend,
+  type PortlessBackendOptions,
+  type PortlessCommandRunner,
+  type PortlessExecOptions,
+  type PortlessExecResult,
+  parsePortlessStatusOutput,
+} from "./portless.js";
+export {
+  BuiltinProxyServer,
+  type BuiltinProxyServerOptions,
+  buildForwardedHeaders,
+  buildRouteTableFromRegistry,
+  connectUpstreamWithFallback,
+  type DiagnosticResponse,
+  escapeHtml,
+  normalizeHostHeader,
+  type ProxyMemoryRoute,
+  render404Response,
+  render502Response,
+  sanitizeHeaderValue,
+  wantsJsonResponse,
+} from "./server.js";
+export {
+  assertValidSubdomain,
+  assertValidUnixSocketPath,
+  DNS_LABEL_REGEX,
+  type EffectiveProxyBackend,
+  formatRouteHost,
+  formatRouteUrl,
+  getMaxUnixSocketPathBytes,
+  isStandardPort,
+  isValidSubdomain,
+  MAX_DNS_SUBDOMAIN_LENGTH,
+  type ProxyBackend,
+  type ProxyBackendKind,
+  type ProxyBackendStatus,
+  type ProxyContext,
+  type ProxyDetectResult,
+  type ProxyProtocol,
+  type ProxyRegisterResult,
+  type ProxyRegistration,
+  type ProxyRoutesRegistration,
+  type ProxyRoutesUnregistration,
+  type ProxyRouteTarget,
+  type ProxyStartedInfo,
+  type ProxyStatus,
+  type ResolvedProxyRoute,
+  type ResolveRouteInput,
+} from "./types.js";

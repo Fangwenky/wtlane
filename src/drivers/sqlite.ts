@@ -230,8 +230,23 @@ export async function assertSqliteTeardownAllowed(params: {
     );
   }
 
-  const realWorktree = await realpath(path.resolve(worktreePath));
-  const relFromWorktree = path.relative(realWorktree, targetPath);
+  let worktreeExists = true;
+  let realWorktree: string;
+  try {
+    realWorktree = await realpath(path.resolve(worktreePath));
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      worktreeExists = false;
+      realWorktree = await canonicalizePath(worktreePath);
+    } else {
+      throw error;
+    }
+  }
+
+  const relFromWorktree = path.relative(
+    realWorktree,
+    worktreeExists ? targetPath : canonicalTarget,
+  );
   if (
     relFromWorktree === "" ||
     relFromWorktree === "." ||
@@ -247,32 +262,37 @@ export async function assertSqliteTeardownAllowed(params: {
     );
   }
 
-  // Re-verify through resolvePathInsideRoot to catch any intermediate or leaf symlink escapes.
+  // Re-verify through resolvePathInsideRoot when the worktree exists to catch
+  // any intermediate or leaf symlink escapes.
   let safeTarget: string;
-  try {
-    safeTarget = await resolvePathInsideRoot(realWorktree, relFromWorktree);
-  } catch (error) {
-    throw new DriverError(
-      "DRIVER_GUARDRAIL_BLOCKED",
-      "sqlite",
-      `Refusing to delete SQLite database "${targetPath}": ${formatSanitizedError(error)}`,
-      { stateName, cause: error },
-    );
-  }
-
-  if (!isPrimary) {
-    const realPrimary = await realpath(path.resolve(primaryWorktreePath));
-    if (isInsideRoot(realPrimary, safeTarget)) {
+  if (worktreeExists) {
+    try {
+      safeTarget = await resolvePathInsideRoot(realWorktree, relFromWorktree);
+    } catch (error) {
       throw new DriverError(
         "DRIVER_GUARDRAIL_BLOCKED",
         "sqlite",
-        `Refusing to delete SQLite database "${safeTarget}": path resolves inside primary worktree "${realPrimary}"`,
+        `Refusing to delete SQLite database "${targetPath}": ${formatSanitizedError(error)}`,
+        { stateName, cause: error },
+      );
+    }
+  } else {
+    safeTarget = canonicalTarget;
+  }
+
+  if (!isPrimary) {
+    const canonicalPrimary = await canonicalizePath(primaryWorktreePath);
+    if (isInsideRoot(canonicalPrimary, safeTarget)) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "sqlite",
+        `Refusing to delete SQLite database "${safeTarget}": path resolves inside primary worktree "${canonicalPrimary}"`,
         { stateName },
       );
     }
   }
 
-  if (config?.source) {
+  if (config?.source && (await pathExists(primaryWorktreePath))) {
     const safeSource = await resolveSafeSqlitePath(
       primaryWorktreePath,
       config.source,

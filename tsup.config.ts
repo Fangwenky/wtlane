@@ -4,6 +4,7 @@ import { defineConfig } from "tsup";
 export default defineConfig({
   entry: {
     cli: "src/cli/index.ts",
+    "proxy-daemon": "src/proxy/daemon-entry.ts",
   },
   format: ["esm"],
   target: "node22",
@@ -16,5 +17,6 @@ export default defineConfig({
   },
   async onSuccess() {
     await chmod("dist/cli.js", 0o755);
+    await chmod("dist/proxy-daemon.js", 0o755);
   },
 });

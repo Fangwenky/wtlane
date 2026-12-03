@@ -1,8 +1,18 @@
 export { type AtomicWriteOptions, writeFileAtomic } from "./atomic-file.js";
 export {
   ensureStateDir,
+  PROXY_LOCK_FILENAME,
+  PROXY_LOG_FILENAME,
+  PROXY_META_FILENAME,
+  PROXY_PID_FILENAME,
+  PROXY_SOCK_FILENAME,
   REGISTRY_FILENAME,
   REGISTRY_LOCK_FILENAME,
+  resolveProxyLockPath,
+  resolveProxyLogPath,
+  resolveProxyMetaPath,
+  resolveProxyPidPath,
+  resolveProxySockPath,
   resolveRegistryLockPath,
   resolveRegistryPath,
   resolveStateDir,
