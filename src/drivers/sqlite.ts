@@ -12,6 +12,7 @@ import type {
   DriverContext,
   DriverHealthStatus,
   DriverProvisionResult,
+  DriverTeardownResult,
   SqliteResourceMeta,
   StateDriver,
 } from "./types.js";
@@ -528,7 +529,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     config: SqliteStateConfig | undefined,
     meta: SqliteResourceMeta,
     ctx: DriverContext,
-  ): Promise<void> {
+  ): Promise<DriverTeardownResult | undefined> {
     const registryMeta =
       ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
 
@@ -548,6 +549,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       rm(`${safeTarget}-wal`, { force: true }),
       rm(`${safeTarget}-shm`, { force: true }),
     ]);
+    return undefined;
   }
 
   async reset(

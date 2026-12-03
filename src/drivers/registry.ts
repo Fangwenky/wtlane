@@ -1,6 +1,7 @@
 import type { StateDriverKind } from "../config/constants.js";
 import type { StateDriverConfig, WtlaneConfig } from "../config/schema.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
+import { DockerComposeDriver, type DockerComposeDriverOptions } from "./docker-compose/index.js";
 import { DriverError } from "./errors.js";
 import { PostgresDriver, type PostgresDriverOptions } from "./postgres.js";
 import { RedisDriver, type RedisDriverOptions } from "./redis.js";
@@ -13,6 +14,7 @@ export interface DefaultDriverRegistryOptions {
   readonly postgres?: PostgresDriverOptions;
   readonly sqlite?: SqliteDriverOptions;
   readonly redis?: RedisDriverOptions;
+  readonly dockerCompose?: DockerComposeDriverOptions;
 }
 
 export class DriverRegistry {
@@ -39,15 +41,6 @@ export class DriverRegistry {
       return driver;
     }
 
-    if (kind === "docker-compose") {
-      throw new DriverError(
-        "DRIVER_NOT_IMPLEMENTED",
-        "docker-compose",
-        `State driver "docker-compose"${stateName ? ` (used by state.${stateName})` : ""} is not implemented yet in M2; Docker Compose isolation lands in M3.`,
-        { stateName },
-      );
-    }
-
     throw new DriverError(
       "DRIVER_NOT_FOUND",
       kind,
@@ -70,5 +63,6 @@ export function createDefaultDriverRegistry(
   return new DriverRegistry()
     .register(new PostgresDriver(options.postgres))
     .register(new SqliteDriver(options.sqlite))
-    .register(new RedisDriver(options.redis));
+    .register(new RedisDriver(options.redis))
+    .register(new DockerComposeDriver(options.dockerCompose));
 }

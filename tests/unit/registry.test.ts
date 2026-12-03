@@ -59,7 +59,7 @@ describe("registry persistence, file locking, security, and concurrency", () => 
       format: ["esm"],
       target: "node22",
       platform: "node",
-      noExternal: ["zod", "smol-toml"],
+      noExternal: ["zod", "smol-toml", "yaml"],
       outExtension: () => ({ js: ".mjs" }),
       config: false,
       clean: false,
@@ -67,6 +67,9 @@ describe("registry persistence, file locking, security, and concurrency", () => 
       sourcemap: false,
       splitting: false,
       silent: true,
+      banner: {
+        js: 'import { createRequire as __wtlaneCreateRequire } from "node:module";\nconst require = __wtlaneCreateRequire(import.meta.url);',
+      },
     });
     workerBundlePath = path.join(workerBundleDir, "registry-worker.mjs");
   });

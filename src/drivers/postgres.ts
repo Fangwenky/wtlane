@@ -9,6 +9,7 @@ import type {
   DriverContext,
   DriverHealthStatus,
   DriverProvisionResult,
+  DriverTeardownResult,
   PostgresResourceMeta,
   StateDriver,
 } from "./types.js";
@@ -806,7 +807,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     config: PostgresStateConfig | undefined,
     meta: PostgresResourceMeta,
     ctx: DriverContext,
-  ): Promise<void> {
+  ): Promise<DriverTeardownResult | undefined> {
     const strategy: "template" | "schema" =
       meta.strategy ??
       (config ? resolvePostgresStrategy(config) : meta.schema ? "schema" : "template");
@@ -842,7 +843,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           `DROP SCHEMA IF EXISTS ${quotePgIdentifier(targetSchema, "schema")} CASCADE`,
         );
       });
-      return;
+      return undefined;
     }
 
     const targetDb = meta.database;
@@ -892,6 +893,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
 
       await this.dropDatabaseLegacyThreeStep(client, targetDb, quotedDb, name);
     });
+    return undefined;
   }
 
   private async dropDatabaseLegacyThreeStep(

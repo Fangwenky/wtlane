@@ -46,7 +46,7 @@ describe("wtlane CLI skeleton", () => {
       format: ["esm"],
       target: "node22",
       platform: "node",
-      noExternal: ["commander", "smol-toml", "zod"],
+      noExternal: ["commander", "smol-toml", "yaml", "zod"],
       outExtension: () => ({ js: ".mjs" }),
       config: false,
       clean: false,
@@ -54,7 +54,9 @@ describe("wtlane CLI skeleton", () => {
       sourcemap: false,
       splitting: false,
       silent: true,
-      banner: { js: "#!/usr/bin/env node" },
+      banner: {
+        js: '#!/usr/bin/env node\nimport { createRequire as __wtlaneCreateRequire } from "node:module";\nconst require = __wtlaneCreateRequire(import.meta.url);',
+      },
     });
     cliBundlePath = path.join(cliBundleDir, "cli.mjs");
   });

@@ -16,6 +16,10 @@ Running multiple git worktrees (or parallel coding agents) on the same machine q
   - **PostgreSQL (`pg`, pure JS)**: Isolates per-worktree databases (`template` strategy: `wtlane_<proj>_<slug>_<hash4>`, `<= 63` bytes) or schemas (`schema` strategy with URL-encoded `options=-csearch_path%3D<schema>` preserving existing query params). Handles template-in-use (`55006`) without killing connections unless `--force-terminate` / `terminate_template_connections = true` is set, uses `DROP DATABASE ... WITH (FORCE)` on PG >= 13 (with 3-step `REVOKE`/`pg_terminate_backend`/`DROP` + 200/500/1000ms backoff fallback on PG < 13), and enforces double guardrails on all drops.
   - **SQLite (`node:sqlite` + `sqlite3` CLI fallback)**: Performs WAL-safe online backups (`VACUUM INTO` -> `.backup` -> safe static fallback refusing non-empty `-wal`), enforces strict worktree containment against path traversal & symlink escapes, and cleans up `-wal`/`-shm` sidecars on teardown.
   - **Redis (pure JS RESP2 TCP/TLS)**: Allocates cross-repo exclusive logical DB indices (`db_range`, default `[1, 15]`, reserving DB 0 for primary) under `registry.lock`, tears down strictly via `SELECT <db>` + `FLUSHDB` (never `FLUSHALL`), and hints `wtlane gc` when slots are exhausted.
+  - **Docker Compose (`yaml`, pure JS, Compose v2.20+ `!override`)**:
+    - **Static Safety Scanner**: Parses single or multi-file Compose stacks before startup, blocking hardcoded `container_name` (error), warning on unmanaged host ports (short & long syntax, without false positives on container-only ports) with pasteable `wtlane.toml` snippets, and enforcing `volumes.external_policy` (`"warn"` / `"error"` / `"allow"`) on `external` and fixed-name top-level volumes.
+    - **Zero-Touch Override Generation**: Never modifies original `docker-compose.yml` files; atomically writes `.wtlane/docker-compose.override.yml` (guarded by `# Managed by wtlane — DO NOT EDIT`) using Compose Spec v2.20+ `!override` port replacement and injects `com.wtlane.managed`, `com.wtlane.project`, and `com.wtlane.workspace_id` labels onto every service.
+    - **Hardened Execution & Triple Teardown Guardrails**: Validates `docker compose version --short >= 2.20.0`, enforces strict allowlists on `up_args` and `profiles`, invokes `docker` strictly via `execFile` array args (zero shell concatenation), auto-injects `COMPOSE_PROJECT_NAME` and exposes `{{state.<name>.project_name}}`, `{{state.<name>.override_file}}`, `{{state.<name>.ports.<svc>_<container>}}`, and single-port `{{state.<name>.ports.<svc>}}`. Teardown enforces 3 guardrails (`wtlane_` prefix, registry `project_name` match, and verifying every container carries `com.wtlane.managed=true` + `com.wtlane.project=<project_name>`) and works even after a worktree directory has been deleted (`rm -rf`).
 - **Primary Database & Compose Safety Fuse**: Blocks linked worktrees from accidentally targeting the primary worktree's PostgreSQL (`host`/`port`/`database`/`search_path`), Redis (`host`/`port`/`db`), SQLite (canonical/symlink-resolved path), or Docker Compose (`COMPOSE_PROJECT_NAME`) before writing env files or spawning commands. Override explicitly with `--unsafe-allow-primary-state`.
 - **Crash-Safe XDG State Registry**:
   - State directory resolution order: `$WTLANE_STATE_DIR` → `$XDG_STATE_HOME/wtlane` → `~/.local/state/wtlane`.
@@ -37,7 +41,7 @@ slot_size = 10
 [ports.services]
 web = 0
 api = 1
-minio = 2
+redis = 2
 
 [env]
 base_files = [".env"]
@@ -49,7 +53,23 @@ protect_main_db = true
 PORT = "{{ports.web}}"
 API_PORT = "{{ports.api}}"
 APP_URL = "{{routes.web.url}}"
-COMPOSE_PROJECT_NAME = "wtlane_acme_{{worktree.slug}}"
+REDIS_PORT = "{{state.infra.ports.cache}}"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_acme_"
+override_file = ".wtlane/docker-compose.override.yml"
+up_args = ["--wait", "--remove-orphans"]
+
+[state.infra.volumes]
+strategy = "project_scoped"
+external_policy = "warn"
+down_volumes = true
+
+[[state.infra.services.cache.ports]]
+container = 6379
+port_ref = "redis"
 
 [proxy]
 mode = "auto"
@@ -67,13 +87,13 @@ path = "/api"
 
 ## CLI Commands
 
-### Available (M1 + M2)
+### Available (M1 + M2 + M3)
 
 ```sh
 # Scan project and generate a wtlane.toml draft (optionally print Worktrunk hooks)
 wtlane init [--with-wt] [--force] [--json]
 
-# Provision deterministic ports, isolated PG/SQLite/Redis state, routes, and env
+# Provision deterministic ports, isolated PG/SQLite/Redis/Docker Compose state, routes, and env
 wtlane up [--worktree <path>] [--reset-state] [--force-terminate] [--unsafe-allow-primary-state] [--json]
 
 # Tear down isolated state resources, release ports, and clean up managed env output

@@ -28,6 +28,7 @@ export {
   ENV_SHELL_FORMATS,
   EnvPathSecurityError,
   type EnvShellFormat,
+  type EnvStateTemplateValue,
   EnvTemplateError,
   EnvVarNameError,
   formatDotenvValue,

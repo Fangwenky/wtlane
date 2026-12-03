@@ -219,6 +219,28 @@ const safeHostSchema = z
     error: 'Host must be a bare hostname or IP (must not contain "://", whitespace, "?", or "@")',
   });
 
+function hasNoControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const safeMetadataPathSchema = z.string().min(1).refine(hasNoControlChars, {
+  error: "Path metadata must not contain ASCII control characters",
+});
+
+const safeComposeProjectNameSchema = z
+  .string()
+  .min(1)
+  .max(63, { error: "Docker Compose project_name must be <= 63 characters" })
+  .regex(/^[a-z0-9][a-z0-9_-]*$/, {
+    error: "Docker Compose project_name must match /^[a-z0-9][a-z0-9_-]*$/",
+  });
+
 export const resourceMetadataSchema = z
   .object({
     driver: z.enum(STATE_DRIVERS).optional(),
@@ -232,15 +254,41 @@ export const resourceMetadataSchema = z
     port: portSchema.optional(),
     db: z.number().int().min(0).max(15).optional(),
     db_index: z.number().int().min(0).max(15).optional(),
-    path: z.string().min(1).optional(),
-    project_name: z.string().min(1).optional(),
+    path: safeMetadataPathSchema.optional(),
+    project_name: safeComposeProjectNameSchema.optional(),
+    override_file: safeMetadataPathSchema.optional(),
+    compose_files: z.array(safeMetadataPathSchema).min(1).optional(),
+    down_volumes: z.boolean().optional(),
     /** Target environment variable name (never the secret value). */
     env_key: z.string().min(1).optional(),
     created_at: isoDateTimeSchema.optional(),
   })
   .strict()
-  .refine((val) => Boolean(val.driver ?? val.kind), {
-    error: 'Resource metadata must specify either "kind" or "driver"',
+  .superRefine((val, ctx) => {
+    const resolvedKind = val.driver ?? val.kind;
+    if (!resolvedKind) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Resource metadata must specify either "kind" or "driver"',
+      });
+      return;
+    }
+
+    if (resolvedKind === "docker-compose") {
+      if (!val.project_name) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["project_name"],
+          message: 'docker-compose resource metadata must include "project_name"',
+        });
+      } else if (!val.project_name.startsWith("wtlane_")) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["project_name"],
+          message: 'docker-compose resource metadata "project_name" must start with "wtlane_"',
+        });
+      }
+    }
   });
 
 export const routeRegistryEntrySchema = z
