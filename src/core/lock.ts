@@ -369,7 +369,7 @@ export async function acquireFileLock(
   const staleMs = options.staleMs ?? DEFAULT_LOCK_STALE_MS;
   const hostname = options.hostname ?? os.hostname();
 
-  await mkdir(path.dirname(resolvedLockPath), { recursive: true });
+  await mkdir(path.dirname(resolvedLockPath), { recursive: true, mode: 0o700 });
 
   const deadline = Date.now() + timeoutMs;
   let lastHolder: LockMetadata | undefined;

@@ -489,4 +489,28 @@ name = "future"
     const err = caught as ConfigValidationError;
     expect(err.issues.some((i) => i.path === "version")).toBe(true);
   });
+
+  it("accepts dotted mustache templates like {{worktree.slug}} in route subdomains", () => {
+    const config = parseWtlaneConfig(`
+version = 1
+
+[project]
+name = "dotted-route-template"
+
+[ports.services]
+web = 0
+api = 1
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"
+`);
+
+    expect(config.routes.web?.subdomain).toBe("{{worktree.slug}}");
+    expect(config.routes.api?.subdomain).toBe("api-{{worktree.slug}}");
+  });
 });

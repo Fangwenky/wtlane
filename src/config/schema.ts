@@ -46,17 +46,17 @@ const composeProjectPrefixSchema = z
 
 /**
  * Validates DNS subdomain labels or template expressions such as "web",
- * "api.v1", "{slug}", "api-{slug}", or "{{slug}}.app".
+ * "api.v1", "{slug}", "api-{slug}", "{{worktree.slug}}", or "{{slug}}.app".
  */
 const subdomainTemplateSchema = z
   .string()
   .trim()
   .min(1, { error: "Subdomain must not be empty" })
   .regex(
-    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\})(?:[.-](?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\}))*$/i,
+    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*\}?\})(?:[.-](?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*\}?\}))*$/i,
     {
       error:
-        "Subdomain must be a valid DNS label/subdomain or template (e.g. 'web', 'api-{slug}', '{slug}.app')",
+        "Subdomain must be a valid DNS label/subdomain or template (e.g. 'web', 'api-{slug}', '{{worktree.slug}}')",
     },
   );
 

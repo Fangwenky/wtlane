@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { build } from "tsup";
@@ -518,5 +518,47 @@ describe("registry persistence, file locking, security, and concurrency", () => 
     expect(Object.keys(shared?.ports ?? {})).toHaveLength(workerCount * iterationsPerWorker);
     await expect(access(lockPath)).rejects.toThrow();
     await expect(access(`${lockPath}.reap`)).rejects.toThrow();
+  });
+
+  it("allows benign paths like /tmp/basic demo/repo while still blocking real Basic auth credentials", () => {
+    const safePaths = [
+      "/tmp/basic demo/repo",
+      "/Users/dev/basic project/wt-1",
+      "/var/tmp/basic test/worktree",
+      "basic setup notes",
+    ];
+    for (const safeValue of safePaths) {
+      expect(
+        () => assertRegistrySafe({ worktree_path: safeValue }),
+        `expected "${safeValue}" to pass assertRegistrySafe()`,
+      ).not.toThrow();
+    }
+
+    const forbiddenBasicAuth = [
+      "Basic dXNlcjpwYXNz",
+      "basic YWRtaW46c2VjcmV0",
+      "Authorization: Basic dXNlcjpwYXNz",
+      "Authorization: Basic YWRtaW46",
+    ];
+    for (const badValue of forbiddenBasicAuth) {
+      expect(
+        () => assertRegistrySafe({ slug: badValue }),
+        `expected "${badValue}" to be rejected by assertRegistrySafe()`,
+      ).toThrow(RegistrySecurityError);
+    }
+  });
+
+  it("creates missing lock parent directories with 0o700 permissions", async () => {
+    const baseDir = await makeStateDir();
+    const nestedLockDir = path.join(baseDir, "isolated-lock-dir");
+    const lockPath = path.join(nestedLockDir, "registry.lock");
+
+    const handle = await acquireFileLock(lockPath, { timeoutMs: 2_000 });
+    try {
+      const dirStat = await stat(nestedLockDir);
+      expect(dirStat.mode & 0o777).toBe(0o700);
+    } finally {
+      await handle.release();
+    }
   });
 });

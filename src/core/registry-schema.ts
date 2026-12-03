@@ -98,8 +98,54 @@ const CREDENTIAL_QUERY_PARAM_PATTERN =
   /[?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=[^&#\s]+/i;
 
 const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
-const BASIC_AUTH_PATTERN = /\bbasic\s+[a-z0-9+/=]{4,}/i;
+const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
+const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
 const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
+
+function isCanonicalBase64BasicCredential(token: string): boolean {
+  if (token.length < 4 || token.length % 4 === 1) {
+    return false;
+  }
+  const normalized = token.replace(/=+$/, "");
+  const padded =
+    token.length % 4 === 0 ? token : token.padEnd(token.length + (4 - (token.length % 4)), "=");
+  const decoded = Buffer.from(padded, "base64");
+  if (decoded.length === 0) {
+    return false;
+  }
+  // Verify canonical base64 encoding (no ignored trailing bits).
+  if (decoded.toString("base64").replace(/=+$/, "") !== normalized) {
+    return false;
+  }
+  const text = decoded.toString("utf8");
+  // RFC 7617 HTTP Basic auth payloads decode to `userid:password` of printable text.
+  if (!text.includes(":") || text.includes("\uFFFD")) {
+    return false;
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function containsBasicAuthCredential(value: string): boolean {
+  if (AUTH_HEADER_BASIC_PATTERN.test(value)) {
+    return true;
+  }
+  BASIC_TOKEN_CANDIDATE_PATTERN.lastIndex = 0;
+  let match = BASIC_TOKEN_CANDIDATE_PATTERN.exec(value);
+  while (match !== null) {
+    const candidate = match[1];
+    if (candidate && isCanonicalBase64BasicCredential(candidate)) {
+      return true;
+    }
+    match = BASIC_TOKEN_CANDIDATE_PATTERN.exec(value);
+  }
+  return false;
+}
 
 export class RegistrySecurityError extends Error {
   readonly path: string;
@@ -133,7 +179,7 @@ export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void
     if (BEARER_TOKEN_PATTERN.test(value)) {
       throw new RegistrySecurityError(currentPath, "Bearer token is forbidden in registry.json");
     }
-    if (BASIC_AUTH_PATTERN.test(value)) {
+    if (containsBasicAuthCredential(value)) {
       throw new RegistrySecurityError(
         currentPath,
         "Basic auth credential is forbidden in registry.json",
