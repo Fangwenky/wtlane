@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { JsonEnvelope } from "../../src/cli/output.js";
 import { loadWtlaneConfig } from "../../src/config/index.js";
 import { readRegistry } from "../../src/core/index.js";
+import { BuiltinProxyBackend } from "../../src/proxy/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -62,6 +63,8 @@ describe("wtlane M1 end-to-end git worktree & CLI integration", () => {
   let cliBundleDir: string;
   let cliBundlePath: string;
   const tempDirs: string[] = [];
+  const proxyStateDirs: string[] = [];
+  const builtinProxy = new BuiltinProxyBackend();
 
   beforeAll(async () => {
     cliBundleDir = await mkdtemp(path.join(os.tmpdir(), "wtlane-m1-e2e-bin-"));
@@ -93,6 +96,9 @@ describe("wtlane M1 end-to-end git worktree & CLI integration", () => {
   });
 
   afterEach(async () => {
+    for (const stateDir of proxyStateDirs.splice(0)) {
+      await builtinProxy.stop({ stateDir }).catch(() => {});
+    }
     for (const dir of tempDirs.splice(0)) {
       await rm(dir, { recursive: true, force: true });
     }
@@ -104,9 +110,18 @@ describe("wtlane M1 end-to-end git worktree & CLI integration", () => {
     return realpath(dir);
   }
 
+  async function makeShortStateDir(): Promise<string> {
+    // Keep proxy.sock path well under macOS 104-byte sun_path limit.
+    const dir = await mkdtemp(path.join("/tmp", "wtl-m1-"));
+    const realDir = await realpath(dir);
+    tempDirs.push(realDir);
+    proxyStateDirs.push(realDir);
+    return realDir;
+  }
+
   it("handles 3 concurrent git worktree ups with zero port collisions, deterministic re-up, status, orphaned detection, and clean down", async () => {
     const root = await makeTempDir("wtlane-e2e-parallel-");
-    const stateDir = await makeTempDir("wtlane-e2e-state-");
+    const stateDir = await makeShortStateDir();
     const mainDir = path.join(root, "repo-main");
     const { mkdir } = await import("node:fs/promises");
     await mkdir(mainDir, { recursive: true });
@@ -489,7 +504,7 @@ SPECIAL_VAL = "it's a #value with $literal and spaces"
 
   it("generates a valid wtlane.toml via wtlane init with --with-wt, --force, and --json contract, and handles detached HEAD & cross-repo --all", async () => {
     const root = await makeTempDir("wtlane-e2e-init-");
-    const stateDir = await makeTempDir("wtlane-e2e-init-state-");
+    const stateDir = await makeShortStateDir();
     const repoA = path.join(root, "repo-a");
     const repoB = path.join(root, "repo-b");
     const { mkdir } = await import("node:fs/promises");

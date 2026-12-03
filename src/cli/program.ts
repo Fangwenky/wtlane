@@ -1,12 +1,23 @@
 import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import { Command } from "commander";
 import pkg from "../../package.json" with { type: "json" };
+import {
+  DEFAULT_PROXY_DOMAIN,
+  DEFAULT_PROXY_MODE,
+  DEFAULT_PROXY_PORT,
+  WTLANE_CONFIG_FILENAME,
+} from "../config/constants.js";
 import {
   ENV_SHELL_FORMATS,
   type EnvShellFormat,
   formatEnvForShell,
 } from "../config/env-renderer.js";
+import { loadWtlaneConfig } from "../config/loader.js";
+import type { ProxyConfig } from "../config/schema.js";
+import { runGc } from "../core/gc.js";
 import {
   prepareExecContext,
   runDown,
@@ -17,6 +28,7 @@ import {
 } from "../core/orchestrator.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import type { WorktreeInfo } from "../core/worktree.js";
+import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
 import {
   CliError,
   classifyCliError,
@@ -75,7 +87,7 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   },
 ] as const;
 
-export const UNIMPLEMENTED_SUBCOMMANDS = ["proxy", "gc", "doctor"] as const;
+export const UNIMPLEMENTED_SUBCOMMANDS = ["doctor"] as const;
 
 export interface CreateProgramOptions {
   stdout?: (message: string) => void;
@@ -185,6 +197,40 @@ function spawnInheritedCommand(
       }
     });
   });
+}
+
+async function tryLoadProxyConfigFromDir(cwd: string): Promise<ProxyConfig> {
+  const defaultProxy: ProxyConfig = {
+    mode: DEFAULT_PROXY_MODE,
+    port: DEFAULT_PROXY_PORT,
+    domain: DEFAULT_PROXY_DOMAIN,
+  };
+  const candidate = path.join(cwd, WTLANE_CONFIG_FILENAME);
+  try {
+    await access(candidate);
+    const cfg = await loadWtlaneConfig(candidate);
+    return cfg.proxy;
+  } catch {
+    return defaultProxy;
+  }
+}
+
+function parsePositiveIntOption(raw: string, flagName: string, max?: number): number {
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      `Invalid ${flagName} value "${raw}": expected a positive integer`,
+    );
+  }
+  const value = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(value) || value < 1 || (max !== undefined && value > max)) {
+    const boundMsg = max !== undefined ? `between 1 and ${max}` : ">= 1";
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      `Invalid ${flagName} value "${raw}": expected an integer ${boundMsg}`,
+    );
+  }
+  return value;
 }
 
 export function createProgram(options: CreateProgramOptions = {}): Command {
@@ -299,6 +345,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("--worktree <path>", "Target git worktree directory")
     .option("--reset-state", "Destroy and re-provision isolated state resources for this worktree")
     .option(
+      "--no-proxy",
+      "Skip starting/registering proxy routes and fall back to http://127.0.0.1:<port>",
+    )
+    .option(
       "--force-terminate",
       "Allow terminating active connections on PostgreSQL template database when error 55006 occurs",
     )
@@ -311,6 +361,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: {
         worktree?: string;
         resetState?: boolean;
+        proxy?: boolean;
         forceTerminate?: boolean;
         unsafeAllowPrimaryState?: boolean;
         json?: boolean;
@@ -322,6 +373,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             registry: registryOpts,
             env: baseEnv,
             resetState: Boolean(cmdOpts.resetState),
+            noProxy: cmdOpts.proxy === false,
             forceTerminate: Boolean(cmdOpts.forceTerminate),
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
           });
@@ -339,6 +391,13 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 ports: result.ports,
                 resources: result.resources,
                 routes: result.routes,
+                proxy_backend: result.proxyBackend,
+                proxy_protocol: result.proxyProtocol,
+                proxy_port: result.proxyPort,
+                ...(result.proxyFallbackReason
+                  ? { proxy_fallback_reason: result.proxyFallbackReason }
+                  : {}),
+                aliases: result.aliases,
                 output_mode: result.delivery.outputMode,
                 env_file: result.delivery.targetPath,
               },
@@ -360,7 +419,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             const routeEntries = Object.entries(result.routes);
             if (routeEntries.length > 0) {
               writeStdout(
-                `  Routes: ${routeEntries.map(([k, r]) => `${k}=${r.url}`).join(", ")}\n`,
+                `  Routes (${result.proxyBackend}): ${routeEntries.map(([k, r]) => `${k}=${r.url}`).join(", ")}\n`,
               );
             }
             if (result.delivery.targetPath) {
@@ -504,7 +563,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               writeStdout(`    state:  ${resourceSummary}\n`);
             }
             if (routeSummary) {
-              writeStdout(`    routes: ${routeSummary}\n`);
+              writeStdout(`    routes (${ws.proxy_backend}): ${routeSummary}\n`);
+            }
+            if (ws.proxy_fallback_reason) {
+              writeStdout(
+                `    proxy:  fallback to ${ws.proxy_backend} (${ws.proxy_fallback_reason})\n`,
+              );
             }
           }
         }
@@ -636,7 +700,276 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 7-9. Unimplemented M2/M3/M4 commands (retain M0 skeleton + EXIT_NOT_IMPLEMENTED = 2)
+  // 7. proxy (start / stop / status / logs)
+  const proxyCtx: ProxyContext = {
+    env: baseEnv,
+    cwd: baseCwd,
+    ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+  };
+
+  const proxyCmd = program.command("proxy").description(getSubcommandDescription("proxy"));
+
+  proxyCmd
+    .command("start")
+    .description("Start the local HTTP/WS reverse proxy (portless or built-in)")
+    .option("--port <port>", "Override proxy listen port (default: 1355)")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { port?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd);
+        const port = cmdOpts.port
+          ? parsePositiveIntOption(cmdOpts.port, "--port", 65535)
+          : loadedProxy.port;
+        const manager = createDefaultProxyManager();
+        const status = await manager.start({ ...loadedProxy, port }, proxyCtx);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("proxy start", null, {
+            mode: status.mode,
+            backend: status.backend,
+            running: status.running,
+            protocol: status.protocol,
+            port: status.port,
+            ...(status.pid !== undefined ? { pid: status.pid } : {}),
+            active_routes: status.activeRoutes,
+            ...(status.fallbackReason ? { fallback_reason: status.fallbackReason } : {}),
+            ...(status.sockPath ? { sock_path: status.sockPath } : {}),
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else {
+          const pidText = status.pid ? ` (PID ${status.pid})` : "";
+          writeStdout(
+            `Proxy started [${status.backend}] on ${status.protocol}://127.0.0.1:${status.port}${pidText} — ${status.activeRoutes} active route(s)\n`,
+          );
+          if (status.fallbackReason) {
+            writeStdout(`  Auto fallback: ${status.fallbackReason}\n`);
+          }
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("proxy start", asJson, error);
+      }
+    });
+
+  proxyCmd
+    .command("stop")
+    .description("Gracefully stop the built-in wtlane proxy daemon")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const manager = createDefaultProxyManager();
+        const result = await manager.stop(proxyCtx);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("proxy stop", null, {
+            stopped: result.stopped,
+            pid: result.pid,
+            port: result.port,
+            cleaned_stale_files: result.cleanedStaleFiles,
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else if (result.stopped) {
+          const pidText = result.pid ? ` (PID ${result.pid})` : "";
+          const portText = result.port ? ` on port ${result.port}` : "";
+          writeStdout(`Stopped built-in wtlane proxy${portText}${pidText}\n`);
+        } else {
+          writeStdout("Built-in wtlane proxy is not running\n");
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("proxy stop", asJson, error);
+      }
+    });
+
+  proxyCmd
+    .command("status")
+    .description(
+      "Show active proxy backend, running status, PID, port, routes, and fallback reason",
+    )
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd);
+        const manager = createDefaultProxyManager();
+        const status = await manager.status(loadedProxy, proxyCtx);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("proxy status", null, {
+            mode: status.mode,
+            backend: status.backend,
+            running: status.running,
+            protocol: status.protocol,
+            port: status.port,
+            ...(status.pid !== undefined ? { pid: status.pid } : {}),
+            active_routes: status.activeRoutes,
+            ...(status.uptimeMs !== undefined ? { uptime_ms: status.uptimeMs } : {}),
+            ...(status.fallbackReason ? { fallback_reason: status.fallbackReason } : {}),
+            ...(status.sockPath ? { sock_path: status.sockPath } : {}),
+            ...(status.binaryPath ? { binary_path: status.binaryPath } : {}),
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else {
+          const stateLabel = status.running ? "running" : "stopped";
+          writeStdout(`Proxy: ${stateLabel} (mode=${status.mode}, backend=${status.backend})\n`);
+          writeStdout(`  Endpoint:      ${status.protocol}://127.0.0.1:${status.port}\n`);
+          if (status.pid !== undefined) {
+            writeStdout(`  PID:           ${status.pid}\n`);
+          }
+          writeStdout(`  Active routes: ${status.activeRoutes}\n`);
+          if (status.uptimeMs !== undefined) {
+            writeStdout(`  Uptime:        ${Math.floor(status.uptimeMs / 1000)}s\n`);
+          }
+          if (status.fallbackReason) {
+            writeStdout(`  Fallback:      ${status.fallbackReason}\n`);
+          }
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("proxy status", asJson, error);
+      }
+    });
+
+  proxyCmd
+    .command("logs")
+    .description("Show recent lines from the built-in proxy log file")
+    .option("--lines <count>", "Number of trailing lines to output", "50")
+    .action(async (cmdOpts: { lines?: string }) => {
+      try {
+        const lines = parsePositiveIntOption(cmdOpts.lines ?? "50", "--lines");
+        const logs = await readProxyLogs(proxyCtx, lines);
+        if (!logs.exists) {
+          writeStdout(`No proxy logs found at ${logs.logPath}\n`);
+        } else if (logs.content.length === 0) {
+          writeStdout(`Proxy log is empty (${logs.logPath})\n`);
+        } else {
+          writeStdout(logs.content);
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("proxy logs", false, error);
+      }
+    });
+
+  // 8. gc
+  program
+    .command("gc")
+    .description(getSubcommandDescription("gc"))
+    .option(
+      "--dry-run",
+      "Preview orphaned workspaces, resources, and routes without making changes",
+    )
+    .option("--all", "Scan and collect orphans across all repositories on this machine")
+    .option("--force", "Continue cleaning remaining resources/orphans after a teardown failure")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: { dryRun?: boolean; all?: boolean; force?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runGc({
+            cwd: baseCwd,
+            all: Boolean(cmdOpts.all),
+            dryRun: Boolean(cmdOpts.dryRun),
+            force: Boolean(cmdOpts.force),
+            registry: registryOpts,
+            env: baseEnv,
+          });
+
+          emitWarnings(result.warnings);
+          const workspace = toWorkspaceInfo(result.currentWorktree);
+
+          const payload = {
+            scope: result.scope,
+            dry_run: result.dryRun,
+            force: result.force,
+            orphans: result.orphans,
+            cleaned: result.cleanedWorkspaces,
+            retained: result.retainedWorkspaces,
+            failures: result.failures,
+            proxy_reloaded: result.proxyReloaded,
+          };
+
+          if (result.failures.length > 0) {
+            const failureSummary = result.failures
+              .map((f) => `${f.slug}/${f.target} (${f.kind}): ${f.message}`)
+              .join("; ");
+            if (asJson) {
+              const envelope = createErrorEnvelope(
+                "gc",
+                workspace,
+                {
+                  code: "GC_PARTIAL_FAILURE",
+                  message: `Garbage collection encountered ${result.failures.length} failure(s): ${failureSummary}`,
+                  details: { failures: result.failures },
+                },
+                result.warnings,
+                payload,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              if (result.cleanedWorkspaces.length > 0) {
+                writeStdout(
+                  `Cleaned ${result.cleanedWorkspaces.length} orphaned workspace(s): ${result.cleanedWorkspaces.map((w) => w.slug).join(", ")}\n`,
+                );
+              }
+              writeStderr(
+                `wtlane gc: ${result.failures.length} cleanup failure(s); failed entries retained in registry.json:\n`,
+              );
+              for (const fail of result.failures) {
+                writeStderr(`  - ${fail.slug} [${fail.target}/${fail.kind}]: ${fail.message}\n`);
+              }
+            }
+            setExitCode(EXIT_ERROR);
+            return;
+          }
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope("gc", workspace, payload, result.warnings);
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (result.orphans.length === 0) {
+            writeStdout(
+              result.scope === "all"
+                ? "No orphaned workspaces found across all repositories.\n"
+                : "No orphaned workspaces found for this repository.\n",
+            );
+          } else if (result.dryRun) {
+            writeStdout(`Dry run: found ${result.orphans.length} orphaned workspace(s):\n`);
+            for (const orphan of result.orphans) {
+              const resList = formatResourcesList(orphan.resources);
+              const routeList = Object.keys(orphan.routes).join(", ");
+              writeStdout(
+                `  - ${orphan.slug} [${orphan.state}, ${orphan.reason}] slot=${orphan.slot} ${orphan.worktree_path}\n`,
+              );
+              if (resList) {
+                writeStdout(`      state:  ${resList}\n`);
+              }
+              if (routeList) {
+                writeStdout(`      routes: ${routeList} (${orphan.proxy_backend})\n`);
+              }
+            }
+          } else {
+            writeStdout(`Cleaned ${result.cleanedWorkspaces.length} orphaned workspace(s):\n`);
+            for (const cleaned of result.cleanedWorkspaces) {
+              const resList = formatResourcesList(cleaned.torn_down_resources);
+              writeStdout(`  - ${cleaned.slug} (slot ${cleaned.slot}, ${cleaned.worktree_path})\n`);
+              if (resList) {
+                writeStdout(`      destroyed state: ${resList}\n`);
+              }
+              if (cleaned.removed_routes.length > 0) {
+                writeStdout(`      removed routes:  ${cleaned.removed_routes.join(", ")}\n`);
+              }
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("gc", asJson, error);
+        }
+      },
+    );
+
+  // 9. Unimplemented M5 command (doctor)
   for (const name of UNIMPLEMENTED_SUBCOMMANDS) {
     const def = CLI_SUBCOMMANDS.find((sub) => sub.name === name);
     program

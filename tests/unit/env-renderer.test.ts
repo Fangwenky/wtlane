@@ -95,6 +95,8 @@ target = ".env.wtlane"
 PORT = "{{ports.web}}"
 API_URL = "{{routes.api.url}}"
 APP_HOST = "{{routes.web.host}}"
+APP_HOSTNAME = "{{routes.web.hostname}}"
+APP_PROTOCOL = "{{routes.web.protocol}}"
 WT_SLUG = "{{worktree.slug}}"
 WT_SLOT = "{{worktree.slot}}"
 FROM_BASE = "\${BASE_SECRET}_isolated"
@@ -142,7 +144,9 @@ path = "/api"
       SERVICE_API_PORT: "40031",
       PORT: "40030",
       API_URL: "http://api-feat-auth.localhost:1355/api",
-      APP_HOST: "feat-auth.localhost",
+      APP_HOST: "feat-auth.localhost:1355",
+      APP_HOSTNAME: "feat-auth.localhost",
+      APP_PROTOCOL: "http",
       WT_SLUG: "feat-auth",
       WT_SLOT: "3",
       FROM_BASE: "baseval_isolated",
@@ -186,8 +190,80 @@ port_ref = "web"
     });
 
     expect(rendered.routes.web?.url).toBe("http://127.0.0.1:41234");
-    expect(rendered.routes.web?.host).toBe("127.0.0.1");
+    expect(rendered.routes.web?.host).toBe("127.0.0.1:41234");
+    expect(rendered.routes.web?.hostname).toBe("127.0.0.1");
+    expect(rendered.routes.web?.protocol).toBe("http");
     expect(rendered.routeRegistryEntries.web?.proxy_mode).toBe("off");
+  });
+
+  it("omits standard :80 and :443 ports from routes.<name>.url and routes.<name>.host", () => {
+    const config = parseWtlaneConfig(`
+version = 1
+
+[project]
+name = "std-ports-test"
+
+[ports.services]
+web = 0
+
+[env.vars]
+WEB_URL = "{{routes.web.url}}"
+WEB_HOST = "{{routes.web.host}}"
+WEB_HOSTNAME = "{{routes.web.hostname}}"
+WEB_PROTO = "{{routes.web.protocol}}"
+
+[proxy]
+mode = "portless"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+`);
+
+    const https443 = renderEnv({
+      config,
+      worktree: {
+        slug: "feat-tls",
+        workspace_id: "id-tls",
+        path: "/wt",
+        primary_path: "/main",
+        branch: "feat/tls",
+        is_primary: "false",
+        slot: "0",
+      },
+      ports: { web: 41234 },
+      baseVars: {},
+      proxy: { kind: "portless", protocol: "https", port: 443 },
+    });
+    expect(https443.mergedVars).toEqual({
+      WEB_URL: "https://feat-tls.localhost",
+      WEB_HOST: "feat-tls.localhost",
+      WEB_HOSTNAME: "feat-tls.localhost",
+      WEB_PROTO: "https",
+    });
+
+    const http80 = renderEnv({
+      config,
+      worktree: {
+        slug: "feat-http80",
+        workspace_id: "id-http80",
+        path: "/wt",
+        primary_path: "/main",
+        branch: "feat/http80",
+        is_primary: "false",
+        slot: "0",
+      },
+      ports: { web: 41235 },
+      baseVars: {},
+      proxy: { kind: "portless", protocol: "http", port: 80 },
+    });
+    expect(http80.mergedVars).toEqual({
+      WEB_URL: "http://feat-http80.localhost",
+      WEB_HOST: "feat-http80.localhost",
+      WEB_HOSTNAME: "feat-http80.localhost",
+      WEB_PROTO: "http",
+    });
   });
 
   it("throws EnvTemplateError naming variable and key on unknown {{...}} or unprovisioned {{state.*}}", () => {

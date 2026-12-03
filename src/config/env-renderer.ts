@@ -2,6 +2,13 @@ import { lstat, readFile, readlink, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import type { RouteRegistryEntry } from "../core/registry-schema.js";
 import { canonicalizePath, toDnsSafeSlug } from "../core/worktree.js";
+import {
+  formatRouteHost,
+  formatRouteUrl,
+  type ProxyBackend,
+  type ProxyBackendKind,
+  type ProxyProtocol,
+} from "../proxy/types.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { ENV_VAR_NAME_PATTERN } from "./constants.js";
 import type { WtlaneConfig } from "./schema.js";
@@ -75,11 +82,21 @@ export interface RenderedRoute {
   readonly name: string;
   readonly service: string;
   readonly subdomain: string;
+  readonly protocol: ProxyProtocol;
+  readonly hostname: string;
   readonly host: string;
   readonly path: string;
   readonly port: number;
+  readonly proxyPort: number;
   readonly url: string;
   readonly proxyMode: RouteRegistryEntry["proxy_mode"];
+}
+
+export interface RouteProxyResolution {
+  readonly kind: ProxyBackendKind;
+  readonly protocol: ProxyProtocol;
+  readonly port: number;
+  readonly backend?: ProxyBackend;
 }
 
 export interface WorktreeTemplateContext {
@@ -101,6 +118,7 @@ export interface RenderEnvInput {
   readonly baseVars: Readonly<Record<string, string>>;
   readonly hostEnv?: NodeJS.ProcessEnv;
   readonly stateContext?: Readonly<Record<string, Readonly<Record<string, EnvStateTemplateValue>>>>;
+  readonly proxy?: RouteProxyResolution;
 }
 
 export interface RenderEnvResult {
@@ -479,6 +497,7 @@ export function renderRoutes(
   config: WtlaneConfig,
   worktree: WorktreeTemplateContext,
   ports: Readonly<Record<string, number>>,
+  proxyResolution?: RouteProxyResolution,
 ): {
   routes: Record<string, RenderedRoute>;
   routeRegistryEntries: Record<string, RouteRegistryEntry>;
@@ -490,6 +509,17 @@ export function renderRoutes(
     worktree,
     slug: worktree.slug,
   };
+
+  const effectiveKind: ProxyBackendKind =
+    proxyResolution?.kind ??
+    (config.proxy.mode === "off"
+      ? "off"
+      : config.proxy.mode === "portless"
+        ? "portless"
+        : "builtin");
+  const effectiveProtocol: ProxyProtocol =
+    effectiveKind === "off" ? "http" : (proxyResolution?.protocol ?? "http");
+  const effectiveProxyPort = proxyResolution?.port ?? config.proxy.port;
 
   for (const [routeName, routeDef] of Object.entries(config.routes)) {
     const port = ports[routeDef.port_ref];
@@ -510,36 +540,62 @@ export function renderRoutes(
     const expandedShort = expandedMustache.replace(/\{slug\}/g, worktree.slug);
     const subdomain = normalizeRenderedSubdomain(expandedShort);
 
-    const pathSuffix = routeDef.path === "/" ? "" : routeDef.path;
-    const isProxyOff = config.proxy.mode === "off";
-    const proxyMode: RouteRegistryEntry["proxy_mode"] = isProxyOff
-      ? "off"
-      : config.proxy.mode === "portless"
-        ? "portless"
-        : "builtin";
+    let renderedRoute: RenderedRoute;
+    if (proxyResolution?.backend) {
+      renderedRoute = proxyResolution.backend.resolveRoute({
+        name: routeName,
+        service: routeDef.port_ref,
+        subdomain,
+        domain: config.proxy.domain,
+        path: routeDef.path,
+        upstreamPort: port,
+        proxyProtocol: effectiveProtocol,
+        proxyPort: effectiveProxyPort,
+      });
+    } else if (effectiveKind === "off") {
+      const hostname = "127.0.0.1";
+      const protocol = "http" as const;
+      renderedRoute = {
+        name: routeName,
+        service: routeDef.port_ref,
+        subdomain,
+        protocol,
+        hostname,
+        host: formatRouteHost(protocol, hostname, port),
+        path: routeDef.path,
+        port,
+        proxyPort: port,
+        url: formatRouteUrl(protocol, hostname, port, routeDef.path),
+        proxyMode: "off",
+      };
+    } else {
+      const hostname = `${subdomain}.${config.proxy.domain}`;
+      renderedRoute = {
+        name: routeName,
+        service: routeDef.port_ref,
+        subdomain,
+        protocol: effectiveProtocol,
+        hostname,
+        host: formatRouteHost(effectiveProtocol, hostname, effectiveProxyPort),
+        path: routeDef.path,
+        port,
+        proxyPort: effectiveProxyPort,
+        url: formatRouteUrl(effectiveProtocol, hostname, effectiveProxyPort, routeDef.path),
+        proxyMode: effectiveKind,
+      };
+    }
 
-    const host = isProxyOff ? "127.0.0.1" : `${subdomain}.${config.proxy.domain}`;
-    const url = isProxyOff
-      ? `http://127.0.0.1:${port}${pathSuffix}`
-      : `http://${host}:${config.proxy.port}${pathSuffix}`;
-
-    routes[routeName] = {
-      name: routeName,
-      service: routeDef.port_ref,
-      subdomain,
-      host,
-      path: routeDef.path,
-      port,
-      url,
-      proxyMode,
-    };
+    routes[routeName] = renderedRoute;
 
     routeRegistryEntries[routeName] = {
       service: routeDef.port_ref,
-      host,
+      host: renderedRoute.hostname,
+      subdomain: renderedRoute.subdomain,
       path: routeDef.path,
       port,
-      proxy_mode: proxyMode,
+      proxy_mode: renderedRoute.proxyMode,
+      protocol: renderedRoute.protocol,
+      proxy_port: renderedRoute.proxyPort,
     };
   }
 
@@ -555,7 +611,7 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
   const hostEnv = input.hostEnv ?? process.env;
   const stateContext = input.stateContext ?? {};
 
-  const { routes, routeRegistryEntries } = renderRoutes(config, worktree, ports);
+  const { routes, routeRegistryEntries } = renderRoutes(config, worktree, ports, input.proxy);
 
   const portsContext: Record<string, string> = {};
   for (const [name, port] of Object.entries(ports)) {
@@ -567,6 +623,8 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
     routesContext[name] = {
       url: route.url,
       host: route.host,
+      hostname: route.hostname,
+      protocol: route.protocol,
       subdomain: route.subdomain,
       port: String(route.port),
     };

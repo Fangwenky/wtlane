@@ -114,9 +114,17 @@ describe("wtlane CLI skeleton", () => {
   );
 
   it("returns exit code 2 from the spawned CLI binary on an unimplemented subcommand", async () => {
-    const res = await runCliBinary(cliBundlePath, ["proxy"]);
+    const res = await runCliBinary(cliBundlePath, ["doctor"]);
     expect(res.code).toBe(EXIT_NOT_IMPLEMENTED);
-    expect(res.stderr).toContain("wtlane proxy: not implemented yet");
+    expect(res.stderr).toContain("wtlane doctor: not implemented yet");
+  });
+
+  it("supports proxy subcommand help flags", async () => {
+    for (const sub of ["start", "stop", "status", "logs"]) {
+      const res = await runCliBinary(cliBundlePath, ["proxy", sub, "--help"]);
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain(`Usage: wtlane proxy ${sub}`);
+    }
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {
