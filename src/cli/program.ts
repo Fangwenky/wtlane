@@ -346,17 +346,23 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           env: baseEnv,
         });
 
+        emitWarnings(result.warnings);
         const workspace = toWorkspaceInfo(result.worktree);
 
         if (asJson) {
-          const envelope = createSuccessEnvelope("down", workspace, {
-            removed: result.removed,
-            released_slot: result.releasedSlot,
-            released_ports: result.releasedPorts,
-            env_cleaned: result.cleanup.cleaned,
-            env_file: result.cleanup.targetPath,
-            output_mode: result.cleanup.outputMode,
-          });
+          const envelope = createSuccessEnvelope(
+            "down",
+            workspace,
+            {
+              removed: result.removed,
+              released_slot: result.releasedSlot,
+              released_ports: result.releasedPorts,
+              env_cleaned: result.cleanup.cleaned,
+              env_file: result.cleanup.targetPath,
+              output_mode: result.cleanup.outputMode,
+            },
+            result.warnings,
+          );
           writeStdout(formatJsonEnvelope(envelope));
         } else if (result.removed) {
           writeStdout(
@@ -541,16 +547,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           }
 
           const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
-          const childEnv: NodeJS.ProcessEnv = {
-            ...baseEnv,
-            ...prepared.env,
-          };
 
           const childExitCode = await spawnInheritedCommand(
             command,
             args,
             execCwd,
-            childEnv,
+            prepared.childEnv,
             writeStderr,
           );
           setExitCode(childExitCode);

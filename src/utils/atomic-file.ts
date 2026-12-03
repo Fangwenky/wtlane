@@ -12,6 +12,7 @@ const IGNORED_DIR_FSYNC_CODES = new Set([
   "EPERM",
   "EISDIR",
   "ENOTSUP",
+  "EOPNOTSUPP",
   "EACCES",
 ]);
 

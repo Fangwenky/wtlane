@@ -53,10 +53,12 @@ export {
   type EvaluatePrimaryFuseInput,
   evaluatePrimaryFuse,
   normalizeLoopbackHost,
+  normalizeSearchPathValue,
   PrimaryFuseError,
   type PrimaryFuseResult,
   type PrimaryFuseViolation,
   type PrimaryFuseViolationKind,
+  safeDecodeURIComponent,
   sanitizeUrlCredentials,
 } from "./primary-fuse.js";
 export {
@@ -90,6 +92,7 @@ export {
   type GitWorktreeEntry,
   GitWorktreeError,
   type GitWorktreeErrorCode,
+  isSlugOccupiedByOther,
   listGitWorktrees,
   MAX_SLUG_LENGTH,
   parseWorktreeListPorcelain,

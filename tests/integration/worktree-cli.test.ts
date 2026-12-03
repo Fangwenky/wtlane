@@ -604,5 +604,159 @@ port_ref = "web"
     expect(
       (JSON.parse(statusAll.stdout) as JsonEnvelope<{ workspaces: unknown[] }>).data?.workspaces,
     ).toHaveLength(3);
+
+    // P2-1: When repoA tears down and frees "main", repoB re-running `up` must keep its
+    // existing disambiguated slug (`main-<hash4>`) with zero slug drift.
+    const repoBOriginalSlug = envB.workspace?.slug;
+    const downA = await runCliBinary(cliBundlePath, ["down", "--json"], { cwd: repoA, stateDir });
+    expect(downA.code).toBe(0);
+
+    const reUpB = await runCliBinary(cliBundlePath, ["up", "--json"], { cwd: repoB, stateDir });
+    expect(reUpB.code).toBe(0);
+    const reEnvB = JSON.parse(reUpB.stdout) as JsonEnvelope;
+    expect(reEnvB.workspace?.slug).toBe(repoBOriginalSlug);
+  });
+
+  it("blocks unmanaged file overwrite/deletion in file mode via CLI and surfaces down warnings in stderr and JSON", async () => {
+    const root = await makeTempDir("wtlane-e2e-unmanaged-");
+    const stateDir = await makeTempDir("wtlane-e2e-unmanaged-state-");
+    const mainDir = path.join(root, "main");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(mainDir, { recursive: true });
+
+    const handWritten = "# My custom env\nCUSTOM_SECRET=keep_safe\n";
+    await initGitRepo(mainDir, {
+      "wtlane.toml": `
+version = 1
+[project]
+name = "unmanaged-cli"
+[ports]
+pool = [47000, 47999]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+output_mode = "file"
+target = ".env.local"
+[env.vars]
+PORT = "{{ports.web}}"
+`,
+      ".env.local": handWritten,
+    });
+
+    // `up` refuses to overwrite unmanaged `.env.local` and preserves content.
+    const upRes = await runCliBinary(cliBundlePath, ["up", "--json"], { cwd: mainDir, stateDir });
+    expect(upRes.code).toBe(1);
+    const upEnv = JSON.parse(upRes.stdout) as JsonEnvelope;
+    expect(upEnv.ok).toBe(false);
+    expect(upEnv.error?.code).toBe("UNMANAGED_ENV_FILE");
+    expect(await readFile(path.join(mainDir, ".env.local"), "utf8")).toBe(handWritten);
+
+    // `down` skips deleting unmanaged `.env.local`, preserves content, and reports warning in stderr + JSON.
+    const downRes = await runCliBinary(cliBundlePath, ["down", "--json"], {
+      cwd: mainDir,
+      stateDir,
+    });
+    expect(downRes.code).toBe(0);
+    expect(downRes.stderr).toContain("Skipped deleting unmanaged file");
+    const downEnv = JSON.parse(downRes.stdout) as JsonEnvelope<{ env_cleaned: boolean }>;
+    expect(downEnv.ok).toBe(true);
+    expect(downEnv.data?.env_cleaned).toBe(false);
+    expect(downEnv.warnings).toHaveLength(1);
+    expect(downEnv.warnings[0]).toContain("Skipped deleting unmanaged file");
+    expect(await readFile(path.join(mainDir, ".env.local"), "utf8")).toBe(handWritten);
+  });
+
+  it("enforces primary-db fuse on inherited host shell env in wtlane exec (PGHOST/PGDATABASE, REDIS_HOST/REDIS_DB, COMPOSE_PROJECT_NAME)", async () => {
+    const root = await makeTempDir("wtlane-e2e-exec-host-fuse-");
+    const stateDir = await makeTempDir("wtlane-e2e-exec-host-fuse-state-");
+    const mainDir = path.join(root, "main-app");
+    const linkedDir = path.join(root, "linked-app");
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(mainDir, { recursive: true });
+
+    await initGitRepo(mainDir, {
+      "wtlane.toml": `
+version = 1
+[project]
+name = "exec-host-fuse"
+[ports]
+pool = [48000, 48999]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+protect_main_db = true
+[env.vars]
+PORT = "{{ports.web}}"
+`,
+      ".env": "APP_NAME=demo\n",
+    });
+
+    await git(mainDir, ["worktree", "add", "-b", "feat/host-leak", linkedDir]);
+
+    // First initialize worktree cleanly (without dirty host env).
+    const cleanUp = await runCliBinary(cliBundlePath, ["up", "--worktree", linkedDir, "--json"], {
+      cwd: linkedDir,
+      stateDir,
+    });
+    expect(cleanUp.code).toBe(0);
+
+    const leakCases: Array<{ name: string; extraEnv: Record<string, string> }> = [
+      {
+        name: "inherited PGHOST/PGDATABASE",
+        extraEnv: { PGHOST: "localhost", PGDATABASE: "main_prod" },
+      },
+      {
+        name: "inherited REDIS_HOST/REDIS_DB",
+        extraEnv: { REDIS_HOST: "127.0.0.1", REDIS_DB: "0" },
+      },
+      {
+        name: "inherited COMPOSE_PROJECT_NAME",
+        extraEnv: { COMPOSE_PROJECT_NAME: "main-app" },
+      },
+    ];
+
+    for (const leak of leakCases) {
+      const marker = path.join(linkedDir, `ran-${leak.name.replace(/[^a-z0-9]/gi, "_")}.txt`);
+      const blocked = await runCliBinary(
+        cliBundlePath,
+        [
+          "exec",
+          "--worktree",
+          linkedDir,
+          "--",
+          process.execPath,
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran")`,
+        ],
+        { cwd: linkedDir, stateDir, extraEnv: leak.extraEnv },
+      );
+      expect(blocked.code, `${leak.name} must be blocked`).toBe(1);
+      expect(blocked.stderr, `${leak.name} stderr`).toContain("Primary database safety fuse");
+      await expect(access(marker)).rejects.toThrow();
+
+      // With `--unsafe-allow-primary-state`, prints warning to stderr and runs child.
+      const allowed = await runCliBinary(
+        cliBundlePath,
+        [
+          "exec",
+          "--worktree",
+          linkedDir,
+          "--unsafe-allow-primary-state",
+          "--",
+          process.execPath,
+          "-e",
+          "console.log('bypassed-ok')",
+        ],
+        { cwd: linkedDir, stateDir, extraEnv: leak.extraEnv },
+      );
+      expect(allowed.code, `${leak.name} with --unsafe-allow-primary-state`).toBe(0);
+      expect(allowed.stdout.trim()).toBe("bypassed-ok");
+      expect(allowed.stderr).toContain("--unsafe-allow-primary-state");
+    }
   });
 });

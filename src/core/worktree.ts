@@ -205,18 +205,7 @@ function extractRouteSubdomain(host: string): string | null {
   return trimmed.slice(0, dotIdx);
 }
 
-/**
- * Resolves a globally unique DNS-safe slug against all other workspaces (and
- * their registered route hosts) in `registry.json`. When a collision occurs,
- * appends a deterministic short hash suffix derived from `workspaceId` while
- * staying within 40 characters and avoiding leading/trailing hyphens.
- */
-export function resolveUniqueSlug(
-  baseSlug: string,
-  workspaceId: string,
-  registry: Registry,
-): string {
-  const normalizedBase = toDnsSafeSlug(baseSlug, MAX_SLUG_LENGTH);
+function collectOccupiedSlugs(workspaceId: string, registry: Registry): Set<string> {
   const occupied = new Set<string>();
 
   for (const entry of Object.values(registry.workspaces)) {
@@ -231,6 +220,35 @@ export function resolveUniqueSlug(
       }
     }
   }
+
+  return occupied;
+}
+
+export function isSlugOccupiedByOther(
+  slug: string,
+  workspaceId: string,
+  registry: Registry,
+): boolean {
+  const normalized = slug.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return true;
+  }
+  return collectOccupiedSlugs(workspaceId, registry).has(normalized);
+}
+
+/**
+ * Resolves a globally unique DNS-safe slug against all other workspaces (and
+ * their registered route hosts) in `registry.json`. When a collision occurs,
+ * appends a deterministic short hash suffix derived from `workspaceId` while
+ * staying within 40 characters and avoiding leading/trailing hyphens.
+ */
+export function resolveUniqueSlug(
+  baseSlug: string,
+  workspaceId: string,
+  registry: Registry,
+): string {
+  const normalizedBase = toDnsSafeSlug(baseSlug, MAX_SLUG_LENGTH);
+  const occupied = collectOccupiedSlugs(workspaceId, registry);
 
   if (!occupied.has(normalizedBase)) {
     return normalizedBase;

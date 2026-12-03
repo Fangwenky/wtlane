@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -6,17 +6,24 @@ import {
   applyManagedBlock,
   cleanupEnvFile,
   deliverEnvFile,
+  ENV_SHELL_FORMATS,
+  EnvPathSecurityError,
   EnvTemplateError,
+  EnvVarNameError,
   formatDotenvValue,
   formatEnvForShell,
   loadBaseEnvFiles,
   MANAGED_BLOCK_END,
   MANAGED_BLOCK_START,
+  MANAGED_FILE_HEADER,
   ManagedBlockError,
   parseDotenv,
   parseWtlaneConfig,
   removeManagedBlock,
   renderEnv,
+  resolvePathInsideRoot,
+  serializeDotenvEntries,
+  UnmanagedEnvFileError,
 } from "../../src/config/index.js";
 
 describe("env template renderer and delivery modes", () => {
@@ -402,5 +409,199 @@ output_mode = "none"
     const noneDelivered = await deliverEnvFile(dir, noneConfig, rendered);
     expect(noneDelivered.written).toBe(false);
     expect(noneDelivered.targetPath).toBeNull();
+  });
+
+  it("rejects invalid env var names in parseDotenv, serializeDotenvEntries, and all formatEnvForShell formats", () => {
+    const parsed = parseDotenv(`
+VALID_KEY=ok
+_ALSO_VALID2=yes
+BAD KEY=drop
+FOO;id=drop
+$(whoami)=drop
+\`id\`=drop
+123NUM=drop
+`);
+    expect(parsed).toEqual({
+      VALID_KEY: "ok",
+      _ALSO_VALID2: "yes",
+    });
+
+    const illegalKeys = [
+      "BAD KEY",
+      "FOO;id",
+      "$(whoami)",
+      "`id`",
+      "LINE1\nLINE2",
+      "A=B",
+      "1BAD",
+      "",
+    ];
+
+    for (const badKey of illegalKeys) {
+      const payload = { [badKey]: "val" };
+      expect(() => serializeDotenvEntries(payload), `serialize ${JSON.stringify(badKey)}`).toThrow(
+        EnvVarNameError,
+      );
+      for (const fmt of ENV_SHELL_FORMATS) {
+        expect(
+          () => formatEnvForShell(payload, fmt),
+          `formatEnvForShell(${fmt}) for ${JSON.stringify(badKey)}`,
+        ).toThrow(EnvVarNameError);
+      }
+    }
+  });
+
+  it("blocks path traversal, absolute paths, and file/dir symlink escapes in deliverEnvFile, cleanupEnvFile, and loadBaseEnvFiles", async () => {
+    const sandbox = await makeTempDir();
+    const rootDir = path.join(sandbox, "worktree");
+    const outsideDir = path.join(sandbox, "outside");
+    await mkdir(rootDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+
+    const outsideFile = path.join(outsideDir, "secret.env");
+    await writeFile(outsideFile, "OUTSIDE_SECRET=do_not_read\n", "utf8");
+
+    // Leaf symlink pointing outside root (existing file)
+    await symlink(outsideFile, path.join(rootDir, "leaf-escape.env"));
+    // Dangling leaf symlink pointing outside root
+    await symlink(
+      path.join(outsideDir, "nonexistent.env"),
+      path.join(rootDir, "dangling-escape.env"),
+    );
+    // Intermediate directory symlink pointing outside root
+    await symlink(outsideDir, path.join(rootDir, "dir-escape"));
+
+    const forbiddenRelPaths = [
+      "../outside/secret.env",
+      outsideFile,
+      "/tmp/outside.env",
+      "leaf-escape.env",
+      "dangling-escape.env",
+      "dir-escape/.env.wtlane",
+      "dir-escape/secret.env",
+      ".env\0evil",
+    ];
+
+    for (const badPath of forbiddenRelPaths) {
+      await expect(
+        resolvePathInsideRoot(rootDir, badPath),
+        `resolvePathInsideRoot(${JSON.stringify(badPath)})`,
+      ).rejects.toThrow(EnvPathSecurityError);
+
+      await expect(
+        loadBaseEnvFiles(rootDir, [badPath]),
+        `loadBaseEnvFiles(${JSON.stringify(badPath)})`,
+      ).rejects.toThrow(EnvPathSecurityError);
+
+      const cfg = parseWtlaneConfig(`
+version = 1
+[project]
+name = "escape-test"
+[env]
+output_mode = "file"
+target = ${JSON.stringify(badPath)}
+`);
+      const rendered = renderEnv({
+        config: cfg,
+        worktree: {
+          slug: "wt",
+          workspace_id: "id1",
+          path: rootDir,
+          primary_path: rootDir,
+          branch: "main",
+          is_primary: "true",
+          slot: "0",
+        },
+        ports: {},
+        baseVars: {},
+      });
+
+      await expect(
+        deliverEnvFile(rootDir, cfg, rendered),
+        `deliverEnvFile(${JSON.stringify(badPath)})`,
+      ).rejects.toThrow(EnvPathSecurityError);
+
+      await expect(
+        cleanupEnvFile(rootDir, cfg),
+        `cleanupEnvFile(${JSON.stringify(badPath)})`,
+      ).rejects.toThrow(EnvPathSecurityError);
+    }
+
+    // Confirm outside file was never modified or deleted.
+    expect(await readFile(outsideFile, "utf8")).toBe("OUTSIDE_SECRET=do_not_read\n");
+  });
+
+  it("protects unmanaged user files from overwrite and deletion in file mode while managing wtlane-generated files normally", async () => {
+    const dir = await makeTempDir();
+    const unmanagedPath = path.join(dir, ".env.local");
+    const userContent = "# Hand-written local env\nMY_API_KEY=keep_me\n";
+    await writeFile(unmanagedPath, userContent, "utf8");
+
+    const unmanagedCfg = parseWtlaneConfig(`
+version = 1
+[project]
+name = "unmanaged-protect"
+[ports.services]
+web = 0
+[env]
+output_mode = "file"
+target = ".env.local"
+[env.vars]
+PORT = "{{ports.web}}"
+`);
+    const rendered = renderEnv({
+      config: unmanagedCfg,
+      worktree: {
+        slug: "wt",
+        workspace_id: "id",
+        path: dir,
+        primary_path: dir,
+        branch: "main",
+        is_primary: "true",
+        slot: "0",
+      },
+      ports: { web: 41000 },
+      baseVars: {},
+    });
+
+    // `deliverEnvFile` refuses to overwrite unmanaged `.env.local`.
+    await expect(deliverEnvFile(dir, unmanagedCfg, rendered)).rejects.toThrow(
+      UnmanagedEnvFileError,
+    );
+    expect(await readFile(unmanagedPath, "utf8")).toBe(userContent);
+
+    // `cleanupEnvFile` skips deletion, preserves file, and emits clear warning.
+    const cleanupUnmanaged = await cleanupEnvFile(dir, unmanagedCfg);
+    expect(cleanupUnmanaged.cleaned).toBe(false);
+    expect(cleanupUnmanaged.warnings).toHaveLength(1);
+    expect(cleanupUnmanaged.warnings[0]).toContain("unmanaged");
+    expect(await readFile(unmanagedPath, "utf8")).toBe(userContent);
+
+    // Managed `.env.wtlane` with `# Generated by wtlane` header can be created, updated, and deleted.
+    const managedCfg = parseWtlaneConfig(`
+version = 1
+[project]
+name = "managed-ok"
+[ports.services]
+web = 0
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+[env.vars]
+PORT = "{{ports.web}}"
+`);
+    const firstDeliver = await deliverEnvFile(dir, managedCfg, rendered);
+    expect(firstDeliver.written).toBe(true);
+    const writtenText = await readFile(path.join(dir, ".env.wtlane"), "utf8");
+    expect(writtenText.startsWith(MANAGED_FILE_HEADER)).toBe(true);
+
+    // Second update succeeds cleanly.
+    const secondDeliver = await deliverEnvFile(dir, managedCfg, rendered);
+    expect(secondDeliver.written).toBe(true);
+
+    // Cleanup removes managed file cleanly with no warnings.
+    const cleanupManaged = await cleanupEnvFile(dir, managedCfg);
+    expect(cleanupManaged.cleaned).toBe(true);
+    expect(cleanupManaged.warnings).toEqual([]);
   });
 });

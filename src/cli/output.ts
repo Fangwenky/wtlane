@@ -1,4 +1,10 @@
-import { EnvTemplateError, ManagedBlockError } from "../config/env-renderer.js";
+import {
+  EnvPathSecurityError,
+  EnvTemplateError,
+  EnvVarNameError,
+  ManagedBlockError,
+  UnmanagedEnvFileError,
+} from "../config/env-renderer.js";
 import { ConfigValidationError } from "../config/errors.js";
 import { LockTimeoutError } from "../core/lock.js";
 import { PortAllocationError } from "../core/ports.js";
@@ -84,6 +90,30 @@ export function classifyCliError(error: unknown): {
     return {
       code: "PORT_ALLOCATION_FAILED",
       message: error.message,
+      exitCode: 1,
+    };
+  }
+  if (error instanceof EnvVarNameError) {
+    return {
+      code: "INVALID_ENV_VAR_NAME",
+      message: error.message,
+      details: { variable: error.variableName },
+      exitCode: 1,
+    };
+  }
+  if (error instanceof EnvPathSecurityError) {
+    return {
+      code: "ENV_PATH_SECURITY_ERROR",
+      message: error.message,
+      details: { target_path: error.targetPath },
+      exitCode: 1,
+    };
+  }
+  if (error instanceof UnmanagedEnvFileError) {
+    return {
+      code: "UNMANAGED_ENV_FILE",
+      message: error.message,
+      details: { target_path: error.targetPath },
       exitCode: 1,
     };
   }

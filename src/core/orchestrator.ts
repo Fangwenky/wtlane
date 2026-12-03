@@ -25,6 +25,7 @@ import {
   detectWorktree,
   type GitWorktreeEntry,
   GitWorktreeError,
+  isSlugOccupiedByOther,
   listGitWorktrees,
   resolveUniqueSlug,
   type WorktreeInfo,
@@ -138,7 +139,11 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   let result: UpResult | undefined;
 
   await updateRegistry(async (current) => {
-    const slug = resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, current);
+    const existing = current.workspaces[worktree.workspaceId];
+    const slug =
+      existing && !isSlugOccupiedByOther(existing.slug, worktree.workspaceId, current)
+        ? existing.slug
+        : resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, current);
     const allocation = await allocatePortSlot({
       workspaceId: worktree.workspaceId,
       portsConfig: config.ports,
@@ -168,7 +173,6 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     const delivery = await deliverEnvFile(worktree.path, config, rendered);
 
     const now = new Date().toISOString();
-    const existing = current.workspaces[worktree.workspaceId];
     const nextEntry: WorkspaceRegistryEntry = {
       workspace_id: worktree.workspaceId,
       repo_common_dir: worktree.gitCommonDir,
@@ -219,6 +223,7 @@ export interface DownResult {
   readonly releasedSlot: number | null;
   readonly releasedPorts: Record<string, number>;
   readonly cleanup: CleanupEnvResult;
+  readonly warnings: readonly string[];
 }
 
 export async function runDown(options: DownOptions = {}): Promise<DownResult> {
@@ -237,6 +242,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     outputMode: loaded?.config.env.output_mode ?? "none",
     cleaned: false,
     targetPath: null,
+    warnings: [],
   };
 
   await updateRegistry(async (current) => {
@@ -269,6 +275,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     releasedSlot,
     releasedPorts,
     cleanup,
+    warnings: cleanup.warnings,
   };
 }
 
@@ -531,15 +538,28 @@ export interface PreparedExecContext {
   readonly worktree: WorktreeInfo;
   readonly slug: string;
   readonly env: Record<string, string>;
+  readonly childEnv: Record<string, string>;
   readonly warnings: readonly string[];
   readonly autoUpped: boolean;
+}
+
+function extractStringEntries(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") {
+      out[key] = value;
+    }
+  }
+  return out;
 }
 
 export async function prepareExecContext(
   options: PrepareExecOptions = {},
 ): Promise<PreparedExecContext> {
   const worktree = await detectWorktree(options.worktreePath);
+  const { config } = await findAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
+  const hostStringEnv = extractStringEntries(hostEnv);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
@@ -547,6 +567,11 @@ export async function prepareExecContext(
 
   const registry = await readRegistry(registryOptions);
   const existing = registry.workspaces[worktree.workspaceId];
+
+  let slug: string;
+  let renderedEnv: Record<string, string>;
+  let priorWarnings: readonly string[];
+  let autoUpped: boolean;
 
   if (!existing) {
     if (options.autoUp === false) {
@@ -563,28 +588,56 @@ export async function prepareExecContext(
       unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
     });
 
-    return {
-      worktree: upResult.worktree,
-      slug: upResult.slug,
-      env: upResult.env,
-      warnings: upResult.warnings,
-      autoUpped: true,
-    };
+    slug = upResult.slug;
+    renderedEnv = upResult.env;
+    priorWarnings = upResult.warnings;
+    autoUpped = true;
+  } else {
+    const envResult = await runEnv({
+      worktreePath: worktree.path,
+      registry: registryOptions,
+      env: hostEnv,
+      unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
+    });
+
+    slug = envResult.slug;
+    renderedEnv = envResult.rendered.mergedVars;
+    priorWarnings = envResult.warnings;
+    autoUpped = false;
   }
 
-  const envResult = await runEnv({
+  // Run primary-db fuse against the final merged child environment so inherited
+  // host shell variables (PGHOST/PGDATABASE, REDIS_HOST/REDIS_DB, DATABASE_URL,
+  // REDIS_URL, COMPOSE_PROJECT_NAME) cannot leak primary state into the child.
+  const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
+  const primaryBaseline: Record<string, string> = {
+    ...hostStringEnv,
+    ...baseVars,
+  };
+  const childEnv: Record<string, string> = {
+    ...hostStringEnv,
+    ...renderedEnv,
+  };
+
+  const execFuse = await assertPrimaryFuse({
+    config,
+    isPrimary: worktree.isPrimary,
+    primaryWorktreePath: worktree.primaryWorktreePath,
     worktreePath: worktree.path,
-    registry: registryOptions,
-    env: hostEnv,
-    unsafeAllowPrimaryState: options.unsafeAllowPrimaryState,
+    primaryEnv: primaryBaseline,
+    candidateEnv: childEnv,
+    allowPrimaryState: options.unsafeAllowPrimaryState,
   });
 
+  const warnings = Array.from(new Set([...priorWarnings, ...execFuse.warnings]));
+
   return {
-    worktree: envResult.worktree,
-    slug: envResult.slug,
-    env: envResult.rendered.mergedVars,
-    warnings: envResult.warnings,
-    autoUpped: false,
+    worktree,
+    slug,
+    env: renderedEnv,
+    childEnv,
+    warnings,
+    autoUpped,
   };
 }
 

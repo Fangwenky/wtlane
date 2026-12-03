@@ -6,7 +6,10 @@ import { parseWtlaneConfig } from "../../src/config/index.js";
 import {
   assertPrimaryFuse,
   evaluatePrimaryFuse,
+  normalizeLoopbackHost,
+  normalizeSearchPathValue,
   PrimaryFuseError,
+  safeDecodeURIComponent,
   sanitizeUrlCredentials,
 } from "../../src/core/index.js";
 
@@ -318,5 +321,133 @@ protect_main_db = false
     expect(sanitizeUrlCredentials("postgres://user:topsecret@localhost:5432/db?token=abc")).toBe(
       "postgres://localhost:5432/db?token=***",
     );
+  });
+
+  it("closes host, query-param, multi-options search_path, SQLite encoding, and malformed-% bypasses", async () => {
+    // 1. All loopback & wildcard-local host variants normalize to 127.0.0.1.
+    const loopbackHosts = [
+      "localhost",
+      "localhost.",
+      "LOCALHOST.",
+      "127.0.0.1",
+      "0.0.0.0",
+      "::1",
+      "[::1]",
+      "0:0:0:0:0:0:0:1",
+      "::",
+      "[::]",
+      "0:0:0:0:0:0:0:0",
+      "::ffff:127.0.0.1",
+      "[::ffff:127.0.0.1]",
+      "::ffff:7f00:1",
+      "[::ffff:7f00:1]",
+      "0:0:0:0:0:ffff:127.0.0.1",
+      "0:0:0:0:0:ffff:7f00:1",
+    ];
+    for (const host of loopbackHosts) {
+      expect(normalizeLoopbackHost(host), `normalizeLoopbackHost(${host})`).toBe("127.0.0.1");
+    }
+
+    // 2. PG host bypasses + case-insensitive SCHEMA/CurrentSchema/OPTIONS + multi -c options + quoted vs unquoted schema case.
+    const primaryPg = { DATABASE_URL: "postgres://admin:pw123@localhost:5432/myapp" };
+    const pgBypassAttempts = [
+      "postgres://admin:pw123@localhost.:5432/myapp",
+      "postgres://admin:pw123@0.0.0.0:5432/myapp",
+      "postgres://admin:pw123@[::]:5432/myapp",
+      "postgres://admin:pw123@[0:0:0:0:0:0:0:0]:5432/myapp",
+      "postgres://admin:pw123@[::ffff:127.0.0.1]:5432/myapp",
+      "postgres://admin:pw123@[::ffff:7f00:1]:5432/myapp",
+      "postgres://admin:pw123@[0:0:0:0:0:ffff:127.0.0.1]:5432/myapp",
+      "postgres://admin:pw123@[0:0:0:0:0:ffff:7f00:1]:5432/myapp",
+      "postgres://admin:pw123@127.0.0.1:5432/myapp?SCHEMA=Public",
+      "postgres://admin:pw123@127.0.0.1:5432/myapp?CurrentSchema=PUBLIC",
+      "postgres://admin:pw123@127.0.0.1:5432/myapp?OPTIONS=-c%20statement_timeout=5000%20-c%20search_path=wtlane_old%20-c%20search_path=Public",
+    ];
+
+    for (const url of pgBypassAttempts) {
+      const res = await evaluatePrimaryFuse({
+        config: defaultConfig,
+        isPrimary: false,
+        primaryWorktreePath: "/repo/main",
+        worktreePath: "/repo/wt",
+        primaryEnv: primaryPg,
+        candidateEnv: { DATABASE_URL: url },
+      });
+      expect(res.blocked, `expected PG fuse trip for ${url}`).toBe(true);
+    }
+
+    // Quoted PostgreSQL schema identifier preserves case (`"Public"` != `public`),
+    // while unquoted identifiers fold to lowercase (`APP, Public` -> `app,public`).
+    expect(normalizeSearchPathValue('Public, "MySchema", APP')).toBe('public,"MySchema",app');
+
+    const quotedDistinct = await evaluatePrimaryFuse({
+      config: defaultConfig,
+      isPrimary: false,
+      primaryWorktreePath: "/repo/main",
+      worktreePath: "/repo/wt",
+      primaryEnv: primaryPg,
+      candidateEnv: { DATABASE_URL: 'postgres://admin:pw123@127.0.0.1:5432/myapp?schema="Public"' },
+    });
+    expect(quotedDistinct.blocked).toBe(false);
+
+    // Multi `-c` options where the LAST search_path is isolated must pass.
+    const lastOptionIsolated = await evaluatePrimaryFuse({
+      config: defaultConfig,
+      isPrimary: false,
+      primaryWorktreePath: "/repo/main",
+      worktreePath: "/repo/wt",
+      primaryEnv: primaryPg,
+      candidateEnv: {
+        DATABASE_URL:
+          "postgres://admin:pw123@127.0.0.1:5432/myapp?options=-c%20search_path=public%20-c%20search_path=wtlane_feat",
+      },
+    });
+    expect(lastOptionIsolated.blocked).toBe(false);
+
+    // 3. Redis uppercase query param `DB=0` & IPv6/wildcard hosts.
+    const redisCase = await evaluatePrimaryFuse({
+      config: defaultConfig,
+      isPrimary: false,
+      primaryWorktreePath: "/repo/main",
+      worktreePath: "/repo/wt",
+      primaryEnv: { REDIS_URL: "redis://localhost:6379/0" },
+      candidateEnv: { REDIS_URL: "redis://0.0.0.0:6379?DB=0" },
+    });
+    expect(redisCase.blocked).toBe(true);
+
+    // 4. SQLite `%20` percent-encoded paths and case-insensitive `file://LOCALHOST/...`.
+    const root = await makeTempDir();
+    const { mkdir } = await import("node:fs/promises");
+    const spaceDir = path.join(root, "primary dir");
+    const linkedDir = path.join(root, "linked");
+    await mkdir(spaceDir, { recursive: true });
+    await mkdir(linkedDir, { recursive: true });
+    const dbFile = path.join(spaceDir, "app data.db");
+    await writeFile(dbFile, "sqlite", "utf8");
+
+    const encodedDbPath = dbFile.replace(/ /g, "%20");
+    const sqliteEncodedTrip = await evaluatePrimaryFuse({
+      config: defaultConfig,
+      isPrimary: false,
+      primaryWorktreePath: spaceDir,
+      worktreePath: linkedDir,
+      primaryEnv: { DATABASE_URL: "file:./app data.db" },
+      candidateEnv: { DATABASE_URL: `file://LOCALHOST${encodedDbPath}` },
+    });
+    expect(sqliteEncodedTrip.blocked).toBe(true);
+    expect(sqliteEncodedTrip.violations[0]?.kind).toBe("sqlite");
+
+    // 5. P2-2: Malformed `%ZZ` sequence in PG URL must NOT throw & silently skip fuse.
+    expect(safeDecodeURIComponent("my%ZZdb")).toBe("my%ZZdb");
+    const malformedPctTrip = await evaluatePrimaryFuse({
+      config: defaultConfig,
+      isPrimary: false,
+      primaryWorktreePath: "/repo/main",
+      worktreePath: "/repo/wt",
+      primaryEnv: { DATABASE_URL: "postgres://admin:topsecret@localhost:5432/my%ZZdb" },
+      candidateEnv: { DATABASE_URL: "postgres://admin:topsecret@127.0.0.1:5432/my%ZZdb" },
+    });
+    expect(malformedPctTrip.blocked).toBe(true);
+    expect(JSON.stringify(malformedPctTrip.violations)).not.toContain("topsecret");
   });
 });

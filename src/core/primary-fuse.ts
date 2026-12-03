@@ -75,6 +75,25 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "access_token",
 ]);
 
+const LOOPBACK_CANONICAL_IPV6 = new Set([
+  "0:0:0:0:0:0:0:1", // ::1
+  "0:0:0:0:0:0:0:0", // ::
+  "0:0:0:0:0:ffff:7f00:1", // ::ffff:127.0.0.1 / ::ffff:7f00:1
+  "0:0:0:0:0:ffff:0:0", // ::ffff:0.0.0.0
+]);
+
+/**
+ * Safely decodes percent-encoded URI components without throwing `URIError` on
+ * malformed `%` sequences (such as `%ZZ`).
+ */
+export function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 /**
  * Strips any userinfo (`user:pass@`) and masks sensitive query parameters from
  * a URL string so diagnostics never leak plaintext credentials.
@@ -97,22 +116,87 @@ export function sanitizeUrlCredentials(raw: string): string {
   }
 }
 
+function expandCanonicalIpv6(rawIp: string): string | null {
+  if (!rawIp.includes(":")) {
+    return null;
+  }
+
+  let normalized = rawIp;
+  // Convert embedded IPv4 suffix (e.g. `::ffff:127.0.0.1`) into two 16-bit hex groups.
+  const lastColon = normalized.lastIndexOf(":");
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".");
+    if (octets.length !== 4) {
+      return null;
+    }
+    const nums = octets.map((part) => Number.parseInt(part, 10));
+    if (nums.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = (((nums[0] ?? 0) << 8) | (nums[1] ?? 0)).toString(16);
+    const lo = (((nums[2] ?? 0) << 8) | (nums[3] ?? 0)).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const doubleColonParts = normalized.split("::");
+  if (doubleColonParts.length > 2) {
+    return null;
+  }
+
+  let groups: string[];
+  if (doubleColonParts.length === 2) {
+    const left = (doubleColonParts[0] ?? "").split(":").filter((g) => g.length > 0);
+    const right = (doubleColonParts[1] ?? "").split(":").filter((g) => g.length > 0);
+    const missing = 8 - (left.length + right.length);
+    if (missing < 0) {
+      return null;
+    }
+    groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) {
+      return null;
+    }
+  }
+
+  const canonicalGroups: string[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) {
+      return null;
+    }
+    canonicalGroups.push(group.replace(/^0+/, "") || "0");
+  }
+
+  return canonicalGroups.join(":");
+}
+
+/**
+ * Normalizes hostnames and local IPv4/IPv6 loopback or unspecified addresses
+ * (`localhost`, `localhost.`, `127.0.0.1`, `0.0.0.0`, `::1`, `::`,
+ * `::ffff:127.0.0.1`, `::ffff:7f00:1`, and expanded IPv6 forms) to `127.0.0.1`.
+ */
 export function normalizeLoopbackHost(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase();
   const unbracketed =
     trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const withoutTrailingDot = unbracketed.replace(/\.+$/, "");
 
   if (
-    unbracketed === "" ||
-    unbracketed === "localhost" ||
-    unbracketed === "127.0.0.1" ||
-    unbracketed === "::1" ||
-    unbracketed === "0:0:0:0:0:0:0:1"
+    withoutTrailingDot === "" ||
+    withoutTrailingDot === "localhost" ||
+    withoutTrailingDot === "127.0.0.1" ||
+    withoutTrailingDot === "0.0.0.0"
   ) {
     return "127.0.0.1";
   }
 
-  return unbracketed;
+  const canonicalIpv6 = expandCanonicalIpv6(withoutTrailingDot);
+  if (canonicalIpv6 && LOOPBACK_CANONICAL_IPV6.has(canonicalIpv6)) {
+    return "127.0.0.1";
+  }
+
+  return withoutTrailingDot;
 }
 
 function parseIntOrDefault(raw: string | undefined, fallback: number): number {
@@ -123,28 +207,131 @@ function parseIntOrDefault(raw: string | undefined, fallback: number): number {
   return Number.isNaN(parsed) ? fallback : parsed;
 }
 
-function normalizeSearchPathValue(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .replace(/^['"]|['"]$/g, "")
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
-    .join(",");
-  return cleaned.length > 0 ? cleaned : "public";
+function getQueryParamCaseInsensitive(
+  searchParams: URLSearchParams,
+  ...candidateKeys: readonly string[]
+): string | null {
+  const targets = new Set(candidateKeys.map((k) => k.toLowerCase()));
+  let match: string | null = null;
+  for (const [key, value] of searchParams.entries()) {
+    if (targets.has(key.toLowerCase())) {
+      match = value;
+    }
+  }
+  return match;
 }
 
+/**
+ * Splits a PostgreSQL `search_path` list on unquoted commas, preserving the
+ * exact case of double-quoted identifiers (e.g. `"MySchema"`) while folding
+ * unquoted identifiers to lowercase (e.g. `Public` -> `public`).
+ */
+export function normalizeSearchPathValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return "public";
+  }
+
+  const parts: string[] = [];
+  let current = "";
+  let inDoubleQuotes = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === '"') {
+      if (inDoubleQuotes && trimmed[i + 1] === '"') {
+        // Escaped double-quote inside PostgreSQL quoted identifier.
+        current += '""';
+        i += 1;
+      } else {
+        inDoubleQuotes = !inDoubleQuotes;
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "," && !inDoubleQuotes) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+
+  const normalizedParts = parts
+    .map((segment) => {
+      const token = segment.trim();
+      if (token.length === 0) {
+        return "";
+      }
+      if (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) {
+        return token;
+      }
+      return token.toLowerCase();
+    })
+    .filter((token) => token.length > 0);
+
+  return normalizedParts.length > 0 ? normalizedParts.join(",") : "public";
+}
+
+/**
+ * Extracts the LAST effective `search_path` value from a PostgreSQL `options`
+ * / `PGOPTIONS` string containing one or more `-c` / `--` parameters.
+ */
 function extractSearchPathFromOptions(optionsStr: string | null | undefined): string | null {
   if (!optionsStr) {
     return null;
   }
-  // Matches `-c search_path=foo`, `-csearch_path=foo`, `--search_path=foo`,
-  // and handles quoted values like `-c search_path="my_schema, public"`.
-  const match = /(?:^|\s)(?:-c\s*|--?)search_path\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s]+))/i.exec(
-    optionsStr,
-  );
-  const captured = match?.[1] ?? match?.[2] ?? match?.[3];
-  return captured ? normalizeSearchPathValue(captured) : null;
+
+  const flagPattern = /(?:^|\s)(?:-c\s*|--?)search_path\s*=\s*/gi;
+  let lastRawValue: string | null = null;
+
+  let match = flagPattern.exec(optionsStr);
+  while (match !== null) {
+    const valueStart = match.index + match[0].length;
+    if (valueStart < optionsStr.length) {
+      let cursor = valueStart;
+      let captured = "";
+
+      if (optionsStr[cursor] === "'") {
+        // Single-quoted option value: read until closing `'`.
+        cursor += 1;
+        const innerStart = cursor;
+        while (cursor < optionsStr.length && optionsStr[cursor] !== "'") {
+          cursor += 1;
+        }
+        captured = optionsStr.slice(innerStart, cursor);
+        if (cursor < optionsStr.length && optionsStr[cursor] === "'") {
+          cursor += 1;
+        }
+      } else {
+        // Read until unquoted whitespace, preserving double-quoted PG identifiers.
+        let inDoubleQuotes = false;
+        while (cursor < optionsStr.length) {
+          const ch = optionsStr[cursor];
+          if (ch === '"') {
+            inDoubleQuotes = !inDoubleQuotes;
+            captured += ch;
+            cursor += 1;
+            continue;
+          }
+          if (!inDoubleQuotes && (ch === " " || ch === "\t" || ch === "\r" || ch === "\n")) {
+            break;
+          }
+          captured += ch;
+          cursor += 1;
+        }
+      }
+
+      if (captured.trim().length > 0) {
+        lastRawValue = captured;
+      }
+      flagPattern.lastIndex = cursor;
+    }
+    match = flagPattern.exec(optionsStr);
+  }
+
+  return lastRawValue !== null ? normalizeSearchPathValue(lastRawValue) : null;
 }
 
 function extractPostgresTargets(env: Readonly<Record<string, string>>): PostgresTarget[] {
@@ -160,14 +347,19 @@ function extractPostgresTargets(env: Readonly<Record<string, string>>): Postgres
       const parsed = new URL(value);
       const host = normalizeLoopbackHost(parsed.hostname);
       const port = parsed.port ? parseIntOrDefault(parsed.port, 5432) : 5432;
-      const pathnameDb = decodeURIComponent(parsed.pathname.replace(/^\/+/, "")).trim();
-      const database = pathnameDb.length > 0 ? pathnameDb : decodeURIComponent(parsed.username);
+      const pathnameDb = safeDecodeURIComponent(parsed.pathname.replace(/^\/+/, "")).trim();
+      const database = pathnameDb.length > 0 ? pathnameDb : safeDecodeURIComponent(parsed.username);
 
-      const schemaParam = parsed.searchParams.get("schema");
-      const optionsParam = parsed.searchParams.get("options");
-      const searchPath = schemaParam
-        ? normalizeSearchPathValue(schemaParam)
-        : (extractSearchPathFromOptions(optionsParam) ?? "public");
+      const schemaParam = getQueryParamCaseInsensitive(
+        parsed.searchParams,
+        "schema",
+        "currentschema",
+      );
+      const optionsParam = getQueryParamCaseInsensitive(parsed.searchParams, "options");
+      const searchPath =
+        schemaParam !== null && schemaParam.trim().length > 0
+          ? normalizeSearchPathValue(schemaParam)
+          : (extractSearchPathFromOptions(optionsParam) ?? "public");
 
       targets.push({ key, host, port, database, searchPath });
     } catch {
@@ -216,7 +408,7 @@ function extractRedisTargets(env: Readonly<Record<string, string>>): RedisTarget
       if (/^\d+$/.test(pathDbSegment)) {
         db = Number.parseInt(pathDbSegment, 10);
       } else {
-        const queryDb = parsed.searchParams.get("db");
+        const queryDb = getQueryParamCaseInsensitive(parsed.searchParams, "db");
         if (queryDb !== null && /^\d+$/.test(queryDb.trim())) {
           db = Number.parseInt(queryDb.trim(), 10);
         }
@@ -266,32 +458,33 @@ function extractSqliteRawPath(key: string, rawValue: string): string | null {
     if (!withoutQuery || withoutQuery === ":memory:") {
       return null;
     }
-    return withoutQuery;
+    const strippedLocalhost = withoutQuery.replace(/^localhost(?=\/)/i, "");
+    return safeDecodeURIComponent(strippedLocalhost);
   }
 
-  // `file:...` (e.g. Prisma `file:./dev.db`, `file:/abs/dev.db`, `file:///abs/dev.db`)
+  // `file:...` (e.g. Prisma `file:./dev.db`, `file:/abs/dev.db`, `file:///abs/dev.db`, `file://LOCALHOST/abs/dev.db`)
   if (/^file:/i.test(value)) {
     const afterScheme = value.slice(5);
     const withoutQuery = afterScheme.split("?")[0]?.split("#")[0]?.trim() ?? "";
     if (!withoutQuery || withoutQuery === ":memory:") {
       return null;
     }
+    const decodedCheck = safeDecodeURIComponent(withoutQuery);
     const looksLikeDbKey = /(?:db|database|sqlite)/i.test(key);
-    const looksLikeDbFile = /\.(?:db|sqlite|sqlite3)$/i.test(withoutQuery);
+    const looksLikeDbFile = /\.(?:db|sqlite|sqlite3)$/i.test(decodedCheck);
     if (!looksLikeDbKey && !looksLikeDbFile) {
       return null;
     }
 
-    if (withoutQuery.startsWith("//localhost/")) {
-      return withoutQuery.slice("//localhost".length);
+    let extracted = withoutQuery;
+    if (/^\/\/localhost(?=\/)/i.test(extracted)) {
+      extracted = extracted.replace(/^\/\/localhost(?=\/)/i, "");
+    } else if (extracted.startsWith("///")) {
+      extracted = extracted.slice(2);
+    } else if (extracted.startsWith("//")) {
+      extracted = extracted.slice(1);
     }
-    if (withoutQuery.startsWith("///")) {
-      return withoutQuery.slice(2);
-    }
-    if (withoutQuery.startsWith("//")) {
-      return withoutQuery.slice(1);
-    }
-    return withoutQuery;
+    return safeDecodeURIComponent(extracted);
   }
 
   // Plain filesystem paths ending in `.db`, `.sqlite`, or `.sqlite3` (excluding non-sqlite URLs).

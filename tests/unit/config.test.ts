@@ -513,4 +513,42 @@ port_ref = "api"
     expect(config.routes.web?.subdomain).toBe("{{worktree.slug}}");
     expect(config.routes.api?.subdomain).toBe("api-{{worktree.slug}}");
   });
+
+  it("rejects unsafe or invalid environment variable names in env.vars and ports.services.*.env", () => {
+    const invalidNames = [
+      "BAD KEY",
+      "FOO;rm",
+      "$(whoami)",
+      "`id`",
+      "A=B",
+      "1LEADING_DIGIT",
+      "LINE1\\nLINE2",
+    ];
+
+    for (const badName of invalidNames) {
+      expect(
+        () =>
+          parseWtlaneConfig(`
+version = 1
+[project]
+name = "invalid-env-key"
+[env.vars]
+"${badName}" = "value"
+`),
+        `expected env.vars key ${badName} to fail schema validation`,
+      ).toThrow(ConfigValidationError);
+
+      expect(
+        () =>
+          parseWtlaneConfig(`
+version = 1
+[project]
+name = "invalid-service-env"
+[ports.services]
+api = { offset = 0, env = "${badName}" }
+`),
+        `expected ports.services.api.env ${badName} to fail schema validation`,
+      ).toThrow(ConfigValidationError);
+    }
+  });
 });
