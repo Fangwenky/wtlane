@@ -1,3 +1,4 @@
+import path from "node:path";
 import { z } from "zod";
 import {
   DEFAULT_PORT_POOL,
@@ -220,6 +221,27 @@ export const routeConfigSchema = z
   })
   .strict();
 
+function normalizeComposeOverrideFileKey(relPath: string): string {
+  const normalized = path.posix.normalize(relPath.trim().replace(/\\/g, "/"));
+  return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+}
+
+function normalizeComposeEffectivePrefixKey(prefix: string, projectName: string): string {
+  const configured = prefix.trim().toLowerCase();
+  const basePrefix =
+    configured.endsWith("_") || configured.endsWith("-") ? configured : `${configured}_`;
+  const projPart =
+    projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^[_-]+|[_-]+$/g, "")
+      .replace(/_{2,}/g, "_") || "app";
+  const includeProj =
+    basePrefix === WTLANE_DB_PREFIX ||
+    (!basePrefix.includes(`_${projPart}_`) && !basePrefix.includes(`_${projPart}-`));
+  return includeProj ? `${basePrefix}${projPart}_` : basePrefix;
+}
+
 export const wtlaneConfigSchema = z
   .object({
     version: z.literal(WTLANE_CONFIG_VERSION, {
@@ -273,6 +295,9 @@ export const wtlaneConfigSchema = z
       }
     }
 
+    const seenComposeOverrideFiles = new Map<string, string>();
+    const seenComposePrefixes = new Map<string, string>();
+
     for (const [stateName, stateDef] of Object.entries(config.state)) {
       if (stateDef.driver === "redis") {
         if (stateDef.db_min > stateDef.db_max) {
@@ -302,6 +327,33 @@ export const wtlaneConfigSchema = z
         });
       }
       if (stateDef.driver === "docker-compose") {
+        const overrideKey = normalizeComposeOverrideFileKey(stateDef.override_file);
+        const prevOverrideState = seenComposeOverrideFiles.get(overrideKey);
+        if (prevOverrideState !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["state", stateName, "override_file"],
+            message: `Docker Compose override_file "${stateDef.override_file}" collides with state.${prevOverrideState}; each docker-compose state must use a distinct override_file`,
+          });
+        } else {
+          seenComposeOverrideFiles.set(overrideKey, stateName);
+        }
+
+        const prefixKey = normalizeComposeEffectivePrefixKey(
+          stateDef.project_name_prefix,
+          config.project.name,
+        );
+        const prevPrefixState = seenComposePrefixes.get(prefixKey);
+        if (prevPrefixState !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["state", stateName, "project_name_prefix"],
+            message: `Docker Compose project_name_prefix "${stateDef.project_name_prefix}" would collide with state.${prevPrefixState}; configure a distinct project_name_prefix for each docker-compose state`,
+          });
+        } else {
+          seenComposePrefixes.set(prefixKey, stateName);
+        }
+
         for (const [svcName, svcDef] of Object.entries(stateDef.services)) {
           for (let idx = 0; idx < svcDef.ports.length; idx += 1) {
             const mapping = svcDef.ports[idx];

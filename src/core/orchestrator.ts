@@ -1300,7 +1300,8 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   if (composeFile) {
     lines.push(
       "",
-      "# Optional Docker Compose isolation driver (uncomment to manage Compose via wtlane):",
+      "# Optional Docker Compose isolation driver (uncomment to manage Compose via wtlane).",
+      '# Note: when enabling [state.infra], remove the manual COMPOSE_PROJECT_NAME above (wtlane injects it automatically) or set it to "{{state.infra.project_name}}".',
       "# [state.infra]",
       '# driver = "docker-compose"',
       `# compose_files = [${tomlString(composeFile)}]`,

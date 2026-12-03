@@ -102,6 +102,10 @@ export async function resolveSafeComposePath(
   }
 }
 
+function isDynamicHostPort(rawHostPort: string): boolean {
+  return rawHostPort.length === 0 || rawHostPort === "0";
+}
+
 function parsePositivePortNumber(raw: string): number | undefined {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
@@ -204,8 +208,9 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
       return null;
     }
 
-    // Empty hostPortSegment (e.g. `127.0.0.1::5432` or `:5432`) requests an ephemeral port.
-    const hasHostPort = hostPortSegment.length > 0;
+    // Empty hostPortSegment (e.g. `127.0.0.1::5432`, `:5432`) or dynamic port `0`
+    // (e.g. `0:5432`, `127.0.0.1:0:5432`) requests an ephemeral host port.
+    const hasHostPort = !isDynamicHostPort(hostPortSegment);
     return {
       raw,
       hasHostPort,
@@ -228,7 +233,7 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
           : undefined
         : parsePositivePortNumber(targetStr);
 
-    const hasHostPort = publishedStr.length > 0;
+    const hasHostPort = !isDynamicHostPort(publishedStr);
     const rawLabel = hasHostPort
       ? `${publishedStr}:${targetStr || "?"}`
       : targetStr || JSON.stringify(entry);

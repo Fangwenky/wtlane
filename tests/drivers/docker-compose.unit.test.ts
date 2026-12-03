@@ -18,6 +18,7 @@ import {
   type Registry,
   readRegistry,
   resourceMetadataSchema,
+  runInit,
   runUp,
 } from "../../src/core/index.js";
 import {
@@ -25,6 +26,7 @@ import {
   assertComposeTeardownAllowed,
   assertDockerComposeVersion,
   buildComposeProjectName,
+  COMPOSE_HOST_CONTROL_ENV_VARS,
   COMPOSE_MAX_PROJECT_NAME_LENGTH,
   COMPOSE_OVERRIDE_HEADER,
   type ComposeCommandRunner,
@@ -39,6 +41,7 @@ import {
   parseComposePsOutput,
   parseComposeVersion,
   renderComposeOverrideYaml,
+  sanitizeComposeHostEnv,
   validateComposeProfiles,
   validateComposeUpArgs,
   writeComposeOverrideFile,
@@ -223,6 +226,27 @@ services:
         hasHostPort: false,
         containerPort: 5432,
       });
+      // Dynamic host port 0 (ephemeral) must not be flagged as hardcoded.
+      expect(parseComposePortEntry("0:5432")).toMatchObject({
+        hasHostPort: false,
+        containerPort: 5432,
+      });
+      expect(parseComposePortEntry("127.0.0.1:0:5432")).toMatchObject({
+        hasHostPort: false,
+        containerPort: 5432,
+      });
+      expect(parseComposePortEntry("0:5432/tcp")).toMatchObject({
+        hasHostPort: false,
+        containerPort: 5432,
+      });
+      expect(parseComposePortEntry({ target: 5432, published: 0 })).toMatchObject({
+        hasHostPort: false,
+        containerPort: 5432,
+      });
+      expect(parseComposePortEntry({ target: 5432, published: "0" })).toMatchObject({
+        hasHostPort: false,
+        containerPort: 5432,
+      });
       expect(parseComposePortEntry("5432:5432")).toMatchObject({
         hasHostPort: true,
         hostPort: "5432",
@@ -337,6 +361,35 @@ services:
       expect(res.errors).toHaveLength(1);
       expect(res.errors[0]?.file).toBe("docker-compose.dev.yml");
       expect(res.errors[0]?.service).toBe("db");
+      expect(res.warnings).toHaveLength(0);
+    });
+
+    it("does not emit unmanaged host port warnings for dynamic host port 0 in short or long syntax", async () => {
+      const dir = await makeTempDir("wtlane-m3-analyzer-port0-");
+      await writeFile(
+        path.join(dir, "docker-compose.yml"),
+        `
+services:
+  db:
+    image: postgres:16-alpine
+    ports:
+      - "0:5432"
+      - "127.0.0.1:0:5433"
+      - "0:5434/tcp"
+      - target: 5435
+        published: 0
+      - target: 5436
+        published: "0"
+`,
+        "utf8",
+      );
+
+      const res = await analyzeComposeFiles({
+        worktreePath: dir,
+        stateName: "infra",
+        config: makeComposeConfig(),
+      });
+      expect(res.errors).toHaveLength(0);
       expect(res.warnings).toHaveLength(0);
     });
   });
@@ -734,8 +787,12 @@ services:
         JSON.stringify({ Name: "p-cache-1", Service: "cache", State: "exited", Health: "" }),
       ].join("\n");
 
+      const calls: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
       const driver = new DockerComposeDriver({
-        runner: async () => ({ stdout: ndjson, stderr: "" }),
+        runner: async (_cmd, args, opts) => {
+          calls.push({ args, env: opts?.env });
+          return { stdout: ndjson, stderr: "" };
+        },
       });
       const status = await driver.healthcheck(
         "infra",
@@ -743,8 +800,345 @@ services:
         { kind: "docker-compose", project_name: "wtlane_acme_feat_a1b2" },
         makeDriverContext(os.tmpdir()),
       );
+      expect(calls[0]?.args).toEqual([
+        "compose",
+        "-p",
+        "wtlane_acme_feat_a1b2",
+        "ps",
+        "-a",
+        "--format",
+        "json",
+      ]);
       expect(status.healthy).toBe(false);
       expect(status.message).toContain("1/2 containers healthy");
+
+      // Exited OneOff containers (via OneOff field or com.docker.compose.oneoff label) must be filtered out.
+      const withOneOffNdjson = [
+        JSON.stringify({ Name: "p-db-1", Service: "db", State: "running", Health: "healthy" }),
+        JSON.stringify({
+          Name: "p-db-run-abc",
+          Service: "db",
+          State: "exited",
+          Health: "",
+          OneOff: "True",
+        }),
+        JSON.stringify({
+          Name: "p-migrate-run-def",
+          Service: "migrate",
+          State: "exited",
+          Health: "",
+          OneOff: true,
+        }),
+        JSON.stringify({
+          Name: "p-seed-run-ghi",
+          Service: "seed",
+          State: "exited",
+          Health: "",
+          Labels: "com.docker.compose.project=wtlane_acme_feat_a1b2,com.docker.compose.oneoff=True",
+        }),
+      ].join("\n");
+
+      const oneOffDriver = new DockerComposeDriver({
+        runner: async () => ({ stdout: withOneOffNdjson, stderr: "" }),
+      });
+      const oneOffStatus = await oneOffDriver.healthcheck(
+        "infra",
+        undefined,
+        { kind: "docker-compose", project_name: "wtlane_acme_feat_a1b2" },
+        makeDriverContext(os.tmpdir()),
+      );
+      expect(oneOffStatus.healthy).toBe(true);
+      expect(oneOffStatus.message).toContain("1/1 containers running");
+    });
+
+    it("rolls back containers and override file on initial provision up failure, respects unmanaged guardrail, and preserves pre-existing stacks", async () => {
+      const dir = await makeTempDir("wtlane-m3-prov-rb-");
+      const baseComposePath = path.join(dir, "docker-compose.yml");
+      await writeFile(
+        baseComposePath,
+        'services:\n  db:\n    image: postgres:16-alpine\n    ports:\n      - "5432:5432"\n',
+        "utf8",
+      );
+      const overridePath = path.join(dir, ".wtlane/docker-compose.override.yml");
+      const config = makeComposeConfig({
+        services: { db: { ports: [{ container: 5432, port_ref: "db" }] } },
+      });
+
+      // Case 1: Initial provision fails during `up` -> verifies managed labels, runs `down -v --remove-orphans`, removes override file, rethrows original error.
+      const initialCalls: Array<readonly string[]> = [];
+      const failingInitialDriver = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          initialCalls.push(args);
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("up")) {
+            throw new Error("simulated image pull failure");
+          }
+          if (args[0] === "ps") {
+            return {
+              stdout:
+                "cid1\twtlane_acme-app_feat-login_a1b2-db-1\ttrue\twtlane_acme-app_feat-login_a1b2\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+      await expect(
+        failingInitialDriver.provision("infra", config, makeDriverContext(dir)),
+      ).rejects.toMatchObject({
+        code: "COMPOSE_OPERATION_FAILED",
+        message: expect.stringContaining("simulated image pull failure"),
+      });
+      expect(initialCalls.some((a) => a[0] === "ps")).toBe(true);
+      expect(
+        initialCalls.some(
+          (a) => a.includes("down") && a.includes("-v") && a.includes("--remove-orphans"),
+        ),
+      ).toBe(true);
+      await expect(readFile(overridePath, "utf8")).rejects.toThrow();
+
+      // Case 2: Initial provision fails during `up`, but unmanaged container is present -> skips `down` while preserving original error.
+      const unmanagedCalls: Array<readonly string[]> = [];
+      const unmanagedRollbackDriver = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          unmanagedCalls.push(args);
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("up")) {
+            throw new Error("up boom");
+          }
+          if (args[0] === "ps") {
+            return {
+              stdout: "cid2\trogue_manual\t\twtlane_acme-app_feat-login_a1b2\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      await expect(
+        unmanagedRollbackDriver.provision("infra", config, makeDriverContext(dir)),
+      ).rejects.toMatchObject({
+        code: "COMPOSE_OPERATION_FAILED",
+        message: expect.stringContaining("up boom"),
+      });
+      expect(unmanagedCalls.some((a) => a.includes("down"))).toBe(false);
+      await expect(readFile(overridePath, "utf8")).rejects.toThrow();
+
+      // Case 3: Secondary rollback `down` failure is swallowed and original error is still rethrown.
+      const secondaryErrDriver = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("up")) {
+            throw new Error("primary up failure");
+          }
+          if (args.includes("down")) {
+            throw new Error("secondary down failure");
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      await expect(
+        secondaryErrDriver.provision("infra", config, makeDriverContext(dir)),
+      ).rejects.toMatchObject({
+        code: "COMPOSE_OPERATION_FAILED",
+        message: expect.stringContaining("primary up failure"),
+      });
+      await expect(readFile(overridePath, "utf8")).rejects.toThrow();
+
+      // Case 4: Pre-existing stack (`existingMeta` present) fails during re-`up` -> NEVER calls `down` and keeps override file intact.
+      const existingCalls: Array<readonly string[]> = [];
+      const existingDriver = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          existingCalls.push(args);
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("up")) {
+            throw new Error("re-up failed");
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      const existingMeta: DockerComposeResourceMeta = {
+        kind: "docker-compose",
+        project_name: "wtlane_acme-app_feat-login_a1b2",
+        override_file: overridePath,
+      };
+      await expect(
+        existingDriver.provision("infra", config, makeDriverContext(dir, { existingMeta })),
+      ).rejects.toMatchObject({
+        code: "COMPOSE_OPERATION_FAILED",
+        message: expect.stringContaining("re-up failed"),
+      });
+      expect(existingCalls.some((a) => a.includes("down"))).toBe(false);
+      expect(hasComposeManagedHeader(await readFile(overridePath, "utf8"))).toBe(true);
+    });
+
+    it("prefers current config.volumes.down_volumes over meta.down_volumes and falls back to meta when config is absent", async () => {
+      const dir = await makeTempDir("wtlane-m3-down-vol-");
+      const meta: DockerComposeResourceMeta = {
+        kind: "docker-compose",
+        project_name: "wtlane_acme_feat_a1b2",
+        down_volumes: true,
+      };
+
+      const callsWithConfig: Array<readonly string[]> = [];
+      const driverWithConfig = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          callsWithConfig.push(args);
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+      // Current config sets down_volumes = false while meta.down_volumes = true -> must NOT pass `-v`.
+      await driverWithConfig.teardown(
+        "infra",
+        makeComposeConfig({
+          volumes: { strategy: "project_scoped", external_policy: "warn", down_volumes: false },
+        }),
+        meta,
+        makeDriverContext(dir, { existingMeta: meta }),
+      );
+      const downWithConfig = callsWithConfig.find((a) => a.includes("down"));
+      expect(downWithConfig).toEqual([
+        "compose",
+        "-p",
+        "wtlane_acme_feat_a1b2",
+        "down",
+        "--remove-orphans",
+      ]);
+
+      // Orphan teardown (config = undefined) falls back to meta.down_volumes = true -> MUST pass `-v`.
+      const callsOrphan: Array<readonly string[]> = [];
+      const driverOrphan = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          callsOrphan.push(args);
+          return { stdout: "", stderr: "" };
+        },
+      });
+      await driverOrphan.teardown(
+        "infra",
+        undefined,
+        meta,
+        makeDriverContext(dir, { existingMeta: meta }),
+      );
+      const downOrphan = callsOrphan.find((a) => a.includes("down"));
+      expect(downOrphan).toEqual([
+        "compose",
+        "-p",
+        "wtlane_acme_feat_a1b2",
+        "down",
+        "-v",
+        "--remove-orphans",
+      ]);
+    });
+
+    it("strips host Compose control env vars in sanitizeComposeHostEnv and across provision, teardown, and healthcheck", async () => {
+      const dir = await makeTempDir("wtlane-m3-env-sanitize-");
+      await writeFile(
+        path.join(dir, "docker-compose.yml"),
+        'services:\n  db:\n    image: postgres:16-alpine\n    ports:\n      - "5432:5432"\n',
+        "utf8",
+      );
+
+      const pollutedHostEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? "",
+        KEEP_ME: "yes",
+        COMPOSE_FILE: "/evil/other-compose.yml",
+        COMPOSE_PATH_SEPARATOR: ";",
+        COMPOSE_PROFILES: "prod,debug",
+        COMPOSE_ENV_FILES: ".env.prod",
+      };
+
+      const sanitized = sanitizeComposeHostEnv(pollutedHostEnv);
+      expect(sanitized.KEEP_ME).toBe("yes");
+      for (const key of COMPOSE_HOST_CONTROL_ENV_VARS) {
+        expect(Object.hasOwn(sanitized, key)).toBe(false);
+        expect(sanitized[key]).toBeUndefined();
+      }
+
+      const observedEnvs: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
+      const driver = new DockerComposeDriver({
+        runner: async (_cmd, args, opts) => {
+          observedEnvs.push({ args, env: opts?.env });
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("ps") && args.includes("json")) {
+            return {
+              stdout: JSON.stringify({ Name: "p-db-1", Service: "db", State: "running" }),
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+      const config = makeComposeConfig({
+        services: { db: { ports: [{ container: 5432, port_ref: "db" }] } },
+      });
+      const ctx = makeDriverContext(dir, {
+        hostEnv: pollutedHostEnv,
+        baseVars: { COMPOSE_FILE: ".env-compose.yml", APP_ENV: "dev" },
+      });
+
+      const res = await driver.provision("infra", config, ctx);
+      await driver.healthcheck("infra", config, res.meta, ctx);
+      await driver.teardown("infra", config, res.meta, { ...ctx, existingMeta: res.meta });
+
+      expect(observedEnvs.length).toBeGreaterThanOrEqual(5);
+      for (const call of observedEnvs) {
+        for (const key of COMPOSE_HOST_CONTROL_ENV_VARS) {
+          expect(
+            call.env?.[key],
+            `expected ${key} to be stripped for args ${JSON.stringify(call.args)}`,
+          ).toBeUndefined();
+          expect(Object.hasOwn(call.env ?? {}, key)).toBe(false);
+        }
+      }
+    });
+
+    it("rejects unknown configured service names in provision before invoking docker compose up", async () => {
+      const dir = await makeTempDir("wtlane-m3-unknown-svc-");
+      await writeFile(
+        path.join(dir, "docker-compose.yml"),
+        "services:\n  db:\n    image: postgres:16-alpine\n  cache:\n    image: redis:7-alpine\n",
+        "utf8",
+      );
+
+      let upCalled = false;
+      const driver = new DockerComposeDriver({
+        runner: async (_cmd, args) => {
+          if (args[0] === "compose" && args[1] === "version") {
+            return { stdout: "v2.29.1\n", stderr: "" };
+          }
+          if (args.includes("up")) {
+            upCalled = true;
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+      const config = makeComposeConfig({
+        services: {
+          ghost_service: { ports: [{ container: 5432, port_ref: "db" }] },
+        },
+      });
+
+      await expect(driver.provision("infra", config, makeDriverContext(dir))).rejects.toMatchObject(
+        {
+          code: "DRIVER_CONFIG_INVALID",
+          message: expect.stringMatching(/ghost_service.*db, cache/),
+        },
+      );
+      expect(upCalled).toBe(false);
     });
 
     it("provisions with auto -d, passes COMPOSE_PROJECT_NAME + port env vars, never modifies base file, and resets with -v", async () => {
@@ -1035,6 +1429,81 @@ driver = "docker-compose"
           override_file: ".wtlane/override\n.yml",
         }).success,
       ).toBe(false);
+    });
+
+    it("rejects colliding override_file or project_name_prefix across multiple docker-compose states and allows distinct ones", () => {
+      // Duplicate default override_file
+      expect(() =>
+        parseWtlaneConfig(`
+version = 1
+[project]
+name = "multi"
+[state.infra]
+driver = "docker-compose"
+project_name_prefix = "wtlane_infra_"
+[state.monitoring]
+driver = "docker-compose"
+project_name_prefix = "wtlane_mon_"
+`),
+      ).toThrow(/override_file/);
+
+      // Duplicate equivalent override_file via `./` prefix
+      expect(() =>
+        parseWtlaneConfig(`
+version = 1
+[project]
+name = "multi"
+[state.infra]
+driver = "docker-compose"
+project_name_prefix = "wtlane_infra_"
+override_file = ".wtlane/shared.override.yml"
+[state.monitoring]
+driver = "docker-compose"
+project_name_prefix = "wtlane_mon_"
+override_file = "./.wtlane/shared.override.yml"
+`),
+      ).toThrow(/override_file/);
+
+      // Colliding project_name_prefix (identical default `wtlane_` or equivalent `wtlane_multi_`)
+      expect(() =>
+        parseWtlaneConfig(`
+version = 1
+[project]
+name = "multi"
+[state.infra]
+driver = "docker-compose"
+override_file = ".wtlane/infra.override.yml"
+[state.monitoring]
+driver = "docker-compose"
+project_name_prefix = "wtlane_multi_"
+override_file = ".wtlane/monitoring.override.yml"
+`),
+      ).toThrow(/project_name_prefix/);
+
+      // Distinct override_file and distinct project_name_prefix -> succeeds
+      const valid = parseWtlaneConfig(`
+version = 1
+[project]
+name = "multi"
+[state.infra]
+driver = "docker-compose"
+project_name_prefix = "wtlane_infra_"
+override_file = ".wtlane/infra.override.yml"
+[state.monitoring]
+driver = "docker-compose"
+project_name_prefix = "wtlane_mon_"
+override_file = ".wtlane/monitoring.override.yml"
+`);
+      expect(Object.keys(valid.state)).toEqual(["infra", "monitoring"]);
+    });
+
+    it("includes COMPOSE_PROJECT_NAME guidance comment in wtlane init output when a compose file is detected", async () => {
+      const dir = await makeTempDir("wtlane-m3-init-guidance-");
+      await writeFile(path.join(dir, "docker-compose.yml"), "services: {}\n", "utf8");
+      const initRes = await runInit({ cwd: dir });
+      const generated = await readFile(initRes.configPath, "utf8");
+      expect(generated).toContain("COMPOSE_PROJECT_NAME");
+      expect(generated).toContain("{{state.infra.project_name}}");
     });
   });
 

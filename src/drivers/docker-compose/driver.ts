@@ -32,6 +32,12 @@ const execFileAsync = promisify(execFile);
 
 export const COMPOSE_MIN_VERSION = "2.20.0" as const;
 export const COMPOSE_MAX_PROJECT_NAME_LENGTH = 63;
+export const COMPOSE_HOST_CONTROL_ENV_VARS = [
+  "COMPOSE_FILE",
+  "COMPOSE_PATH_SEPARATOR",
+  "COMPOSE_PROFILES",
+  "COMPOSE_ENV_FILES",
+] as const;
 
 const COMPOSE_PROJECT_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 const COMPOSE_MANAGED_PREFIX_PATTERN = /^wtlane_[a-z0-9_-]*$/;
@@ -122,6 +128,7 @@ export interface ComposeContainerStatus {
   readonly service: string;
   readonly state: string;
   readonly health: string;
+  readonly oneOff: boolean;
 }
 
 async function defaultComposeRunner(
@@ -458,6 +465,20 @@ function ensureDetachUpArgs(upArgs: readonly string[]): string[] {
   return hasDetach ? [...upArgs] : ["-d", ...upArgs];
 }
 
+/**
+ * Strips host Docker Compose control environment variables (`COMPOSE_FILE`,
+ * `COMPOSE_PATH_SEPARATOR`, `COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`) so
+ * Compose file lists and profiles are strictly controlled by wtlane's explicit
+ * `-f` and `--profile` arguments.
+ */
+export function sanitizeComposeHostEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...env };
+  for (const key of COMPOSE_HOST_CONTROL_ENV_VARS) {
+    delete sanitized[key];
+  }
+  return sanitized;
+}
+
 function buildComposeChildEnv(projectName: string, ctx: DriverContext): NodeJS.ProcessEnv {
   const wtlanePortVars: Record<string, string> = {};
   if (ctx.ports) {
@@ -469,13 +490,63 @@ function buildComposeChildEnv(projectName: string, ctx: DriverContext): NodeJS.P
     }
   }
 
-  return {
+  return sanitizeComposeHostEnv({
     ...ctx.hostEnv,
     ...ctx.baseVars,
     ...(ctx.portEnvVars ?? {}),
     ...wtlanePortVars,
     COMPOSE_PROJECT_NAME: projectName,
-  };
+  });
+}
+
+async function assertProjectContainersManaged(params: {
+  readonly projectName: string;
+  readonly runner: ComposeCommandRunner;
+  readonly env: NodeJS.ProcessEnv;
+  readonly stateName?: string;
+}): Promise<void> {
+  const { projectName, runner, env, stateName } = params;
+  const sanitizedEnv = sanitizeComposeHostEnv(env);
+
+  let psResult: ComposeExecResult;
+  try {
+    psResult = await runner(
+      "docker",
+      [
+        "ps",
+        "-a",
+        "--filter",
+        `label=com.docker.compose.project=${projectName}`,
+        "--format",
+        '{{.ID}}\t{{.Names}}\t{{.Label "com.wtlane.managed"}}\t{{.Label "com.wtlane.project"}}',
+      ],
+      { env: sanitizedEnv, timeoutMs: 30_000 },
+    );
+  } catch (error) {
+    throw new DriverError(
+      "COMPOSE_OPERATION_FAILED",
+      "docker-compose",
+      `Failed to inspect containers for Docker Compose project "${projectName}" before teardown: ${formatSanitizedError(error)}`,
+      { stateName, cause: error },
+    );
+  }
+
+  const lines = psResult.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.trim().length > 0);
+
+  for (const line of lines) {
+    const [id = "", containerName = "", managedLabel = "", projectLabel = ""] = line.split("\t");
+    if (managedLabel.trim() !== "true" || projectLabel.trim() !== projectName) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "docker-compose",
+        `Refusing to tear down Docker Compose project "${projectName}": container "${containerName || id}" is not managed by wtlane (com.wtlane.managed=${JSON.stringify(managedLabel.trim())}, com.wtlane.project=${JSON.stringify(projectLabel.trim())})`,
+        { stateName },
+      );
+    }
+  }
 }
 
 /**
@@ -531,45 +602,12 @@ export async function assertComposeTeardownAllowed(params: {
   }
 
   // Guardrail 3: inspect all containers belonging to this project
-  let psResult: ComposeExecResult;
-  try {
-    psResult = await runner(
-      "docker",
-      [
-        "ps",
-        "-a",
-        "--filter",
-        `label=com.docker.compose.project=${projectName}`,
-        "--format",
-        '{{.ID}}\t{{.Names}}\t{{.Label "com.wtlane.managed"}}\t{{.Label "com.wtlane.project"}}',
-      ],
-      { env, timeoutMs: 30_000 },
-    );
-  } catch (error) {
-    throw new DriverError(
-      "COMPOSE_OPERATION_FAILED",
-      "docker-compose",
-      `Failed to inspect containers for Docker Compose project "${projectName}" before teardown: ${formatSanitizedError(error)}`,
-      { stateName, cause: error },
-    );
-  }
-
-  const lines = psResult.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0);
-
-  for (const line of lines) {
-    const [id = "", containerName = "", managedLabel = "", projectLabel = ""] = line.split("\t");
-    if (managedLabel.trim() !== "true" || projectLabel.trim() !== projectName) {
-      throw new DriverError(
-        "DRIVER_GUARDRAIL_BLOCKED",
-        "docker-compose",
-        `Refusing to tear down Docker Compose project "${projectName}": container "${containerName || id}" is not managed by wtlane (com.wtlane.managed=${JSON.stringify(managedLabel.trim())}, com.wtlane.project=${JSON.stringify(projectLabel.trim())})`,
-        { stateName },
-      );
-    }
-  }
+  await assertProjectContainersManaged({
+    projectName,
+    runner,
+    env,
+    stateName,
+  });
 }
 
 function readStringField(obj: Record<string, unknown>, ...keys: readonly string[]): string {
@@ -580,6 +618,49 @@ function readStringField(obj: Record<string, unknown>, ...keys: readonly string[
     }
   }
   return "";
+}
+
+function isOneOffContainerRecord(obj: Record<string, unknown>): boolean {
+  for (const key of ["OneOff", "oneOff", "one_off"] as const) {
+    const val = obj[key];
+    if (val === true) {
+      return true;
+    }
+    if (typeof val === "string" && val.trim().toLowerCase() === "true") {
+      return true;
+    }
+  }
+
+  const rawLabels = obj.Labels ?? obj.labels;
+  if (typeof rawLabels === "string") {
+    for (const pair of rawLabels.split(",")) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx === -1) {
+        continue;
+      }
+      const labelKey = pair.slice(0, eqIdx).trim().toLowerCase();
+      const labelVal = pair
+        .slice(eqIdx + 1)
+        .trim()
+        .toLowerCase();
+      if (labelKey === "com.docker.compose.oneoff" && labelVal === "true") {
+        return true;
+      }
+    }
+  } else if (typeof rawLabels === "object" && rawLabels !== null && !Array.isArray(rawLabels)) {
+    for (const [labelKey, labelVal] of Object.entries(rawLabels as Record<string, unknown>)) {
+      if (labelKey.trim().toLowerCase() === "com.docker.compose.oneoff") {
+        if (labelVal === true) {
+          return true;
+        }
+        if (typeof labelVal === "string" && labelVal.trim().toLowerCase() === "true") {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -636,6 +717,7 @@ export function parseComposePsOutput(stdout: string): ComposeContainerStatus[] {
     service: readStringField(item, "Service", "service"),
     state: readStringField(item, "State", "state").toLowerCase(),
     health: readStringField(item, "Health", "health").toLowerCase(),
+    oneOff: isOneOffContainerRecord(item),
   }));
 }
 
@@ -747,7 +829,8 @@ export class DockerComposeDriver
   ): Promise<DriverProvisionResult<DockerComposeResourceMeta>> {
     this.validateConfig(name, config);
 
-    await assertDockerComposeVersion(this.runner, ctx.hostEnv, name);
+    const sanitizedHostEnv = sanitizeComposeHostEnv(ctx.hostEnv);
+    await assertDockerComposeVersion(this.runner, sanitizedHostEnv, name);
 
     const analysis = await analyzeComposeFiles({
       worktreePath: ctx.worktreePath,
@@ -763,6 +846,20 @@ export class DockerComposeDriver
         `Docker Compose static safety scan blocked state "${name}":\n${formattedErrors}`,
         { stateName: name, details: { findings: analysis.findings } },
       );
+    }
+
+    const definedServices = new Set(analysis.serviceNames);
+    for (const svcName of Object.keys(config.services)) {
+      if (!definedServices.has(svcName)) {
+        const available =
+          analysis.serviceNames.length > 0 ? analysis.serviceNames.join(", ") : "(none)";
+        throw new DriverError(
+          "DRIVER_CONFIG_INVALID",
+          "docker-compose",
+          `Docker Compose state "${name}" configures unknown service "${svcName}" not found in compose_files [${config.compose_files.join(", ")}] (available services: ${available})`,
+          { stateName: name },
+        );
+      }
     }
 
     const managedPortsByService: Record<string, ResolvedComposePortOverride[]> = {};
@@ -826,12 +923,57 @@ export class DockerComposeDriver
         timeoutMs: 180_000,
       });
     } catch (error) {
-      throw new DriverError(
+      const originalError = new DriverError(
         "COMPOSE_OPERATION_FAILED",
         "docker-compose",
         `Failed to start Docker Compose project "${projectName}" for state "${name}": ${formatSanitizedError(error)}`,
         { stateName: name, cause: error },
       );
+
+      // Best-effort rollback ONLY for brand-new stacks; never tear down a pre-existing stack.
+      if (!existingComposeMeta) {
+        try {
+          const requiredPrefix = config.project_name_prefix.trim().toLowerCase();
+          if (
+            projectName.startsWith(WTLANE_DB_PREFIX) &&
+            projectName.startsWith(requiredPrefix) &&
+            COMPOSE_PROJECT_NAME_PATTERN.test(projectName) &&
+            projectName.length <= COMPOSE_MAX_PROJECT_NAME_LENGTH
+          ) {
+            await assertProjectContainersManaged({
+              projectName,
+              runner: this.runner,
+              env: sanitizedHostEnv,
+              stateName: name,
+            });
+            await this.runner(
+              "docker",
+              ["compose", "-p", projectName, "down", "-v", "--remove-orphans"],
+              {
+                cwd: ctx.worktreePath,
+                env: {
+                  ...sanitizedHostEnv,
+                  COMPOSE_PROJECT_NAME: projectName,
+                },
+                timeoutMs: 60_000,
+              },
+            );
+          }
+        } catch {
+          // Swallow secondary rollback errors so the original failure is preserved.
+        }
+        try {
+          await cleanupComposeOverrideFile({
+            worktreePath: ctx.worktreePath,
+            overrideFile: writtenOverride.path,
+            stateName: name,
+          });
+        } catch {
+          // Swallow secondary cleanup errors so the original failure is preserved.
+        }
+      }
+
+      throw originalError;
     }
 
     const meta: DockerComposeResourceMeta = {
@@ -866,18 +1008,19 @@ export class DockerComposeDriver
   ): Promise<DriverTeardownResult> {
     const registryMeta =
       ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
+    const sanitizedHostEnv = sanitizeComposeHostEnv(ctx.hostEnv);
 
     await assertComposeTeardownAllowed({
       projectName: meta.project_name,
       config,
       registryMeta,
       runner: this.runner,
-      env: ctx.hostEnv,
+      env: sanitizedHostEnv,
       stateName: name,
     });
 
     const removeVolumes = Boolean(
-      forceDownVolumes || config?.volumes.down_volumes || meta.down_volumes,
+      forceDownVolumes || (config ? config.volumes.down_volumes : meta.down_volumes),
     );
     const downArgs = [
       "compose",
@@ -894,7 +1037,7 @@ export class DockerComposeDriver
       await this.runner("docker", downArgs, {
         ...(worktreeExists ? { cwd: ctx.worktreePath } : {}),
         env: {
-          ...ctx.hostEnv,
+          ...sanitizedHostEnv,
           COMPOSE_PROJECT_NAME: meta.project_name,
         },
         timeoutMs: 120_000,
@@ -914,7 +1057,7 @@ export class DockerComposeDriver
       residualCheck = await this.runner(
         "docker",
         ["ps", "-aq", "--filter", `label=com.docker.compose.project=${meta.project_name}`],
-        { env: ctx.hostEnv, timeoutMs: 30_000 },
+        { env: sanitizedHostEnv, timeoutMs: 30_000 },
       );
     } catch (error) {
       throw new DriverError(
@@ -981,12 +1124,13 @@ export class DockerComposeDriver
     meta: DockerComposeResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverHealthStatus> {
+    const sanitizedHostEnv = sanitizeComposeHostEnv(ctx.hostEnv);
     let result: ComposeExecResult;
     try {
       result = await this.runner(
         "docker",
-        ["compose", "-p", meta.project_name, "ps", "--format", "json"],
-        { env: ctx.hostEnv, timeoutMs: 30_000 },
+        ["compose", "-p", meta.project_name, "ps", "-a", "--format", "json"],
+        { env: sanitizedHostEnv, timeoutMs: 30_000 },
       );
     } catch (error) {
       return {
@@ -997,11 +1141,11 @@ export class DockerComposeDriver
 
     let containers: ComposeContainerStatus[];
     try {
-      containers = parseComposePsOutput(result.stdout);
+      containers = parseComposePsOutput(result.stdout).filter((c) => !c.oneOff);
     } catch (error) {
       return {
         healthy: false,
-        message: `Failed to parse "docker compose ps --format json" output for "${meta.project_name}": ${formatSanitizedError(error)}`,
+        message: `Failed to parse "docker compose ps -a --format json" output for "${meta.project_name}": ${formatSanitizedError(error)}`,
       };
     }
 

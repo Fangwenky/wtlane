@@ -15,6 +15,7 @@ export {
   assertComposeTeardownAllowed,
   assertDockerComposeVersion,
   buildComposeProjectName,
+  COMPOSE_HOST_CONTROL_ENV_VARS,
   COMPOSE_MAX_PROJECT_NAME_LENGTH,
   COMPOSE_MIN_VERSION,
   type ComposeCommandRunner,
@@ -27,6 +28,7 @@ export {
   isComposeVersionSupported,
   parseComposePsOutput,
   parseComposeVersion,
+  sanitizeComposeHostEnv,
   validateComposeProfiles,
   validateComposeUpArgs,
 } from "./driver.js";

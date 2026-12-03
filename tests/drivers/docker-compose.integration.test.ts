@@ -518,4 +518,70 @@ describeDocker("M3 real Docker Compose multi-worktree integration tests", () => 
     expect(await listContainersByWtlaneProject(meta.project_name)).toEqual([]);
     expect(await listVolumesByProject(meta.project_name)).toEqual([]);
   }, 120_000);
+
+  it("reports healthy: false in healthcheck when one container in a multi-service stack is stopped", async () => {
+    const { stateDir, mainDir, worktrees } = await createRepoWithWorktrees("wtlane-m3-health-", [
+      "health",
+    ]);
+    const wtDir = requireDefined(worktrees[0], "wtDir");
+
+    // Add a second long-lived service so stopping one container leaves the other running
+    // (verifying `ps -a` catches exited containers instead of falsely reporting healthy).
+    const twoServiceCompose = `services:
+  cache:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+  worker:
+    image: redis:7-alpine
+`;
+    await writeFile(path.join(wtDir, "docker-compose.yml"), twoServiceCompose, "utf8");
+    await writeFile(path.join(mainDir, "docker-compose.yml"), twoServiceCompose, "utf8");
+
+    const upRes = await runUp({ worktreePath: wtDir, registry: { stateDir } });
+    const meta = requireDefined(
+      upRes.resources.infra as DockerComposeResourceMeta | undefined,
+      "infra meta",
+    );
+    projectsToCleanup.add(meta.project_name);
+
+    const driver = new DockerComposeDriver();
+    const healthCtx = {
+      projectName: "compose-e2e",
+      workspaceId: upRes.worktree.workspaceId,
+      slug: upRes.slug,
+      slot: upRes.slot,
+      worktreePath: wtDir,
+      primaryWorktreePath: upRes.worktree.primaryWorktreePath,
+      repoCommonDir: upRes.worktree.gitCommonDir,
+      isPrimary: false,
+      baseVars: {},
+      hostEnv: process.env,
+      registry: await readRegistry({ stateDir }),
+    };
+
+    const healthyBefore = await driver.healthcheck("infra", undefined, meta, healthCtx);
+    expect(healthyBefore.healthy).toBe(true);
+    expect(healthyBefore.message).toContain("2/2 containers running");
+
+    // Stop only the `cache` container while `worker` keeps running.
+    const cacheContainerId = await dockerCmd([
+      "ps",
+      "-aq",
+      "--filter",
+      `label=com.wtlane.project=${meta.project_name}`,
+      "--filter",
+      "label=com.docker.compose.service=cache",
+    ]);
+    expect(cacheContainerId.length).toBeGreaterThan(0);
+    await dockerCmd(["stop", cacheContainerId]);
+
+    const healthyAfterStop = await driver.healthcheck("infra", undefined, meta, healthCtx);
+    expect(healthyAfterStop.healthy).toBe(false);
+    expect(healthyAfterStop.message).toContain("1/2 containers healthy");
+    expect(healthyAfterStop.message).toContain("exited");
+
+    await runDown({ worktreePath: wtDir, registry: { stateDir } });
+    expect(await listContainersByWtlaneProject(meta.project_name)).toEqual([]);
+  }, 120_000);
 });
