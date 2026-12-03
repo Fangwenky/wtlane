@@ -1,4 +1,4 @@
-import { access } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { WTLANE_CONFIG_FILENAME } from "../config/constants.js";
 import { loadBaseEnvFiles } from "../config/env-renderer.js";
@@ -39,6 +39,13 @@ export type GcOrphanReason =
   | "git_worktree_prunable"
   | "not_in_git_worktree_list";
 
+export type PathAccessResult =
+  | { readonly state: "exists" }
+  | { readonly state: "missing" }
+  | { readonly state: "error"; readonly code?: string; readonly message: string };
+
+export type PathAccessChecker = (filePath: string) => Promise<PathAccessResult>;
+
 export interface GcOptions {
   readonly cwd?: string;
   readonly all?: boolean;
@@ -48,6 +55,8 @@ export interface GcOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly driverRegistry?: DriverRegistry;
   readonly proxyManager?: ProxyManager;
+  /** Optional filesystem check override (primarily for deterministic EACCES/EPERM testing). */
+  readonly pathChecker?: PathAccessChecker;
 }
 
 export interface GcOrphanSummary {
@@ -106,13 +115,32 @@ export interface GcResult {
   readonly proxyReloaded: boolean;
 }
 
-async function pathExists(filePath: string): Promise<boolean> {
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+/**
+ * Tri-state filesystem probe distinguishing existing paths, genuinely missing
+ * paths (`ENOENT` / `ENOTDIR`), and access/I/O errors (`EACCES`, `EPERM`, `EIO`,
+ * etc.) so transient permission or mount failures are never misclassified as
+ * orphaned worktrees.
+ */
+export async function checkPathAccess(filePath: string): Promise<PathAccessResult> {
   try {
-    await access(filePath);
-    return true;
-  } catch {
-    return false;
+    await lstat(filePath);
+    return { state: "exists" };
+  } catch (error) {
+    if (isErrnoException(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      return { state: "missing" };
+    }
+    const code = isErrnoException(error) && typeof error.code === "string" ? error.code : undefined;
+    const message = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error));
+    return { state: "error", ...(code ? { code } : {}), message };
   }
+}
+
+async function pathExists(filePath: string, checker: PathAccessChecker): Promise<boolean> {
+  return (await checker(filePath)).state === "exists";
 }
 
 function collectEntryAliases(entry: WorkspaceRegistryEntry): string[] {
@@ -149,15 +177,18 @@ function inferProxyBackend(entry: WorkspaceRegistryEntry): ProxyBackendKind {
   return firstRoute?.proxy_mode ?? "off";
 }
 
-async function tryLoadPrimaryConfigAndBaseVars(primaryWorktreePath: string): Promise<{
+async function tryLoadPrimaryConfigAndBaseVars(
+  primaryWorktreePath: string,
+  checker: PathAccessChecker,
+): Promise<{
   readonly config: WtlaneConfig | undefined;
   readonly baseVars: Record<string, string>;
 }> {
-  if (!(await pathExists(primaryWorktreePath))) {
+  if (!(await pathExists(primaryWorktreePath, checker))) {
     return { config: undefined, baseVars: {} };
   }
   const configPath = path.join(primaryWorktreePath, WTLANE_CONFIG_FILENAME);
-  if (!(await pathExists(configPath))) {
+  if (!(await pathExists(configPath, checker))) {
     return { config: undefined, baseVars: {} };
   }
   try {
@@ -178,6 +209,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
   const hostEnv = options.env ?? process.env;
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
   const proxyManager = options.proxyManager ?? createDefaultProxyManager();
+  const pathChecker = options.pathChecker ?? checkPathAccess;
   const dryRun = Boolean(options.dryRun);
   const force = Boolean(options.force);
   const scope: "repo" | "all" = options.all ? "all" : "repo";
@@ -228,7 +260,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       entry.worktree_path,
     ];
     for (const dir of probeDirs) {
-      if (await pathExists(dir)) {
+      if (await pathExists(dir, pathChecker)) {
         try {
           const list = await listGitWorktrees(dir);
           repoWorktreesCache.set(entry.repo_common_dir, list);
@@ -243,8 +275,10 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     return null;
   }
 
+  const warnings: string[] = [];
   const detectedOrphans: Array<{
     readonly entry: WorkspaceRegistryEntry;
+    readonly snapshotUpdatedAt: string;
     readonly reason: GcOrphanReason;
     readonly primaryWorktreePath: string;
     readonly canonicalWorktreePath: string;
@@ -253,17 +287,42 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
 
   for (const entry of scopedEntries) {
     const canonicalEntryPath = await canonicalizePath(entry.worktree_path);
-    const dirPresent = await pathExists(entry.worktree_path);
-    const repoCommonPresent = await pathExists(entry.repo_common_dir);
+    const dirAccess = await pathChecker(entry.worktree_path);
+    if (dirAccess.state === "error") {
+      const codePrefix = dirAccess.code ? `${dirAccess.code}: ` : "";
+      warnings.push(
+        `Skipped workspace "${entry.slug}" (${entry.worktree_path}): unable to inspect worktree directory (${codePrefix}${dirAccess.message}); conservatively not treating as orphan.`,
+      );
+      continue;
+    }
+
+    const repoCommonAccess = await pathChecker(entry.repo_common_dir);
+    if (repoCommonAccess.state === "error") {
+      const codePrefix = repoCommonAccess.code ? `${repoCommonAccess.code}: ` : "";
+      warnings.push(
+        `Skipped workspace "${entry.slug}" (${entry.worktree_path}): unable to inspect repository common dir "${entry.repo_common_dir}" (${codePrefix}${repoCommonAccess.message}); conservatively not treating as orphan.`,
+      );
+      continue;
+    }
+
     const gitWorktrees = await getLiveGitWorktrees(entry);
+    const matched = gitWorktrees?.find((wt) => wt.path === canonicalEntryPath);
+
+    // Strictly honor `git worktree lock` (e.g. offline/removable drives) even when
+    // the worktree directory is currently missing on disk.
+    if (matched?.locked) {
+      warnings.push(
+        `Skipped locked git worktree "${entry.slug}" (${entry.worktree_path}): worktree is protected by "git worktree lock".`,
+      );
+      continue;
+    }
 
     let reason: GcOrphanReason | null = null;
-    if (!dirPresent) {
+    if (dirAccess.state === "missing") {
       reason = "worktree_directory_missing";
-    } else if (!repoCommonPresent) {
+    } else if (repoCommonAccess.state === "missing") {
       reason = "repository_missing";
     } else if (gitWorktrees !== null) {
-      const matched = gitWorktrees.find((wt) => wt.path === canonicalEntryPath);
       if (!matched) {
         reason = "not_in_git_worktree_list";
       } else if (matched.prunable) {
@@ -282,6 +341,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
 
     detectedOrphans.push({
       entry,
+      snapshotUpdatedAt: entry.updated_at,
       reason,
       primaryWorktreePath,
       canonicalWorktreePath: canonicalEntryPath,
@@ -321,7 +381,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       cleanedWorkspaces: [],
       retainedWorkspaces: [],
       failures: [],
-      warnings: [],
+      warnings,
       proxyReloaded: false,
     };
   }
@@ -335,8 +395,8 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
   const cleanedWorkspaces: GcCleanedWorkspace[] = [];
   const retainedWorkspaces: GcRetainedWorkspace[] = [];
   const failures: GcFailureItem[] = [];
-  const warnings: string[] = [];
 
+  const snapshotUpdatedAtById = new Map<string, string>();
   const fullyCleanedIds = new Set<string>();
   const partiallyCleanedUpdates = new Map<
     string,
@@ -348,10 +408,13 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
   >();
 
   for (const orphan of detectedOrphans) {
-    const { entry, primaryWorktreePath, canonicalWorktreePath, aliases } = orphan;
+    const { entry, snapshotUpdatedAt, primaryWorktreePath, canonicalWorktreePath, aliases } =
+      orphan;
+    snapshotUpdatedAtById.set(entry.workspace_id, snapshotUpdatedAt);
+
     let cachedPrimary = primaryConfigCache.get(primaryWorktreePath);
     if (!cachedPrimary) {
-      cachedPrimary = await tryLoadPrimaryConfigAndBaseVars(primaryWorktreePath);
+      cachedPrimary = await tryLoadPrimaryConfigAndBaseVars(primaryWorktreePath, pathChecker);
       primaryConfigCache.set(primaryWorktreePath, cachedPrimary);
     }
 
@@ -412,7 +475,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
 
     // Unregister portless aliases if present (skip if we already aborted early without --force).
     if (aliases.length > 0 && (force || !entryHasFailure)) {
-      const aliasCwd = (await pathExists(primaryWorktreePath))
+      const aliasCwd = (await pathExists(primaryWorktreePath, pathChecker))
         ? primaryWorktreePath
         : (options.cwd ?? process.cwd());
       try {
@@ -467,20 +530,47 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     }
   }
 
-  // Phase 2 (short lock): remove fully cleaned orphans and update partially cleaned ones.
-  const hasRegistryMutation = fullyCleanedIds.size > 0 || partiallyCleanedUpdates.size > 0;
-  if (hasRegistryMutation) {
+  // Phase 2 (short lock): compare-and-swap (CAS) against Phase 1 `updated_at`
+  // before deleting or updating each entry so a concurrently recreated worktree
+  // is never clobbered.
+  const hasCandidateMutation = fullyCleanedIds.size > 0 || partiallyCleanedUpdates.size > 0;
+  let committedAnyMutation = false;
+  const casSkippedIds = new Set<string>();
+
+  if (hasCandidateMutation) {
     const now = new Date().toISOString();
     await updateRegistry((current) => {
       const nextWorkspaces: Record<string, WorkspaceRegistryEntry> = { ...current.workspaces };
+      let mutated = false;
 
       for (const wsId of fullyCleanedIds) {
+        const existing = nextWorkspaces[wsId];
+        if (!existing) {
+          continue;
+        }
+        const expectedUpdatedAt = snapshotUpdatedAtById.get(wsId);
+        if (expectedUpdatedAt !== undefined && existing.updated_at !== expectedUpdatedAt) {
+          casSkippedIds.add(wsId);
+          warnings.push(
+            `Skipped removing workspace "${existing.slug}" (${wsId}) from registry.json: entry was modified concurrently during gc (expected updated_at=${expectedUpdatedAt}, current=${existing.updated_at}).`,
+          );
+          continue;
+        }
         delete nextWorkspaces[wsId];
+        mutated = true;
       }
 
       for (const [wsId, partial] of partiallyCleanedUpdates.entries()) {
         const existing = nextWorkspaces[wsId];
         if (!existing) {
+          continue;
+        }
+        const expectedUpdatedAt = snapshotUpdatedAtById.get(wsId);
+        if (expectedUpdatedAt !== undefined && existing.updated_at !== expectedUpdatedAt) {
+          casSkippedIds.add(wsId);
+          warnings.push(
+            `Skipped updating workspace "${existing.slug}" (${wsId}) in registry.json: entry was modified concurrently during gc (expected updated_at=${expectedUpdatedAt}, current=${existing.updated_at}).`,
+          );
           continue;
         }
         const { aliases: _prevAliases, ...rest } = existing;
@@ -493,8 +583,14 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
             : {}),
           updated_at: now,
         };
+        mutated = true;
       }
 
+      if (!mutated) {
+        return current;
+      }
+
+      committedAnyMutation = true;
       return {
         ...current,
         workspaces: nextWorkspaces,
@@ -503,9 +599,14 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     }, registryOptions);
   }
 
+  const finalCleanedWorkspaces =
+    casSkippedIds.size > 0
+      ? cleanedWorkspaces.filter((w) => !casSkippedIds.has(w.workspace_id))
+      : cleanedWorkspaces;
+
   // Notify running built-in proxy so dropped orphan routes disappear immediately.
   let proxyReloaded = false;
-  if (hasRegistryMutation) {
+  if (committedAnyMutation) {
     const reloadRes = await reloadBuiltinProxyIfRunning(proxyCtx);
     proxyReloaded = Boolean(reloadRes?.ok);
   }
@@ -516,7 +617,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     dryRun: false,
     force,
     orphans: orphanSummaries,
-    cleanedWorkspaces,
+    cleanedWorkspaces: finalCleanedWorkspaces,
     retainedWorkspaces,
     failures,
     warnings,

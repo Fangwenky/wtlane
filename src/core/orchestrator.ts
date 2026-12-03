@@ -625,15 +625,33 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 
     let registeredAliases: readonly string[] = [];
     if (proxyResolution.kind === "portless" && routeTargets.length > 0) {
-      const regRes = await proxyResolution.backend.registerRoutes(
-        { workspaceId: worktree.workspaceId, routes: routeTargets },
-        proxyCtx,
-      );
-      registeredAliases = regRes.aliases;
-      for (const alias of registeredAliases) {
-        if (!priorAliases.has(alias)) {
-          newlyRegisteredAliases.push(alias);
+      try {
+        const regRes = await proxyResolution.backend.registerRoutes(
+          { workspaceId: worktree.workspaceId, routes: routeTargets },
+          proxyCtx,
+        );
+        registeredAliases = regRes.aliases;
+        for (const alias of registeredAliases) {
+          if (!priorAliases.has(alias)) {
+            newlyRegisteredAliases.push(alias);
+          }
         }
+      } catch (regErr) {
+        if (
+          regErr instanceof ProxyError &&
+          typeof regErr.details === "object" &&
+          regErr.details !== null &&
+          "registeredAliases" in regErr.details &&
+          Array.isArray((regErr.details as { registeredAliases?: unknown }).registeredAliases)
+        ) {
+          for (const item of (regErr.details as { registeredAliases: unknown[] })
+            .registeredAliases) {
+            if (typeof item === "string" && !priorAliases.has(item)) {
+              newlyRegisteredAliases.push(item);
+            }
+          }
+        }
+        throw regErr;
       }
     }
 
@@ -655,12 +673,14 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       registryOptions,
     );
 
-    // Notify built-in proxy immediately after Phase 2 commit so routes go live in milliseconds.
-    if (proxyResolution.kind === "builtin" && routeTargets.length > 0) {
-      await proxyResolution.backend.registerRoutes(
-        { workspaceId: worktree.workspaceId, routes: routeTargets },
-        proxyCtx,
-      );
+    // Notify built-in proxy immediately after Phase 2 commit whenever using
+    // builtin mode OR transitioning away from an entry that previously had routes
+    // (e.g. switching from builtin to `--no-proxy`, `off`, or `portless`).
+    if (
+      proxyResolution.kind === "builtin" ||
+      (originalEntry && Object.keys(originalEntry.routes).length > 0)
+    ) {
+      await reloadBuiltinProxyIfRunning(proxyCtx);
     }
 
     // Best-effort cleanup of any stale portless aliases that are no longer registered for this worktree.

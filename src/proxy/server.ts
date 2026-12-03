@@ -92,21 +92,49 @@ export function wantsJsonResponse(acceptHeader: string | string[] | undefined): 
   return false;
 }
 
+const PROTECTED_END_TO_END_HEADERS = new Set([
+  "host",
+  "content-length",
+  "content-type",
+  "transfer-encoding",
+]);
+
 /**
  * Builds forwarded request headers with `X-Forwarded-Host`,
  * `X-Forwarded-Proto`, and `X-Forwarded-For` cleanly sanitized against CR/LF
- * injection.
+ * injection, strips hop-by-hop headers (`keep-alive`, `proxy-connection`, and
+ * any custom tokens named in the incoming `Connection` header), and forces
+ * `Connection: close` so upstream HTTP/1.1 servers never hold idle sockets open.
  */
 export function buildForwardedHeaders(
   req: Pick<IncomingMessage, "headers" | "socket">,
   fallbackHost: string,
 ): Record<string, string | string[]> {
+  const hopByHopToStrip = new Set<string>(["connection", "keep-alive", "proxy-connection"]);
+  const rawConnection = req.headers.connection;
+  const connectionValues = Array.isArray(rawConnection)
+    ? rawConnection
+    : typeof rawConnection === "string"
+      ? [rawConnection]
+      : [];
+  for (const rawVal of connectionValues) {
+    for (const token of sanitizeHeaderValue(rawVal).split(",")) {
+      const normalized = token.trim().toLowerCase();
+      if (normalized.length > 0 && !PROTECTED_END_TO_END_HEADERS.has(normalized)) {
+        hopByHopToStrip.add(normalized);
+      }
+    }
+  }
+
   const out: Record<string, string | string[]> = {};
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) {
       continue;
     }
     const lowerKey = key.toLowerCase();
+    if (hopByHopToStrip.has(lowerKey)) {
+      continue;
+    }
     if (Array.isArray(value)) {
       out[lowerKey] = value.map(sanitizeHeaderValue);
     } else {
@@ -127,6 +155,7 @@ export function buildForwardedHeaders(
         ? req.headers["x-forwarded-for"].map(sanitizeHeaderValue).join(", ").trim()
         : "";
 
+  out.connection = "close";
   out["x-forwarded-host"] = originalHost;
   out["x-forwarded-proto"] = "http";
   out["x-forwarded-for"] = priorForwardedFor ? `${priorForwardedFor}, ${clientIp}` : clientIp;
@@ -367,6 +396,22 @@ export function render502Response(params: {
   };
 }
 
+/**
+ * Tracks temporary post-connect `error` guards attached to sockets returned by
+ * `connectSingleTcp()` so an async `ECONNRESET` during the microtask handoff
+ * between `connect` and `http.request` / `handleUpgrade` never crashes the
+ * proxy daemon with an uncaught `error` event.
+ */
+const pendingConnectErrorGuards = new WeakMap<net.Socket, (error: Error) => void>();
+
+function releaseConnectErrorGuard(socket: net.Socket): void {
+  const guard = pendingConnectErrorGuards.get(socket);
+  if (guard) {
+    socket.removeListener("error", guard);
+    pendingConnectErrorGuards.delete(socket);
+  }
+}
+
 function connectSingleTcp(
   host: string,
   port: number,
@@ -396,8 +441,17 @@ function connectSingleTcp(
       }
       settled = true;
       socket.setTimeout(0);
-      socket.removeListener("error", onError);
       socket.removeListener("timeout", onTimeout);
+      // Keep a safe error guard attached across the microtask boundary until
+      // the caller (`http.request` or `handleUpgrade`) binds its own handler.
+      const guardError = (): void => {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      };
+      socket.on("error", guardError);
+      pendingConnectErrorGuards.set(socket, guardError);
+      socket.removeListener("error", onError);
       resolve(socket);
     };
 
@@ -638,6 +692,29 @@ export class BuiltinProxyServer {
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let activeUpstreamSocket: net.Socket | undefined;
+    let activeProxyReq: http.ClientRequest | undefined;
+
+    const destroyUpstream = (): void => {
+      if (activeProxyReq && !activeProxyReq.destroyed) {
+        activeProxyReq.destroy();
+      }
+      if (activeUpstreamSocket && !activeUpstreamSocket.destroyed) {
+        activeUpstreamSocket.destroy();
+      }
+    };
+
+    // Guard against unhandled `error` events on client request/response streams.
+    req.on("error", () => {
+      destroyUpstream();
+      if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+    res.on("error", () => {
+      destroyUpstream();
+    });
+
     const rawHost =
       typeof req.headers.host === "string" ? sanitizeHeaderValue(req.headers.host) : "";
     const { hostname, route } = this.lookupRoute(req);
@@ -659,10 +736,34 @@ export class BuiltinProxyServer {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.log(`502 upstream connect failed for ${hostname} -> port ${route.port}: ${errMsg}`);
+      if (!res.destroyed) {
+        const diag = render502Response({
+          requestedHost: rawHost || hostname,
+          route,
+          errorMessage: errMsg,
+          accept: req.headers.accept,
+        });
+        writeDiagnosticResponse(res, diag);
+      }
+      return;
+    }
+
+    activeUpstreamSocket = upstreamSocket;
+
+    if (req.destroyed || res.destroyed) {
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+      releaseConnectErrorGuard(upstreamSocket);
+      return;
+    }
+
+    if (upstreamSocket.destroyed) {
+      releaseConnectErrorGuard(upstreamSocket);
       const diag = render502Response({
         requestedHost: rawHost || hostname,
         route,
-        errorMessage: errMsg,
+        errorMessage: "Upstream connection closed immediately after connect",
         accept: req.headers.accept,
       });
       writeDiagnosticResponse(res, diag);
@@ -670,6 +771,10 @@ export class BuiltinProxyServer {
     }
 
     const forwardedHeaders = buildForwardedHeaders(req, hostname);
+    // Note: in Node 22, passing `agent: undefined` with `createConnection` bypasses
+    // `http.globalAgent` (`proxyReq.agent === undefined`) and uses `upstreamSocket`
+    // directly without pooling; passing `agent: false` alongside `createConnection`
+    // would instantiate a new Agent that ignores `createConnection` and leaks `upstreamSocket`.
     const proxyReq = http.request(
       {
         host: upstreamSocket.remoteAddress?.includes(":") ? "::1" : "127.0.0.1",
@@ -677,39 +782,43 @@ export class BuiltinProxyServer {
         method: req.method,
         path: req.url ?? "/",
         headers: forwardedHeaders,
+        agent: undefined,
         createConnection: () => upstreamSocket,
       },
       (proxyRes) => {
-        if (res.writableEnded || res.destroyed) {
-          proxyRes.resume();
-          return;
-        }
-        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, proxyRes.headers);
-        proxyRes.pipe(res);
+        const cleanupUpstreamSocket = (): void => {
+          if (!upstreamSocket.destroyed) {
+            upstreamSocket.destroy();
+          }
+        };
+
+        proxyRes.once("end", cleanupUpstreamSocket);
+        proxyRes.once("close", cleanupUpstreamSocket);
         proxyRes.on("error", () => {
+          cleanupUpstreamSocket();
           if (!res.destroyed) {
             res.destroy();
           }
         });
+
+        if (res.writableEnded || res.destroyed) {
+          proxyRes.resume();
+          cleanupUpstreamSocket();
+          return;
+        }
+        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, proxyRes.headers);
+        proxyRes.pipe(res);
       },
     );
-
-    const onClientAbort = (): void => {
-      if (!proxyReq.destroyed) {
-        proxyReq.destroy();
-      }
-    };
-    req.once("aborted", onClientAbort);
-    res.once("close", () => {
-      if (!res.writableEnded && !proxyReq.destroyed) {
-        proxyReq.destroy();
-      }
-    });
+    activeProxyReq = proxyReq;
 
     proxyReq.on("error", (error) => {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.log(`502 upstream request error for ${hostname} -> port ${route.port}: ${errMsg}`);
-      if (!res.headersSent) {
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+      if (!res.headersSent && !res.destroyed) {
         const diag = render502Response({
           requestedHost: rawHost || hostname,
           route,
@@ -719,6 +828,19 @@ export class BuiltinProxyServer {
         writeDiagnosticResponse(res, diag);
       } else if (!res.destroyed) {
         res.destroy();
+      }
+    });
+
+    // Safe to drop temporary connect error guard now that `proxyReq` owns `upstreamSocket`.
+    releaseConnectErrorGuard(upstreamSocket);
+
+    req.once("aborted", destroyUpstream);
+    res.once("close", () => {
+      if (!res.writableEnded && !proxyReq.destroyed) {
+        proxyReq.destroy();
+      }
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
       }
     });
 
@@ -772,8 +894,14 @@ export class BuiltinProxyServer {
       return;
     }
 
-    if (clientSocket.destroyed) {
-      upstreamSocket.destroy();
+    if (clientSocket.destroyed || upstreamSocket.destroyed) {
+      if (!upstreamSocket.destroyed) {
+        upstreamSocket.destroy();
+      }
+      if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+      releaseConnectErrorGuard(upstreamSocket);
       return;
     }
 
@@ -796,6 +924,8 @@ export class BuiltinProxyServer {
       }
       upstreamSocket.destroy();
     });
+    releaseConnectErrorGuard(upstreamSocket);
+
     clientSocket.on("error", () => {
       if (!upstreamSocket.destroyed) {
         upstreamSocket.destroy();

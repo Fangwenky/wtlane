@@ -1,4 +1,5 @@
 export {
+  checkPathAccess,
   type GcCleanedWorkspace,
   type GcFailureItem,
   type GcOptions,
@@ -6,6 +7,8 @@ export {
   type GcOrphanSummary,
   type GcResult,
   type GcRetainedWorkspace,
+  type PathAccessChecker,
+  type PathAccessResult,
   runGc,
 } from "./gc.js";
 export {

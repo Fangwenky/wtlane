@@ -10,11 +10,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { JsonEnvelope } from "../../src/cli/output.js";
 import { createProgram, EXIT_ERROR, EXIT_OK } from "../../src/cli/program.js";
 import {
+  checkPathAccess,
   type GcFailureItem,
   readRegistry,
   runDown,
   runGc,
   runUp,
+  updateRegistry,
   writeRegistry,
 } from "../../src/core/index.js";
 import {
@@ -551,6 +553,164 @@ mode = "off"
     // Entry was NOT dropped from registry.json
     const regAfterCliFail = await readRegistry({ stateDir: cliFailStateDir });
     expect(regAfterCliFail.workspaces["ws-cli-fail"]).toBeDefined();
+  });
+
+  it("skips git-locked worktrees, conservatively skips non-ENOENT access errors (EACCES), and protects concurrently updated entries via Phase 2 CAS", async () => {
+    const root = await makeTempDir("wtlane-gc-hardening-");
+    const stateDir = await makeShortStateDir();
+    const repoDir = path.join(root, "repo");
+    await mkdir(repoDir, { recursive: true });
+
+    await git(repoDir, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(repoDir, "wtlane.toml"),
+      `
+version = 1
+[project]
+name = "gc-hardening"
+[ports]
+pool = [50400, 50499]
+slot_size = 10
+[ports.services]
+web = 0
+[state.local_db]
+driver = "sqlite"
+mode = "empty"
+target = ".wtlane/dev.sqlite"
+[proxy]
+mode = "off"
+`,
+      "utf8",
+    );
+    await git(repoDir, ["add", "."]);
+    await git(repoDir, ["commit", "-m", "init"]);
+
+    // 1. Locked worktree whose directory is removed (simulating removable drive) must be skipped with warning!
+    const lockedWt = path.join(root, "wt-locked");
+    await git(repoDir, ["worktree", "add", "-b", "feat/locked-wt", lockedWt]);
+    const lockedUp = await runUp({ worktreePath: lockedWt, registry: { stateDir } });
+    await git(repoDir, ["worktree", "lock", "--reason", "on removable disk", lockedWt]);
+    await rm(lockedWt, { recursive: true, force: true });
+
+    const lockedGc = await runGc({ cwd: repoDir, registry: { stateDir } });
+    expect(lockedGc.orphans).toHaveLength(0);
+    expect(lockedGc.cleanedWorkspaces).toHaveLength(0);
+    expect(lockedGc.warnings.some((w) => /locked/i.test(w))).toBe(true);
+    const regAfterLocked = await readRegistry({ stateDir });
+    expect(regAfterLocked.workspaces[lockedUp.worktree.workspaceId]).toBeDefined();
+
+    // Unlock and verify clean state for next assertion
+    await git(repoDir, ["worktree", "unlock", lockedWt]);
+
+    // 2. Non-ENOENT access error (EACCES) must warn and conservatively skip (NOT treat as orphan!)
+    const eaccesWt = path.join(root, "wt-eacces");
+    await git(repoDir, ["worktree", "add", "-b", "feat/eacces-wt", eaccesWt]);
+    const eaccesUp = await runUp({ worktreePath: eaccesWt, registry: { stateDir } });
+
+    const eaccesGc = await runGc({
+      cwd: repoDir,
+      registry: { stateDir },
+      pathChecker: async (filePath) => {
+        if (filePath === eaccesUp.worktree.path) {
+          return { state: "error", code: "EACCES", message: "EACCES: permission denied" };
+        }
+        return checkPathAccess(filePath);
+      },
+    });
+    expect(eaccesGc.orphans.some((o) => o.workspace_id === eaccesUp.worktree.workspaceId)).toBe(
+      false,
+    );
+    expect(eaccesGc.warnings.some((w) => w.includes("EACCES"))).toBe(true);
+    const regAfterEacces = await readRegistry({ stateDir });
+    expect(regAfterEacces.workspaces[eaccesUp.worktree.workspaceId]).toBeDefined();
+
+    // 3. Phase 2 CAS protection: concurrent `wtlane up` modifies entry `updated_at` during unlocked teardown
+    const casStateDir = await makeShortStateDir();
+    const casMissingPath = path.join(root, "cas-missing-wt");
+    const initialUpdatedAt = "2026-01-01T00:00:00.000Z";
+    const concurrentUpdatedAt = "2026-01-01T00:05:00.000Z";
+    await writeRegistry(
+      {
+        version: 1,
+        updated_at: initialUpdatedAt,
+        workspaces: {
+          "ws-cas-race": {
+            workspace_id: "ws-cas-race",
+            repo_common_dir: path.join(repoDir, ".git"),
+            worktree_path: casMissingPath,
+            slug: "cas-race-wt",
+            state: "active",
+            slot: 0,
+            ports: { web: 50450 },
+            resources: {
+              cache: {
+                kind: "redis",
+                strategy: "db_index",
+                host: "127.0.0.1",
+                port: 6379,
+                db: 4,
+              },
+            },
+            routes: {},
+            updated_at: initialUpdatedAt,
+          },
+        },
+      },
+      { stateDir: casStateDir },
+    );
+
+    const casDrivers = createDefaultDriverRegistry();
+    casDrivers.register({
+      kind: "redis",
+      validateConfig() {},
+      async provision() {
+        throw new Error("unused");
+      },
+      async reset() {
+        throw new Error("unused");
+      },
+      async teardown() {
+        // Simulate a concurrent `wtlane up` rebuilding the workspace with a new updated_at!
+        await updateRegistry(
+          (current) => ({
+            ...current,
+            workspaces: {
+              ...current.workspaces,
+              "ws-cas-race": {
+                ...(current.workspaces["ws-cas-race"] as NonNullable<
+                  (typeof current.workspaces)[string]
+                >),
+                ports: { web: 50460 },
+                updated_at: concurrentUpdatedAt,
+              },
+            },
+            updated_at: concurrentUpdatedAt,
+          }),
+          { stateDir: casStateDir },
+        );
+        return undefined;
+      },
+      async healthcheck() {
+        return { healthy: true };
+      },
+      async resolveTemplateVars() {
+        return {};
+      },
+    });
+
+    const casGc = await runGc({
+      cwd: repoDir,
+      all: true,
+      registry: { stateDir: casStateDir },
+      driverRegistry: casDrivers,
+    });
+    expect(casGc.cleanedWorkspaces).toHaveLength(0);
+    expect(casGc.warnings.some((w) => /modified concurrently/i.test(w))).toBe(true);
+
+    // Concurrently recreated entry MUST remain intact in registry.json!
+    const regAfterCas = await readRegistry({ stateDir: casStateDir });
+    expect(regAfterCas.workspaces["ws-cas-race"]?.updated_at).toBe(concurrentUpdatedAt);
+    expect(regAfterCas.workspaces["ws-cas-race"]?.ports.web).toBe(50460);
   });
 
   const dockerIt = DOCKER_STATUS.ok || REQUIRE_DOCKER_TESTS ? it : it.skip;

@@ -216,6 +216,15 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     });
   };
 
+  const cleanupOwnedFiles = async (): Promise<void> => {
+    const onDisk = await readProxyPidMetadata(pidPath);
+    // Strict PID + token ownership verification so we never delete a newer daemon's files.
+    if (onDisk && onDisk.pid === process.pid && onDisk.token === token) {
+      await unlink(pidPath).catch(() => {});
+      await unlink(sockPath).catch(() => {});
+    }
+  };
+
   controlServer = http.createServer((req, res) => {
     void handleControlRequest(req, res);
   });
@@ -250,23 +259,13 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   } catch (error) {
     await dataServer.closeGracefully(500).catch(() => {});
     controlServer.close();
-    await unlink(sockPath).catch(() => {});
-    await unlink(pidPath).catch(() => {});
+    await cleanupOwnedFiles();
     throw error;
   }
 
   log(
     `Built-in proxy started on http://127.0.0.1:${actualPort} (control UDS: ${sockPath}, routes: ${dataServer.getActiveRouteCount()})`,
   );
-
-  const cleanupOwnedFiles = async (): Promise<void> => {
-    const onDisk = await readProxyPidMetadata(pidPath);
-    // Strict PID + token ownership verification so we never delete a newer daemon's files.
-    if (onDisk && onDisk.pid === process.pid && onDisk.token === token) {
-      await unlink(pidPath).catch(() => {});
-      await unlink(sockPath).catch(() => {});
-    }
-  };
 
   const closeControlServer = (): Promise<void> =>
     new Promise((resolve) => {

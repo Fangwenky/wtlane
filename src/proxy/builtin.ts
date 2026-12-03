@@ -406,7 +406,22 @@ export class BuiltinProxyBackend implements ProxyBackend {
           // Process alive but control socket unresponsive — wait briefly and re-probe once.
           await sleep(150);
           const retryHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
-          if (retryHealth && retryHealth.port === config.port) {
+          if (retryHealth) {
+            if (retryHealth.port !== config.port) {
+              throw new ProxyError(
+                "PROXY_PORT_MISMATCH",
+                `Built-in wtlane proxy is already running on 127.0.0.1:${retryHealth.port} (PID ${retryHealth.pid}), which differs from requested port ${config.port}. ` +
+                  'Run "wtlane proxy stop" first or update [proxy].port in wtlane.toml.',
+                {
+                  backend: "builtin",
+                  details: {
+                    running_port: retryHealth.port,
+                    requested_port: config.port,
+                    pid: retryHealth.pid,
+                  },
+                },
+              );
+            }
             return {
               kind: "builtin",
               running: true,
@@ -452,6 +467,8 @@ export class BuiltinProxyBackend implements ProxyBackend {
 
         const logHandle = await open(logPath, "a", 0o600);
         let childPid: number | undefined;
+        let spawnError: Error | undefined;
+        const getSpawnError = (): Error | undefined => spawnError;
         try {
           const child = spawn(spawnSpec.command, [...spawnSpec.args], {
             detached: true,
@@ -461,23 +478,37 @@ export class BuiltinProxyBackend implements ProxyBackend {
               WTLANE_STATE_DIR: stateDir,
             },
           });
+          child.on("error", (err) => {
+            spawnError = err;
+          });
           childPid = child.pid;
           child.unref();
         } finally {
           await logHandle.close();
         }
 
-        if (!childPid) {
+        const initialSpawnErr = getSpawnError();
+        if (initialSpawnErr || !childPid) {
           throw new ProxyError(
             "PROXY_DAEMON_START_FAILED",
-            "Failed to spawn detached built-in proxy daemon process.",
-            { backend: "builtin" },
+            `Failed to spawn detached built-in proxy daemon process${
+              initialSpawnErr ? `: ${initialSpawnErr.message}` : "."
+            }`,
+            { backend: "builtin", ...(initialSpawnErr ? { cause: initialSpawnErr } : {}) },
           );
         }
 
         // 5. Wait for UDS control socket `/health` readiness.
         const deadline = Date.now() + 8_000;
         while (Date.now() < deadline) {
+          const asyncSpawnErr = getSpawnError();
+          if (asyncSpawnErr) {
+            throw new ProxyError(
+              "PROXY_DAEMON_START_FAILED",
+              `Built-in proxy daemon spawn failed: ${asyncSpawnErr.message}`,
+              { backend: "builtin", cause: asyncSpawnErr },
+            );
+          }
           const health = await queryBuiltinProxyHealth(sockPath, 500);
           if (health && health.token === token) {
             return {
@@ -500,6 +531,15 @@ export class BuiltinProxyBackend implements ProxyBackend {
             );
           }
           await sleep(35);
+        }
+
+        // Clean up hung child process before throwing startup timeout error.
+        if (isProcessAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGTERM");
+          } catch {
+            // Process may have exited between liveness check and kill.
+          }
         }
 
         const tail = await readLogTail(logPath, 15);

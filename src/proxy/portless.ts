@@ -555,17 +555,44 @@ export class PortlessBackend implements ProxyBackend {
       if (seen.has(route.subdomain)) {
         continue;
       }
-      const res = await this.runner(
-        binaryPath,
-        ["alias", route.subdomain, String(route.port), "--force"],
-        { env, cwd, timeoutMs: this.commandTimeoutMs },
-      );
+      let res: PortlessExecResult;
+      try {
+        res = await this.runner(
+          binaryPath,
+          ["alias", route.subdomain, String(route.port), "--force"],
+          { env, cwd, timeoutMs: this.commandTimeoutMs },
+        );
+      } catch (error) {
+        const message = sanitizeDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+        );
+        throw new ProxyError(
+          "PORTLESS_COMMAND_FAILED",
+          `portless alias ${route.subdomain} ${route.port} --force failed: ${message}`,
+          {
+            backend: "portless",
+            details: {
+              subdomain: route.subdomain,
+              port: route.port,
+              registeredAliases: [...aliases],
+            },
+            cause: error,
+          },
+        );
+      }
       if (res.exitCode !== 0) {
         const detail = sanitizeDiagnosticText((res.stderr || res.stdout).trim());
         throw new ProxyError(
           "PORTLESS_COMMAND_FAILED",
           `portless alias ${route.subdomain} ${route.port} --force failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
-          { backend: "portless", details: { subdomain: route.subdomain, port: route.port } },
+          {
+            backend: "portless",
+            details: {
+              subdomain: route.subdomain,
+              port: route.port,
+              registeredAliases: [...aliases],
+            },
+          },
         );
       }
       seen.add(route.subdomain);

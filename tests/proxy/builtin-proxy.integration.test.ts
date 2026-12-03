@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { access, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -951,5 +951,158 @@ describe("Built-in 1355 reverse proxy daemon integration", () => {
 
     await expect(access(resolveProxyPidPath({ stateDir }))).rejects.toThrow();
     await expect(access(resolveProxySockPath({ stateDir }))).rejects.toThrow();
+  });
+
+  it("strips hop-by-hop headers and leaks zero upstream TCP sockets across consecutive keep-alive requests", async () => {
+    const stateDir = await makeShortStateDir();
+    const proxyPort = await allocateFreePort();
+
+    const activeUpstreamSockets = new Set<net.Socket>();
+    const observedHeaders: Array<http.IncomingHttpHeaders> = [];
+    const upstreamServer = http.createServer((req, res) => {
+      observedHeaders.push({ ...req.headers });
+      res.writeHead(200, { "Content-Type": "text/plain", Connection: "keep-alive" });
+      res.end("ok");
+    });
+    upstreamServer.on("connection", (sock) => {
+      activeUpstreamSockets.add(sock);
+      sock.once("close", () => {
+        activeUpstreamSockets.delete(sock);
+      });
+    });
+
+    const upstreamPort = await new Promise<number>((resolve, reject) => {
+      upstreamServer.once("error", reject);
+      upstreamServer.listen({ host: "127.0.0.1", port: 0 }, () => {
+        const addr = upstreamServer.address();
+        resolve(addr && typeof addr === "object" ? addr.port : 0);
+      });
+    });
+    serversToClose.push({
+      port: upstreamPort,
+      close: () =>
+        new Promise<void>((resolve) => {
+          upstreamServer.closeAllConnections();
+          upstreamServer.close(() => resolve());
+        }),
+    });
+
+    const now = new Date().toISOString();
+    await writeRegistry(
+      {
+        version: 1,
+        updated_at: now,
+        workspaces: {
+          "ws-ka": {
+            workspace_id: "ws-ka",
+            repo_common_dir: "/tmp/repo/.git",
+            worktree_path: "/tmp/repo-ka",
+            slug: "feat-ka",
+            state: "active",
+            slot: 0,
+            ports: { web: upstreamPort },
+            resources: {},
+            proxy_backend: "builtin",
+            routes: {
+              web: {
+                service: "web",
+                host: "feat-ka.localhost",
+                subdomain: "feat-ka",
+                path: "/",
+                port: upstreamPort,
+                proxy_mode: "builtin",
+                protocol: "http",
+                proxy_port: proxyPort,
+              },
+            },
+            updated_at: now,
+          },
+        },
+      },
+      { stateDir },
+    );
+
+    await backend.ensureStarted(
+      { mode: "builtin", port: proxyPort, domain: "localhost" },
+      { stateDir },
+    );
+
+    for (let i = 0; i < 6; i += 1) {
+      const res = await sendHttpRequest({
+        port: proxyPort,
+        hostHeader: `feat-ka.localhost:${proxyPort}`,
+        path: `/ka-${i}`,
+        headers: {
+          Connection: "keep-alive, x-custom-hop",
+          "Keep-Alive": "timeout=60",
+          "Proxy-Connection": "keep-alive",
+          "X-Custom-Hop": "must-be-stripped",
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toBe("ok");
+    }
+
+    expect(observedHeaders).toHaveLength(6);
+    for (const hdrs of observedHeaders) {
+      expect(hdrs.connection).toBe("close");
+      expect(hdrs["keep-alive"]).toBeUndefined();
+      expect(hdrs["proxy-connection"]).toBeUndefined();
+      expect(hdrs["x-custom-hop"]).toBeUndefined();
+    }
+
+    // Wait briefly for FIN/RST propagation and confirm ZERO active upstream sockets remain!
+    const deadline = Date.now() + 2_000;
+    while (activeUpstreamSockets.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(activeUpstreamSockets.size).toBe(0);
+  });
+
+  it("serializes concurrent ensureStarted calls to a single daemon PID and recovers from dead-PID stale pid/sock files", async () => {
+    const stateDir = await makeShortStateDir();
+    const proxyPort = await allocateFreePort();
+    const cfg = { mode: "builtin" as const, port: proxyPort, domain: "localhost" };
+
+    // 1. Concurrent ensureStarted calls must converge on a single singleton PID
+    const concurrentStarts = await Promise.all([
+      backend.ensureStarted(cfg, { stateDir }),
+      backend.ensureStarted(cfg, { stateDir }),
+      backend.ensureStarted(cfg, { stateDir }),
+      backend.ensureStarted(cfg, { stateDir }),
+    ]);
+
+    const pids = new Set(concurrentStarts.map((r) => r.pid));
+    expect(pids.size).toBe(1);
+    const singletonPid = concurrentStarts[0]?.pid;
+    expect(singletonPid).toBeGreaterThan(0);
+
+    // Stop cleanly before planting stale files
+    await backend.stop({ stateDir });
+
+    // 2. Plant stale dead-PID proxy.pid and stale proxy.sock, then verify clean recovery
+    const pidPath = resolveProxyPidPath({ stateDir });
+    const sockPath = resolveProxySockPath({ stateDir });
+    await writeFile(
+      pidPath,
+      JSON.stringify({
+        pid: 999_999_999,
+        port: proxyPort,
+        token: "dead-stale-token",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+        sockPath,
+      }),
+      "utf8",
+    );
+    await writeFile(sockPath, "stale-socket-placeholder", "utf8");
+
+    const recovered = await backend.ensureStarted(cfg, { stateDir });
+    expect(recovered.running).toBe(true);
+    expect(recovered.port).toBe(proxyPort);
+    expect(recovered.pid).not.toBe(999_999_999);
+
+    const health = await queryBuiltinProxyHealth(sockPath);
+    expect(health?.ok).toBe(true);
+    expect(health?.pid).toBe(recovered.pid);
   });
 });

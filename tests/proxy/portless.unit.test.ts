@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -66,6 +67,7 @@ async function createFakePortlessShim(
     readonly startExitCode?: number;
     readonly startStderr?: string;
     readonly sleepMsOnStatus?: number;
+    readonly failAliasSubdomains?: readonly string[];
   },
 ): Promise<FakePortlessHandle> {
   const binDir = path.join(dir, "fake-bin");
@@ -109,6 +111,10 @@ function finish() {
     process.exit(0);
   }
   if (args[0] === "alias") {
+    if (args[1] !== "--remove" && Array.isArray(behavior.failAliasSubdomains) && behavior.failAliasSubdomains.includes(args[1])) {
+      process.stderr.write("simulated alias registration failure for " + args[1] + "\\n");
+      process.exit(1);
+    }
     process.stdout.write("ok\\n");
     process.exit(0);
   }
@@ -529,5 +535,157 @@ describe("PortlessBackend & ProxyManager 4-mode switching", () => {
     expect((await builtinBackend.status(undefined, { stateDir: stateForcePortless })).running).toBe(
       false,
     );
+  });
+
+  it("rolls back newly registered portless aliases on mid-batch failure (preserving prior aliases) and reloads built-in proxy when switching to --no-proxy", async () => {
+    // 1. Multi-route portless partial rollback preserving priorAliases
+    const sandbox = await makeTempDir("wtlane-pl-rollback-");
+    const stateRollback = await makeShortStateDir();
+    const repoRollback = path.join(sandbox, "repo-rb");
+    await mkdir(repoRollback, { recursive: true });
+    await git(repoRollback, ["init", "-b", "main"]);
+
+    // First up with 1 route (`web`) so `main` becomes a pre-existing `priorAlias`.
+    await writeFile(
+      path.join(repoRollback, "wtlane.toml"),
+      `
+version = 1
+[project]
+name = "pl-rollback"
+[ports]
+pool = [49700, 49799]
+slot_size = 10
+[ports.services]
+web = 0
+api = 1
+admin = 2
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+[proxy]
+mode = "portless"
+port = 1355
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+`,
+      "utf8",
+    );
+    await git(repoRollback, ["add", "."]);
+    await git(repoRollback, ["commit", "-m", "init"]);
+
+    const shim = await createFakePortlessShim(sandbox, {
+      statusExitCode: 0,
+      statusStdout: JSON.stringify({ running: true, protocol: "http", port: 1355 }),
+      failAliasSubdomains: ["admin-main"],
+    });
+    const envWithShim: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${shim.binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    };
+
+    const initialUp = await runUp({
+      worktreePath: repoRollback,
+      registry: { stateDir: stateRollback },
+      env: envWithShim,
+    });
+    expect(initialUp.aliases).toEqual(["main"]);
+
+    // Now add 2 new routes (`api-main` succeeds, `admin-main` fails mid-batch!)
+    await writeFile(
+      path.join(repoRollback, "wtlane.toml"),
+      `
+version = 1
+[project]
+name = "pl-rollback"
+[ports]
+pool = [49700, 49799]
+slot_size = 10
+[ports.services]
+web = 0
+api = 1
+admin = 2
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+[proxy]
+mode = "portless"
+port = 1355
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"
+[routes.admin]
+subdomain = "admin-{{worktree.slug}}"
+port_ref = "admin"
+`,
+      "utf8",
+    );
+
+    await expect(
+      runUp({
+        worktreePath: repoRollback,
+        registry: { stateDir: stateRollback },
+        env: envWithShim,
+      }),
+    ).rejects.toThrow(ProxyError);
+
+    const calls = await shim.readInvocations();
+    // Newly created `api-main` MUST be rolled back via `alias --remove api-main`!
+    expect(calls).toContainEqual(["alias", "--remove", "api-main"]);
+    // Pre-existing `main` MUST NOT be removed during rollback!
+    expect(calls).not.toContainEqual(["alias", "--remove", "main"]);
+
+    // Registry entry rolled back to original `main` alias
+    const regAfterRollback = await readRegistry({ stateDir: stateRollback });
+    expect(regAfterRollback.workspaces[initialUp.worktree.workspaceId]?.aliases).toEqual(["main"]);
+
+    // 2. Switching from builtin mode to `--no-proxy` immediately hot-reloads built-in proxy to drop stale route
+    const stateSwitch = await makeShortStateDir();
+    const switchPort = await allocateFreePort();
+    const repoSwitch = await initDemoRepo(
+      path.join(sandbox, "repo-switch"),
+      `[proxy]\nmode = "builtin"\nport = ${switchPort}`,
+      49800,
+    );
+
+    const builtinUp = await runUp({
+      worktreePath: repoSwitch,
+      registry: { stateDir: stateSwitch },
+    });
+    expect(builtinUp.proxyBackend).toBe("builtin");
+
+    const httpStatus = (hostHeader: string): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: switchPort,
+            method: "GET",
+            path: "/",
+            headers: { Host: hostHeader },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    // Route is registered in running built-in proxy (502 since no upstream server listening)
+    expect(await httpStatus(`main.localhost:${switchPort}`)).toBe(502);
+
+    // Re-up with `--no-proxy` -> built-in proxy immediately reloads and returns 404 for old route!
+    const noProxyUp = await runUp({
+      worktreePath: repoSwitch,
+      registry: { stateDir: stateSwitch },
+      noProxy: true,
+    });
+    expect(noProxyUp.proxyBackend).toBe("off");
+    expect(await httpStatus(`main.localhost:${switchPort}`)).toBe(404);
   });
 });
