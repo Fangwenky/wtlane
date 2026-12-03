@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    name: Verify & Publish npm Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wtlane
+          POSTGRES_PASSWORD: wtlane_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wtlane -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json version
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p 'require("./package.json").version')"
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version (${EXPECTED_TAG})" >&2
+            exit 1
+          fi
+          echo "Verified release tag ${GITHUB_REF_NAME}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        env:
+          WTLANE_TEST_POSTGRES_URL: postgres://wtlane:wtlane_ci_password@127.0.0.1:5432/postgres
+          WTLANE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          WTLANE_REQUIRE_CONTAINER_TESTS: "1"
+          WTLANE_REQUIRE_DOCKER_TESTS: "1"
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Tarball pack & clean install smoke test
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d)"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
+
+          npm pack --pack-destination "$PACK_DIR"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          TARBALL_FILES="$(tar -tzf "$TARBALL")"
+          grep -Fxq 'package/dist/cli.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/dist/proxy-daemon.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/README.md' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/LICENSE' <<< "$TARBALL_FILES"
+
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TARBALL"
+
+          export WTLANE_STATE_DIR="$SMOKE_DIR/.wtlane-state"
+          ./node_modules/.bin/wtlane --version
+          ./node_modules/.bin/wtlane --help >/dev/null
+          PROXY_JSON="$(./node_modules/.bin/wtlane proxy status --json)"
+          node -e '
+            const env = JSON.parse(process.argv[1]);
+            if (!env.ok || env.command !== "proxy status") process.exit(1);
+          ' "$PROXY_JSON"
+
+          MCP_OUT="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1.0.0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | ./node_modules/.bin/wtlane mcp)"
+          node -e '
+            const lines = process.argv[1].trim().split("\n").map((l) => JSON.parse(l));
+            if (lines.length !== 2) throw new Error(`Expected 2 MCP responses, got ${lines.length}`);
+            if (lines[0].id !== 1 || lines[0].result?.serverInfo?.name !== "wtlane") throw new Error("Bad initialize response");
+            const names = (lines[1].result?.tools ?? []).map((t) => t.name).sort();
+            const expected = ["wtlane_doctor", "wtlane_env", "wtlane_routes", "wtlane_status"];
+            if (JSON.stringify(names) !== JSON.stringify(expected)) throw new Error(`Unexpected tools: ${JSON.stringify(names)}`);
+          ' "$MCP_OUT"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --provenance --access public
+          elif [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "No NPM_TOKEN secret set; attempting npm OIDC trusted publishing."
+            npm publish --provenance --access public
+          else
+            echo "Neither NPM_TOKEN nor GitHub OIDC token is available; skipping npm publish." >&2
+            exit 1
+          fi

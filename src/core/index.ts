@@ -1,4 +1,19 @@
 export {
+  appendMissingGitignoreEntries,
+  type DoctorCheck,
+  type DoctorCheckCategory,
+  type DoctorCheckSeverity,
+  type DoctorOptions,
+  type DoctorRedisClientLike,
+  type DoctorResult,
+  type DoctorSummary,
+  defaultProbeLoopbackBind,
+  findHardcodedPortsInCommand,
+  type HardcodedPortMatch,
+  type LoopbackBindResult,
+  runDoctor,
+} from "./doctor.js";
+export {
   checkPathAccess,
   type GcCleanedWorkspace,
   type GcFailureItem,

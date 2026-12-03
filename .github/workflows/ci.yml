@@ -86,7 +86,52 @@ jobs:
           ./dist/cli.js --help
           ./dist/cli.js proxy --help
           ./dist/cli.js gc --help
+          ./dist/cli.js doctor --help
+          ./dist/cli.js mcp --help
           test -f dist/proxy-daemon.js
+
+      - name: Tarball pack & clean install smoke test
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d)"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
+
+          npm pack --pack-destination "$PACK_DIR"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          TARBALL_FILES="$(tar -tzf "$TARBALL")"
+          grep -Fxq 'package/dist/cli.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/dist/proxy-daemon.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/README.md' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/LICENSE' <<< "$TARBALL_FILES"
+
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TARBALL"
+
+          export WTLANE_STATE_DIR="$SMOKE_DIR/.wtlane-state"
+          ./node_modules/.bin/wtlane --version
+          ./node_modules/.bin/wtlane --help >/dev/null
+          PROXY_JSON="$(./node_modules/.bin/wtlane proxy status --json)"
+          node -e '
+            const env = JSON.parse(process.argv[1]);
+            if (!env.ok || env.command !== "proxy status") process.exit(1);
+          ' "$PROXY_JSON"
+
+          MCP_OUT="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | ./node_modules/.bin/wtlane mcp)"
+          node -e '
+            const lines = process.argv[1].trim().split("\n").map((l) => JSON.parse(l));
+            if (lines.length !== 2) throw new Error(`Expected 2 MCP responses, got ${lines.length}`);
+            if (lines[0].id !== 1 || lines[0].result?.serverInfo?.name !== "wtlane") throw new Error("Bad initialize response");
+            const names = (lines[1].result?.tools ?? []).map((t) => t.name).sort();
+            const expected = ["wtlane_doctor", "wtlane_env", "wtlane_routes", "wtlane_status"];
+            if (JSON.stringify(names) !== JSON.stringify(expected)) throw new Error(`Unexpected tools: ${JSON.stringify(names)}`);
+          ' "$MCP_OUT"
 
   ci-macos:
     name: CI (macos-latest)
@@ -127,4 +172,49 @@ jobs:
           ./dist/cli.js --help
           ./dist/cli.js proxy --help
           ./dist/cli.js gc --help
+          ./dist/cli.js doctor --help
+          ./dist/cli.js mcp --help
           test -f dist/proxy-daemon.js
+
+      - name: Tarball pack & clean install smoke test
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d)"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$PACK_DIR" "$SMOKE_DIR"' EXIT
+
+          npm pack --pack-destination "$PACK_DIR"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          test -n "$TARBALL"
+          TARBALL_FILES="$(tar -tzf "$TARBALL")"
+          grep -Fxq 'package/dist/cli.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/dist/proxy-daemon.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/README.md' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/LICENSE' <<< "$TARBALL_FILES"
+
+          cd "$SMOKE_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$TARBALL"
+
+          export WTLANE_STATE_DIR="$SMOKE_DIR/.wtlane-state"
+          ./node_modules/.bin/wtlane --version
+          ./node_modules/.bin/wtlane --help >/dev/null
+          PROXY_JSON="$(./node_modules/.bin/wtlane proxy status --json)"
+          node -e '
+            const env = JSON.parse(process.argv[1]);
+            if (!env.ok || env.command !== "proxy status") process.exit(1);
+          ' "$PROXY_JSON"
+
+          MCP_OUT="$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1.0.0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            | ./node_modules/.bin/wtlane mcp)"
+          node -e '
+            const lines = process.argv[1].trim().split("\n").map((l) => JSON.parse(l));
+            if (lines.length !== 2) throw new Error(`Expected 2 MCP responses, got ${lines.length}`);
+            if (lines[0].id !== 1 || lines[0].result?.serverInfo?.name !== "wtlane") throw new Error("Bad initialize response");
+            const names = (lines[1].result?.tools ?? []).map((t) => t.name).sort();
+            const expected = ["wtlane_doctor", "wtlane_env", "wtlane_routes", "wtlane_status"];
+            if (JSON.stringify(names) !== JSON.stringify(expected)) throw new Error(`Unexpected tools: ${JSON.stringify(names)}`);
+          ' "$MCP_OUT"
