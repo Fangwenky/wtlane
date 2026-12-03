@@ -1,0 +1,249 @@
+import { createHash } from "node:crypto";
+import { access } from "node:fs/promises";
+import net from "node:net";
+import type { PortsConfig, ServicePortConfig } from "../config/schema.js";
+import type { Registry, WorkspaceRegistryEntry } from "./registry-schema.js";
+
+export class PortAllocationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PortAllocationError";
+  }
+}
+
+export interface PortAllocationResult {
+  readonly slot: number;
+  readonly ports: Record<string, number>;
+  readonly reused: boolean;
+}
+
+export interface AllocatePortSlotOptions {
+  readonly workspaceId: string;
+  readonly portsConfig: PortsConfig;
+  readonly registry: Registry;
+  /** Optional custom port probe (defaults to binding a TCP server on 127.0.0.1). */
+  readonly probePort?: (port: number) => Promise<boolean>;
+  /** Optional custom active-worktree check (defaults to checking worktree_path existence). */
+  readonly isWorktreeActive?: (entry: WorkspaceRegistryEntry) => Promise<boolean>;
+}
+
+export function getServicePortOffset(serviceDef: ServicePortConfig): number {
+  return typeof serviceDef === "number" ? serviceDef : serviceDef.offset;
+}
+
+export function computeTotalSlots(pool: readonly [number, number], slotSize: number): number {
+  const [poolStart, poolEnd] = pool;
+  if (slotSize <= 0) {
+    throw new PortAllocationError(`Invalid ports.slot_size (${slotSize}): must be > 0`);
+  }
+  const capacity = poolEnd - poolStart + 1;
+  const totalSlots = Math.floor(capacity / slotSize);
+  if (totalSlots <= 0) {
+    throw new PortAllocationError(
+      `Port pool [${poolStart}, ${poolEnd}] cannot accommodate slot_size ${slotSize}`,
+    );
+  }
+  return totalSlots;
+}
+
+/**
+ * Computes the deterministic preferred slot index in [0, totalSlots - 1]
+ * using unsigned 64-bit BigInt modulo over SHA-256(workspaceId).
+ */
+export function computePreferredSlot(workspaceId: string, totalSlots: number): number {
+  if (totalSlots <= 0) {
+    throw new PortAllocationError(`totalSlots must be > 0 (received ${totalSlots})`);
+  }
+  const digest = createHash("sha256").update(workspaceId).digest();
+  const unsigned = digest.readBigUInt64BE(0);
+  return Number(unsigned % BigInt(totalSlots));
+}
+
+export function computeSlotPorts(
+  pool: readonly [number, number],
+  slotSize: number,
+  slot: number,
+  services: PortsConfig["services"],
+): Record<string, number> {
+  const [poolStart, poolEnd] = pool;
+  const basePort = poolStart + slot * slotSize;
+  const ports: Record<string, number> = {};
+
+  for (const [serviceName, serviceDef] of Object.entries(services)) {
+    const offset = getServicePortOffset(serviceDef);
+    if (offset < 0 || offset >= slotSize) {
+      throw new PortAllocationError(
+        `Port offset ${offset} for service "${serviceName}" must be within [0, ${slotSize - 1}]`,
+      );
+    }
+    const port = basePort + offset;
+    if (port > poolEnd || port > 65535) {
+      throw new PortAllocationError(
+        `Computed port ${port} for service "${serviceName}" (slot ${slot}) exceeds pool end ${poolEnd}`,
+      );
+    }
+    ports[serviceName] = port;
+  }
+
+  return ports;
+}
+
+/**
+ * Probes whether a TCP port can be bound exclusively on `127.0.0.1`, cleanly
+ * closing the temporary listener before resolving.
+ */
+export function isPortAvailable(port: number, host = "127.0.0.1"): Promise<boolean> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+
+    let settled = false;
+    const finish = (available: boolean): void => {
+      if (!settled) {
+        settled = true;
+        resolve(available);
+      }
+    };
+
+    server.once("error", () => {
+      finish(false);
+    });
+
+    server.once("listening", () => {
+      server.close(() => {
+        finish(true);
+      });
+    });
+
+    server.listen({ port, host, exclusive: true });
+  });
+}
+
+async function defaultIsWorktreeActive(entry: WorkspaceRegistryEntry): Promise<boolean> {
+  try {
+    await access(entry.worktree_path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function probeAllPorts(
+  ports: readonly number[],
+  probePort: (port: number) => Promise<boolean>,
+): Promise<boolean> {
+  for (const port of ports) {
+    const free = await probePort(port);
+    if (!free) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Allocates or reuses a deterministic, collision-free port slot across all
+ * active worktrees recorded in `registry.json` and against live TCP listeners
+ * on `127.0.0.1`. Must be invoked inside a `registry.lock` critical section.
+ */
+export async function allocatePortSlot(
+  options: AllocatePortSlotOptions,
+): Promise<PortAllocationResult> {
+  const { workspaceId, portsConfig, registry } = options;
+  const probePort = options.probePort ?? isPortAvailable;
+  const isWorktreeActive = options.isWorktreeActive ?? defaultIsWorktreeActive;
+
+  const [poolStart, poolEnd] = portsConfig.pool;
+  const slotSize = portsConfig.slot_size;
+  const totalSlots = computeTotalSlots(portsConfig.pool, slotSize);
+  const preferredSlot = computePreferredSlot(workspaceId, totalSlots);
+
+  const occupiedPorts = new Set<number>();
+  const occupiedEmptySlots = new Set<number>();
+
+  for (const other of Object.values(registry.workspaces)) {
+    if (other.workspace_id === workspaceId) {
+      continue;
+    }
+    const active = await isWorktreeActive(other);
+    if (!active) {
+      continue;
+    }
+    const otherPorts = Object.values(other.ports);
+    if (otherPorts.length === 0) {
+      occupiedEmptySlots.add(other.slot);
+    } else {
+      for (const port of otherPorts) {
+        occupiedPorts.add(port);
+      }
+    }
+  }
+
+  const slotConflictsWithRegistry = (slot: number): boolean => {
+    const basePort = poolStart + slot * slotSize;
+    const slotEnd = basePort + slotSize - 1;
+    for (const port of occupiedPorts) {
+      if (port >= basePort && port <= slotEnd) {
+        return true;
+      }
+    }
+    if (occupiedEmptySlots.has(slot)) {
+      return true;
+    }
+    return false;
+  };
+
+  // 1. Reuse existing slot deterministically for idempotent `wtlane up` (zero drift).
+  const existing = registry.workspaces[workspaceId];
+  if (existing && existing.slot >= 0 && existing.slot < totalSlots) {
+    if (!slotConflictsWithRegistry(existing.slot)) {
+      try {
+        const candidatePorts = computeSlotPorts(
+          portsConfig.pool,
+          slotSize,
+          existing.slot,
+          portsConfig.services,
+        );
+        const alreadyOwnedPorts = new Set(Object.values(existing.ports));
+        const newlyAddedPorts = Object.values(candidatePorts).filter(
+          (port) => !alreadyOwnedPorts.has(port),
+        );
+        if (await probeAllPorts(newlyAddedPorts, probePort)) {
+          return {
+            slot: existing.slot,
+            ports: candidatePorts,
+            reused: true,
+          };
+        }
+      } catch {
+        // Pool or slot bounds changed; fall through to re-allocation.
+      }
+    }
+  }
+
+  // 2. Deterministic linear probing from preferredSlot.
+  for (let step = 0; step < totalSlots; step += 1) {
+    const candidateSlot = (preferredSlot + step) % totalSlots;
+    if (slotConflictsWithRegistry(candidateSlot)) {
+      continue;
+    }
+    const candidatePorts = computeSlotPorts(
+      portsConfig.pool,
+      slotSize,
+      candidateSlot,
+      portsConfig.services,
+    );
+    const portsToProbe = Object.values(candidatePorts);
+    if (await probeAllPorts(portsToProbe, probePort)) {
+      return {
+        slot: candidateSlot,
+        ports: candidatePorts,
+        reused: false,
+      };
+    }
+  }
+
+  throw new PortAllocationError(
+    `No available port slot found in pool [${poolStart}, ${poolEnd}] (slot_size=${slotSize}, total_slots=${totalSlots})`,
+  );
+}

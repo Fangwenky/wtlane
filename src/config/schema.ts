@@ -6,6 +6,7 @@ import {
   DEFAULT_PROXY_PORT,
   DEFAULT_SLOT_SIZE,
   ENV_OUTPUT_MODES,
+  ENV_VAR_NAME_PATTERN,
   PROXY_MODES,
   WTLANE_CONFIG_VERSION,
   WTLANE_DB_PREFIX,
@@ -46,17 +47,17 @@ const composeProjectPrefixSchema = z
 
 /**
  * Validates DNS subdomain labels or template expressions such as "web",
- * "api.v1", "{slug}", "api-{slug}", or "{{slug}}.app".
+ * "api.v1", "{slug}", "api-{slug}", "{{worktree.slug}}", or "{{slug}}.app".
  */
 const subdomainTemplateSchema = z
   .string()
   .trim()
   .min(1, { error: "Subdomain must not be empty" })
   .regex(
-    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\})(?:[.-](?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\}))*$/i,
+    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*\}?\})(?:[.-](?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*\}?\}))*$/i,
     {
       error:
-        "Subdomain must be a valid DNS label/subdomain or template (e.g. 'web', 'api-{slug}', '{slug}.app')",
+        "Subdomain must be a valid DNS label/subdomain or template (e.g. 'web', 'api-{slug}', '{{worktree.slug}}')",
     },
   );
 
@@ -67,10 +68,14 @@ export const projectConfigSchema = z
   })
   .strict();
 
+const envVarNameSchema = z.string().regex(ENV_VAR_NAME_PATTERN, {
+  error: "Environment variable name must match /^[A-Za-z_][A-Za-z0-9_]*$/",
+});
+
 export const servicePortObjectSchema = z
   .object({
     offset: z.number().int().min(0, { error: "Service port offset must be >= 0" }),
-    env: z.string().trim().min(1).optional(),
+    env: envVarNameSchema.optional(),
     protocol: z.enum(["http", "https", "tcp"]).default("http"),
   })
   .strict();
@@ -98,7 +103,7 @@ export const envConfigSchema = z
     base_files: z.array(z.string().trim().min(1)).default([".env"]),
     output_mode: z.enum(ENV_OUTPUT_MODES).default("file"),
     target: z.string().trim().min(1).default(".env.local"),
-    vars: z.record(z.string().min(1), z.string()).default({}),
+    vars: z.record(envVarNameSchema, z.string()).default({}),
     protect_main_db: z.boolean().default(true),
   })
   .strict();

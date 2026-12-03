@@ -1,5 +1,29 @@
+import { spawn } from "node:child_process";
+import os from "node:os";
 import { Command } from "commander";
 import pkg from "../../package.json" with { type: "json" };
+import {
+  ENV_SHELL_FORMATS,
+  type EnvShellFormat,
+  formatEnvForShell,
+} from "../config/env-renderer.js";
+import {
+  prepareExecContext,
+  runDown,
+  runEnv,
+  runInit,
+  runStatus,
+  runUp,
+} from "../core/orchestrator.js";
+import type { WorktreeInfo } from "../core/worktree.js";
+import {
+  CliError,
+  classifyCliError,
+  createErrorEnvelope,
+  createSuccessEnvelope,
+  formatJsonEnvelope,
+  type JsonWorkspaceInfo,
+} from "./output.js";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -50,10 +74,90 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   },
 ] as const;
 
+export const UNIMPLEMENTED_SUBCOMMANDS = ["proxy", "gc", "doctor"] as const;
+
 export interface CreateProgramOptions {
   stdout?: (message: string) => void;
   stderr?: (message: string) => void;
   onExitCode?: (code: number) => void;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  stateDir?: string;
+}
+
+function toWorkspaceInfo(worktree: WorktreeInfo | null, slug?: string): JsonWorkspaceInfo | null {
+  if (!worktree) {
+    return null;
+  }
+  return {
+    workspace_id: worktree.workspaceId,
+    slug: slug ?? worktree.baseSlug,
+    path: worktree.path,
+    is_primary: worktree.isPrimary,
+    branch: worktree.branch ?? worktree.shortHead ?? undefined,
+  };
+}
+
+function isEnvShellFormat(value: string): value is EnvShellFormat {
+  return (ENV_SHELL_FORMATS as readonly string[]).includes(value);
+}
+
+function signalExitCode(signal: NodeJS.Signals | null): number {
+  if (!signal) {
+    return EXIT_ERROR;
+  }
+  const num = os.constants.signals[signal];
+  return typeof num === "number" ? 128 + num : EXIT_ERROR;
+}
+
+function spawnInheritedCommand(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  writeStderr: (message: string) => void,
+): Promise<number> {
+  return new Promise((resolve) => {
+    const child = spawn(command, [...args], {
+      cwd,
+      env,
+      stdio: "inherit",
+    });
+
+    const forwardSigint = (): void => {
+      if (!child.killed) {
+        child.kill("SIGINT");
+      }
+    };
+    const forwardSigterm = (): void => {
+      if (!child.killed) {
+        child.kill("SIGTERM");
+      }
+    };
+
+    process.on("SIGINT", forwardSigint);
+    process.on("SIGTERM", forwardSigterm);
+
+    const cleanupSignals = (): void => {
+      process.off("SIGINT", forwardSigint);
+      process.off("SIGTERM", forwardSigterm);
+    };
+
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      cleanupSignals();
+      writeStderr(`wtlane exec: failed to spawn "${command}": ${error.message}\n`);
+      resolve(error.code === "ENOENT" ? 127 : EXIT_ERROR);
+    });
+
+    child.once("close", (code, signal) => {
+      cleanupSignals();
+      if (code !== null) {
+        resolve(code);
+      } else {
+        resolve(signalExitCode(signal));
+      }
+    });
+  });
 }
 
 export function createProgram(options: CreateProgramOptions = {}): Command {
@@ -64,6 +168,38 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     ((code: number) => {
       process.exitCode = code;
     });
+  const baseCwd = options.cwd ?? process.cwd();
+  const baseEnv = options.env ?? process.env;
+  const registryOpts = {
+    env: baseEnv,
+    ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+  };
+
+  const emitWarnings = (warnings: readonly string[]): void => {
+    for (const warning of warnings) {
+      writeStderr(`${warning}\n`);
+    }
+  };
+
+  const handleCommandError = (
+    commandName: string,
+    asJson: boolean,
+    error: unknown,
+    workspace: JsonWorkspaceInfo | null = null,
+  ): void => {
+    const classified = classifyCliError(error);
+    if (asJson) {
+      const envelope = createErrorEnvelope(commandName, workspace, {
+        code: classified.code,
+        message: classified.message,
+        ...(classified.details !== undefined ? { details: classified.details } : {}),
+      });
+      writeStdout(formatJsonEnvelope(envelope));
+    } else {
+      writeStderr(`wtlane ${commandName}: ${classified.message}\n`);
+    }
+    setExitCode(classified.exitCode);
+  };
 
   const program = new Command();
 
@@ -73,24 +209,371 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Declarative runtime resource, port, database & Docker Compose isolation orchestrator for parallel git worktrees",
     )
     .version(pkg.version, "-V, --version", "Output the current wtlane version")
+    .enablePositionalOptions()
     .configureOutput({
       writeOut: writeStdout,
       writeErr: writeStderr,
     });
 
-  for (const sub of CLI_SUBCOMMANDS) {
-    const cmd = program.command(sub.name).description(sub.description);
+  const getSubcommandDescription = (name: string): string =>
+    CLI_SUBCOMMANDS.find((sub) => sub.name === name)?.description ?? "";
 
-    if (sub.name === "exec") {
-      cmd.allowUnknownOption().allowExcessArguments();
-    }
+  // 1. init
+  program
+    .command("init")
+    .description(getSubcommandDescription("init"))
+    .option("--with-wt", "Output Worktrunk (.config/wt.toml) hook snippet")
+    .option("--force", "Overwrite an existing wtlane.toml")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { withWt?: boolean; force?: boolean; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const result = await runInit({
+          cwd: baseCwd,
+          force: Boolean(cmdOpts.force),
+          withWt: Boolean(cmdOpts.withWt),
+        });
 
-    cmd.action(() => {
-      writeStderr(
-        `wtlane ${sub.name}: not implemented yet (scaffolded in M0; implementation lands in upcoming milestones).\n`,
-      );
-      setExitCode(EXIT_NOT_IMPLEMENTED);
+        if (asJson) {
+          const envelope = createSuccessEnvelope("init", null, {
+            config_path: result.configPath,
+            overwritten: result.overwritten,
+            detected: {
+              project_name: result.detected.projectName,
+              has_package_json: result.detected.hasPackageJson,
+              has_env_example: result.detected.hasEnvExample,
+              compose_file: result.detected.composeFile,
+              services: result.detected.detectedServices,
+            },
+            gitignore_suggestions: result.gitignoreSuggestions,
+            wt_hooks: result.wtHooksSnippet,
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else {
+          const verb = result.overwritten ? "Overwrote" : "Created";
+          writeStdout(`${verb} ${result.configPath} (project: ${result.detected.projectName})\n`);
+          writeStdout(
+            `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
+          );
+          if (result.wtHooksSnippet) {
+            writeStdout(`\nWorktrunk (.config/wt.toml) hooks:\n${result.wtHooksSnippet}\n`);
+          }
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("init", asJson, error);
+      }
     });
+
+  // 2. up
+  program
+    .command("up")
+    .description(getSubcommandDescription("up"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option(
+      "--unsafe-allow-primary-state",
+      "Allow writing env even if linked worktree points to primary database state",
+    )
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: { worktree?: string; unsafeAllowPrimaryState?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runUp({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            registry: registryOpts,
+            env: baseEnv,
+            unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+          });
+
+          emitWarnings(result.warnings);
+          const workspace = toWorkspaceInfo(result.worktree, result.slug);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "up",
+              workspace,
+              {
+                slot: result.slot,
+                reused_slot: result.reusedSlot,
+                ports: result.ports,
+                routes: result.routes,
+                output_mode: result.delivery.outputMode,
+                env_file: result.delivery.targetPath,
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            writeStdout(
+              `Workspace "${result.slug}" is up (slot ${result.slot}, ${result.worktree.path})\n`,
+            );
+            const portEntries = Object.entries(result.ports);
+            if (portEntries.length > 0) {
+              writeStdout(`  Ports: ${portEntries.map(([k, v]) => `${k}=${v}`).join(", ")}\n`);
+            }
+            const routeEntries = Object.entries(result.routes);
+            if (routeEntries.length > 0) {
+              writeStdout(
+                `  Routes: ${routeEntries.map(([k, r]) => `${k}=${r.url}`).join(", ")}\n`,
+              );
+            }
+            if (result.delivery.targetPath) {
+              writeStdout(`  Env (${result.delivery.outputMode}): ${result.delivery.targetPath}\n`);
+            } else {
+              writeStdout("  Env (none): in-memory only\n");
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("up", asJson, error);
+        }
+      },
+    );
+
+  // 3. down
+  program
+    .command("down")
+    .description(getSubcommandDescription("down"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { worktree?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const result = await runDown({
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          registry: registryOpts,
+          env: baseEnv,
+        });
+
+        emitWarnings(result.warnings);
+        const workspace = toWorkspaceInfo(result.worktree);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope(
+            "down",
+            workspace,
+            {
+              removed: result.removed,
+              released_slot: result.releasedSlot,
+              released_ports: result.releasedPorts,
+              env_cleaned: result.cleanup.cleaned,
+              env_file: result.cleanup.targetPath,
+              output_mode: result.cleanup.outputMode,
+            },
+            result.warnings,
+          );
+          writeStdout(formatJsonEnvelope(envelope));
+        } else if (result.removed) {
+          writeStdout(
+            `Workspace "${result.worktree.baseSlug}" torn down (released slot ${result.releasedSlot})\n`,
+          );
+          if (result.cleanup.cleaned && result.cleanup.targetPath) {
+            writeStdout(
+              `  Cleaned env (${result.cleanup.outputMode}): ${result.cleanup.targetPath}\n`,
+            );
+          }
+        } else {
+          writeStdout(
+            `Workspace "${result.worktree.baseSlug}" is not registered (nothing to remove)\n`,
+          );
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("down", asJson, error);
+      }
+    });
+
+  // 4. status
+  program
+    .command("status")
+    .description(getSubcommandDescription("status"))
+    .option("--all", "List registered worktrees across all repositories on this machine")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { all?: boolean; worktree?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const result = await runStatus({
+          all: Boolean(cmdOpts.all),
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          registry: registryOpts,
+          env: baseEnv,
+        });
+
+        const currentEntry = result.workspaces.find((w) => w.is_current);
+        const workspace = toWorkspaceInfo(result.currentWorktree, currentEntry?.slug);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("status", workspace, {
+            scope: result.scope,
+            workspaces: result.workspaces,
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else if (result.workspaces.length === 0) {
+          writeStdout(
+            result.scope === "all"
+              ? "No workspaces registered.\n"
+              : 'No workspaces registered for this repository. Run "wtlane up" to initialize one.\n',
+          );
+        } else {
+          for (const ws of result.workspaces) {
+            const marker = ws.is_current ? "*" : " ";
+            const portSummary = Object.entries(ws.ports)
+              .map(([k, v]) => `${k}:${v}`)
+              .join(", ");
+            const routeSummary = Object.entries(ws.routes)
+              .map(([k, r]) => `${k}=${r.url}`)
+              .join(", ");
+            writeStdout(`${marker} ${ws.slug} [${ws.health}] slot=${ws.slot} ${ws.path}\n`);
+            if (portSummary) {
+              writeStdout(`    ports:  ${portSummary}\n`);
+            }
+            if (routeSummary) {
+              writeStdout(`    routes: ${routeSummary}\n`);
+            }
+          }
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("status", asJson, error);
+      }
+    });
+
+  // 5. env
+  program
+    .command("env")
+    .description(getSubcommandDescription("env"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--shell <format>", "Output format: bash, zsh, fish, dotenv, json", "bash")
+    .option(
+      "--unsafe-allow-primary-state",
+      "Allow emitting env even if linked worktree points to primary database state",
+    )
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: {
+        worktree?: string;
+        shell?: string;
+        unsafeAllowPrimaryState?: boolean;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const shellFormat = cmdOpts.shell ?? "bash";
+          if (!isEnvShellFormat(shellFormat)) {
+            throw new CliError(
+              "INVALID_ARGUMENT",
+              `Invalid --shell format "${shellFormat}". Expected one of: ${ENV_SHELL_FORMATS.join(", ")}`,
+            );
+          }
+
+          const result = await runEnv({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            registry: registryOpts,
+            env: baseEnv,
+            unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+          });
+
+          emitWarnings(result.warnings);
+          const workspace = toWorkspaceInfo(result.worktree, result.slug);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "env",
+              workspace,
+              {
+                format: shellFormat,
+                registered: result.registered,
+                slot: result.slot,
+                ports: result.ports,
+                env: result.rendered.mergedVars,
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            writeStdout(formatEnvForShell(result.rendered.mergedVars, shellFormat));
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("env", asJson, error);
+        }
+      },
+    );
+
+  // 6. exec
+  program
+    .command("exec")
+    .description(getSubcommandDescription("exec"))
+    .passThroughOptions()
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--no-auto-up", "Fail if the worktree has not been initialized with wtlane up")
+    .option(
+      "--unsafe-allow-primary-state",
+      "Allow executing even if linked worktree points to primary database state",
+    )
+    .argument("[cmd...]", "Command and arguments to execute (use `-- <cmd...>` to pass flags)")
+    .action(
+      async (
+        cmdArgs: string[],
+        cmdOpts: {
+          worktree?: string;
+          autoUp?: boolean;
+          unsafeAllowPrimaryState?: boolean;
+        },
+      ) => {
+        try {
+          if (!cmdArgs || cmdArgs.length === 0) {
+            throw new CliError(
+              "INVALID_ARGUMENT",
+              "Missing command to execute. Usage: wtlane exec [options] -- <cmd...>",
+            );
+          }
+
+          const prepared = await prepareExecContext({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            registry: registryOpts,
+            env: baseEnv,
+            autoUp: cmdOpts.autoUp !== false,
+            unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+          });
+
+          emitWarnings(prepared.warnings);
+
+          const [command, ...args] = cmdArgs;
+          if (!command) {
+            throw new CliError("INVALID_ARGUMENT", "Missing command to execute.");
+          }
+
+          const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
+
+          const childExitCode = await spawnInheritedCommand(
+            command,
+            args,
+            execCwd,
+            prepared.childEnv,
+            writeStderr,
+          );
+          setExitCode(childExitCode);
+        } catch (error) {
+          handleCommandError("exec", false, error);
+        }
+      },
+    );
+
+  // 7-9. Unimplemented M2/M3/M4 commands (retain M0 skeleton + EXIT_NOT_IMPLEMENTED = 2)
+  for (const name of UNIMPLEMENTED_SUBCOMMANDS) {
+    const def = CLI_SUBCOMMANDS.find((sub) => sub.name === name);
+    program
+      .command(name)
+      .description(def?.description ?? "")
+      .action(() => {
+        writeStderr(
+          `wtlane ${name}: not implemented yet (scaffolded in M0; implementation lands in upcoming milestones).\n`,
+        );
+        setExitCode(EXIT_NOT_IMPLEMENTED);
+      });
   }
 
   return program;

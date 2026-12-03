@@ -10,6 +10,7 @@ import {
   createProgram,
   EXIT_ERROR,
   EXIT_NOT_IMPLEMENTED,
+  UNIMPLEMENTED_SUBCOMMANDS,
 } from "../../src/cli/program.js";
 
 function runCliBinary(
@@ -45,7 +46,7 @@ describe("wtlane CLI skeleton", () => {
       format: ["esm"],
       target: "node22",
       platform: "node",
-      noExternal: ["commander"],
+      noExternal: ["commander", "smol-toml", "zod"],
       outExtension: () => ({ js: ".mjs" }),
       config: false,
       clean: false,
@@ -85,13 +86,15 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it.each(CLI_SUBCOMMANDS.map((s) => s.name))(
-    "supports %s --help and exits with EXIT_NOT_IMPLEMENTED when invoked",
-    async (subcommand) => {
-      const helpRes = await runCliBinary(cliBundlePath, [subcommand, "--help"]);
-      expect(helpRes.code).toBe(0);
-      expect(helpRes.stdout).toContain(`Usage: wtlane ${subcommand}`);
+  it.each(CLI_SUBCOMMANDS.map((s) => s.name))("supports %s --help", async (subcommand) => {
+    const helpRes = await runCliBinary(cliBundlePath, [subcommand, "--help"]);
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.stdout).toContain(`Usage: wtlane ${subcommand}`);
+  });
 
+  it.each(UNIMPLEMENTED_SUBCOMMANDS)(
+    "exits with EXIT_NOT_IMPLEMENTED when unimplemented subcommand %s is invoked",
+    async (subcommand) => {
       let stderr = "";
       let exitCode: number | undefined;
       const program = createProgram({
@@ -109,9 +112,9 @@ describe("wtlane CLI skeleton", () => {
   );
 
   it("returns exit code 2 from the spawned CLI binary on an unimplemented subcommand", async () => {
-    const res = await runCliBinary(cliBundlePath, ["status"]);
+    const res = await runCliBinary(cliBundlePath, ["proxy"]);
     expect(res.code).toBe(EXIT_NOT_IMPLEMENTED);
-    expect(res.stderr).toContain("wtlane status: not implemented yet");
+    expect(res.stderr).toContain("wtlane proxy: not implemented yet");
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {

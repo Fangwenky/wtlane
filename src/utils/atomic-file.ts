@@ -6,9 +6,41 @@ export interface AtomicWriteOptions {
   mode?: number;
 }
 
+const IGNORED_DIR_FSYNC_CODES = new Set([
+  "EINVAL",
+  "EBADF",
+  "EPERM",
+  "EISDIR",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "EACCES",
+]);
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+async function fsyncDirectoryBestEffort(dirPath: string): Promise<void> {
+  let dirHandle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    dirHandle = await open(dirPath, "r");
+    await dirHandle.sync();
+  } catch (error) {
+    if (isErrnoException(error) && error.code && IGNORED_DIR_FSYNC_CODES.has(error.code)) {
+      return;
+    }
+    throw error;
+  } finally {
+    if (dirHandle) {
+      await dirHandle.close().catch(() => {});
+    }
+  }
+}
+
 /**
  * Atomically writes data to `filePath` by writing to a unique sibling temporary
- * file, flushing it to disk via fsync, and renaming it over the target path.
+ * file, flushing it to disk via fsync, renaming it over the target path, and
+ * performing a best-effort fsync on the parent directory.
  */
 export async function writeFileAtomic(
   filePath: string,
@@ -41,4 +73,6 @@ export async function writeFileAtomic(
     await unlink(tmpPath).catch(() => {});
     throw error;
   }
+
+  await fsyncDirectoryBestEffort(dir);
 }

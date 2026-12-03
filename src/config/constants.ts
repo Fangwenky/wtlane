@@ -26,3 +26,9 @@ export type ProxyMode = (typeof PROXY_MODES)[number];
 
 export const ENV_OUTPUT_MODES = ["file", "managed-block", "none"] as const;
 export type EnvOutputMode = (typeof ENV_OUTPUT_MODES)[number];
+
+/**
+ * Strict POSIX-safe environment variable identifier pattern used across
+ * configuration validation, dotenv parsing/serialization, and shell export.
+ */
+export const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;

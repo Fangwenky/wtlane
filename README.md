@@ -6,11 +6,13 @@ Declarative runtime resource, port, database & Docker Compose isolation orchestr
 
 Running multiple git worktrees (or parallel coding agents) on the same machine quickly runs into port collisions, shared local databases, conflicting `.env` files, and tangled Docker Compose stacks. `wtlane` provides a single declarative `wtlane.toml` contract and a lightweight, zero-native-addon Node.js CLI to isolate every worktree cleanly.
 
-## Core Capabilities (Roadmap & M0 Foundation)
+## Core Capabilities
 
 - **Declarative Configuration (`wtlane.toml`)**: Strictly validated `version = 1` TOML schema covering project metadata, deterministic port pools & slots, `.env` generation rules, state drivers, proxy mode, and HTTP/WS routes.
-- **State Drivers**: Schema and contracts for `postgres`, `sqlite`, `redis`, and `docker-compose`, enforcing the `wtlane_` safety prefix for managed databases, key namespaces, and Docker Compose project names.
-- **Local Reverse Proxy**: Supports `mode = "auto" | "portless" | "builtin" | "off"` (default `"auto"` — integrates with `portless` when available, falling back to a built-in proxy on port `1355`).
+- **Git Worktree Detection & DNS-Safe Slugs**: Resolves primary vs. linked worktrees via `git worktree list --porcelain` with `realpath` normalization, computes stable SHA-256 `workspace_id` values, and generates collision-free DNS-safe slugs (`<= 40` chars) with deterministic hash disambiguation.
+- **Cross-Repo Deterministic Port Slot Allocator**: Maps each worktree to a deterministic port slot under `registry.lock`, avoids collisions across all active repositories, probes `127.0.0.1` with live TCP listeners, and keeps ports drift-free across repeated `wtlane up` runs.
+- **Env Template Renderer & 3 Delivery Modes**: Loads primary `env.base_files`, renders `{{worktree.*}}`, `{{ports.*}}`, `{{routes.*}}`, and `${VAR}` references without dumping host `process.env`, and delivers via `file` (atomic `.env.wtlane`), `managed-block` (idempotent `# >>> wtlane managed` / `# <<< wtlane managed` preserving user lines), or `none` (in-memory only).
+- **Primary Database & Compose Safety Fuse**: Blocks linked worktrees from accidentally targeting the primary worktree's PostgreSQL (`host`/`port`/`database`/`search_path`), Redis (`host`/`port`/`db`), SQLite (canonical/symlink-resolved path), or Docker Compose (`COMPOSE_PROJECT_NAME`) before writing env files or spawning commands. Override explicitly with `--unsafe-allow-primary-state`.
 - **Crash-Safe XDG State Registry**:
   - State directory resolution order: `$WTLANE_STATE_DIR` → `$XDG_STATE_HOME/wtlane` → `~/.local/state/wtlane`.
   - Cross-process file locking (`registry.lock`) with atomic lock publication, serialized stale-lock reaping, and atomic `registry.json` writes.
@@ -25,7 +27,7 @@ version = 1
 name = "acme-app"
 
 [ports]
-pool = [14000, 19999]
+pool = [40000, 59999]
 slot_size = 10
 
 [ports.services]
@@ -36,58 +38,57 @@ minio = 2
 [env]
 base_files = [".env"]
 output_mode = "file"
-target = ".env.local"
+target = ".env.wtlane"
 protect_main_db = true
 
-[state.db]
-driver = "postgres"
-mode = "database"
-admin_url_env = "WTLANE_PG_ADMIN_URL"
-url_env = "DATABASE_URL"
-prefix = "wtlane_"
-
-[state.cache]
-driver = "redis"
-mode = "db-index"
-url_env = "REDIS_URL"
-
-[state.infra]
-driver = "docker-compose"
-compose_files = ["docker-compose.yml"]
-project_name_prefix = "wtlane_acme_"
-override_file = ".wtlane/docker-compose.override.yml"
-profiles = ["dev"]
-
-[state.infra.volumes]
-strategy = "project_scoped"
-external_policy = "warn"
-down_volumes = false
-
-[state.infra.services.minio]
-ports = [{ container = 9000, port_ref = "minio", bind_host = "127.0.0.1" }]
+[env.vars]
+PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+APP_URL = "{{routes.web.url}}"
+COMPOSE_PROJECT_NAME = "wtlane_acme_{{worktree.slug}}"
 
 [proxy]
 mode = "auto"
 port = 1355
 
 [routes.web]
-subdomain = "{slug}"
+subdomain = "{{worktree.slug}}"
 port_ref = "web"
 
 [routes.api]
-subdomain = "api-{slug}"
+subdomain = "api-{{worktree.slug}}"
 port_ref = "api"
 path = "/api"
 ```
 
 ## CLI Commands
 
+### Available (M1)
+
 ```sh
-wtlane --version
-wtlane --help
+# Scan project and generate a wtlane.toml draft (optionally print Worktrunk hooks)
+wtlane init [--with-wt] [--force] [--json]
+
+# Provision deterministic ports, routes, and isolated env for the current or target worktree
+wtlane up [--worktree <path>] [--unsafe-allow-primary-state] [--json]
+
+# Release the worktree's port slot and clean up managed env output
+wtlane down [--worktree <path>] [--json]
+
+# Show active/orphaned workspaces, ports, and route previews for this repo (or --all)
+wtlane status [--all] [--worktree <path>] [--json]
+
+# Emit isolated environment variables (bash, zsh, fish, dotenv, json)
+eval "$(wtlane env)"
+wtlane env [--worktree <path>] [--shell bash|zsh|fish|dotenv|json] [--unsafe-allow-primary-state] [--json]
+
+# Run a command with isolated environment variables injected in-memory
+wtlane exec [--worktree <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>
 ```
 
-Planned subcommands registered in the CLI skeleton: `init`, `up`, `down`, `status`, `env`, `exec`, `proxy`, `gc`, `doctor`.
+### Upcoming Milestones
+
+Subcommands registered in the CLI skeleton (returning exit code `2` until implemented): `proxy`, `gc`, `doctor`.
 
 ## Local Development
 
@@ -99,6 +100,7 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
+./dist/cli.js --version
 ./dist/cli.js --help
 ```
 
