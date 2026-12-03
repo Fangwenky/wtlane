@@ -59,6 +59,7 @@ export {
   type PrimaryFuseViolation,
   type PrimaryFuseViolationKind,
   safeDecodeURIComponent,
+  sanitizeDiagnosticText,
   sanitizeUrlCredentials,
 } from "./primary-fuse.js";
 export {

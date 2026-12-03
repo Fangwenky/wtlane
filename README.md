@@ -11,7 +11,11 @@ Running multiple git worktrees (or parallel coding agents) on the same machine q
 - **Declarative Configuration (`wtlane.toml`)**: Strictly validated `version = 1` TOML schema covering project metadata, deterministic port pools & slots, `.env` generation rules, state drivers, proxy mode, and HTTP/WS routes.
 - **Git Worktree Detection & DNS-Safe Slugs**: Resolves primary vs. linked worktrees via `git worktree list --porcelain` with `realpath` normalization, computes stable SHA-256 `workspace_id` values, and generates collision-free DNS-safe slugs (`<= 40` chars) with deterministic hash disambiguation.
 - **Cross-Repo Deterministic Port Slot Allocator**: Maps each worktree to a deterministic port slot under `registry.lock`, avoids collisions across all active repositories, probes `127.0.0.1` with live TCP listeners, and keeps ports drift-free across repeated `wtlane up` runs.
-- **Env Template Renderer & 3 Delivery Modes**: Loads primary `env.base_files`, renders `{{worktree.*}}`, `{{ports.*}}`, `{{routes.*}}`, and `${VAR}` references without dumping host `process.env`, and delivers via `file` (atomic `.env.wtlane`), `managed-block` (idempotent `# >>> wtlane managed` / `# <<< wtlane managed` preserving user lines), or `none` (in-memory only).
+- **Env Template Renderer & 3 Delivery Modes**: Loads primary `env.base_files`, renders `{{worktree.*}}`, `{{ports.*}}`, `{{routes.*}}`, `{{state.*}}`, and `${VAR}` references without dumping host `process.env`, and delivers via `file` (atomic `.env.wtlane`), `managed-block` (idempotent `# >>> wtlane managed` / `# <<< wtlane managed` preserving user lines), or `none` (in-memory only).
+- **Native Zero-Native-Addon State Drivers**:
+  - **PostgreSQL (`pg`, pure JS)**: Isolates per-worktree databases (`template` strategy: `wtlane_<proj>_<slug>_<hash4>`, `<= 63` bytes) or schemas (`schema` strategy with URL-encoded `options=-csearch_path%3D<schema>` preserving existing query params). Handles template-in-use (`55006`) without killing connections unless `--force-terminate` / `terminate_template_connections = true` is set, uses `DROP DATABASE ... WITH (FORCE)` on PG >= 13 (with 3-step `REVOKE`/`pg_terminate_backend`/`DROP` + 200/500/1000ms backoff fallback on PG < 13), and enforces double guardrails on all drops.
+  - **SQLite (`node:sqlite` + `sqlite3` CLI fallback)**: Performs WAL-safe online backups (`VACUUM INTO` -> `.backup` -> safe static fallback refusing non-empty `-wal`), enforces strict worktree containment against path traversal & symlink escapes, and cleans up `-wal`/`-shm` sidecars on teardown.
+  - **Redis (pure JS RESP2 TCP/TLS)**: Allocates cross-repo exclusive logical DB indices (`db_range`, default `[1, 15]`, reserving DB 0 for primary) under `registry.lock`, tears down strictly via `SELECT <db>` + `FLUSHDB` (never `FLUSHALL`), and hints `wtlane gc` when slots are exhausted.
 - **Primary Database & Compose Safety Fuse**: Blocks linked worktrees from accidentally targeting the primary worktree's PostgreSQL (`host`/`port`/`database`/`search_path`), Redis (`host`/`port`/`db`), SQLite (canonical/symlink-resolved path), or Docker Compose (`COMPOSE_PROJECT_NAME`) before writing env files or spawning commands. Override explicitly with `--unsafe-allow-primary-state`.
 - **Crash-Safe XDG State Registry**:
   - State directory resolution order: `$WTLANE_STATE_DIR` → `$XDG_STATE_HOME/wtlane` → `~/.local/state/wtlane`.
@@ -63,19 +67,19 @@ path = "/api"
 
 ## CLI Commands
 
-### Available (M1)
+### Available (M1 + M2)
 
 ```sh
 # Scan project and generate a wtlane.toml draft (optionally print Worktrunk hooks)
 wtlane init [--with-wt] [--force] [--json]
 
-# Provision deterministic ports, routes, and isolated env for the current or target worktree
-wtlane up [--worktree <path>] [--unsafe-allow-primary-state] [--json]
+# Provision deterministic ports, isolated PG/SQLite/Redis state, routes, and env
+wtlane up [--worktree <path>] [--reset-state] [--force-terminate] [--unsafe-allow-primary-state] [--json]
 
-# Release the worktree's port slot and clean up managed env output
-wtlane down [--worktree <path>] [--json]
+# Tear down isolated state resources, release ports, and clean up managed env output
+wtlane down [--worktree <path>] [--keep-state] [--json]
 
-# Show active/orphaned workspaces, ports, and route previews for this repo (or --all)
+# Show active/orphaned workspaces, ports, sanitized state resources, and route previews
 wtlane status [--all] [--worktree <path>] [--json]
 
 # Emit isolated environment variables (bash, zsh, fish, dotenv, json)

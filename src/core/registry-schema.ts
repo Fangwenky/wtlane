@@ -221,19 +221,27 @@ const safeHostSchema = z
 
 export const resourceMetadataSchema = z
   .object({
-    driver: z.enum(STATE_DRIVERS),
-    name: z.string().min(1),
+    driver: z.enum(STATE_DRIVERS).optional(),
+    kind: z.enum(STATE_DRIVERS).optional(),
+    name: z.string().min(1).optional(),
     mode: z.string().min(1).optional(),
+    strategy: z.string().min(1).optional(),
+    database: z.string().min(1).optional(),
+    schema: z.string().min(1).optional(),
     host: safeHostSchema.optional(),
     port: portSchema.optional(),
+    db: z.number().int().min(0).max(15).optional(),
     db_index: z.number().int().min(0).max(15).optional(),
     path: z.string().min(1).optional(),
     project_name: z.string().min(1).optional(),
     /** Target environment variable name (never the secret value). */
     env_key: z.string().min(1).optional(),
-    created_at: isoDateTimeSchema,
+    created_at: isoDateTimeSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((val) => Boolean(val.driver ?? val.kind), {
+    error: 'Resource metadata must specify either "kind" or "driver"',
+  });
 
 export const routeRegistryEntrySchema = z
   .object({

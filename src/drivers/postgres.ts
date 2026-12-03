@@ -1,0 +1,1054 @@
+import { createHash } from "node:crypto";
+import type { Client as PgClient } from "pg";
+import { WTLANE_DB_PREFIX } from "../config/constants.js";
+import type { PostgresStateConfig } from "../config/schema.js";
+import { safeDecodeURIComponent } from "../core/primary-fuse.js";
+import type { ResourceMetadata } from "../core/registry-schema.js";
+import { DriverError, formatSanitizedError } from "./errors.js";
+import type {
+  DriverContext,
+  DriverHealthStatus,
+  DriverProvisionResult,
+  PostgresResourceMeta,
+  StateDriver,
+} from "./types.js";
+
+export const PG_MAX_IDENTIFIER_BYTES = 63;
+export const PG_FORCE_DROP_MIN_VERSION = 130000;
+export const PG_DROP_RETRY_BACKOFF_MS: readonly number[] = [200, 500, 1000] as const;
+
+const PG_ERROR_OBJECT_IN_USE = "55006";
+const PG_ERROR_INVALID_CATALOG_NAME = "3D000";
+const PG_ERROR_SYNTAX = "42601";
+const PG_ERROR_FEATURE_NOT_SUPPORTED = "0A000";
+
+export const PROTECTED_PG_DATABASES = new Set(["postgres", "template0", "template1"]);
+export const PROTECTED_PG_SCHEMAS = new Set([
+  "public",
+  "pg_catalog",
+  "information_schema",
+  "pg_toast",
+]);
+
+const MANAGED_PG_IDENT_PATTERN = /^wtlane_[a-z0-9_]*$/;
+
+export interface PgQueryResult {
+  readonly rows: readonly Record<string, unknown>[];
+  readonly rowCount?: number | null;
+}
+
+export interface PostgresClientLike {
+  connect(): Promise<void>;
+  query(text: string, values?: readonly unknown[]): Promise<PgQueryResult>;
+  end(): Promise<void>;
+}
+
+export type PostgresClientFactory = (connectionString: string) => PostgresClientLike;
+export type SleepFn = (ms: number) => Promise<void>;
+
+export interface PostgresDriverOptions {
+  readonly clientFactory?: PostgresClientFactory;
+  readonly sleep?: SleepFn;
+}
+
+interface PgErrorShape {
+  readonly code?: unknown;
+  readonly message?: unknown;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function defaultClientFactory(connectionString: string): PostgresClientLike {
+  let client: PgClient | null = null;
+  return {
+    connect: async () => {
+      const pgModule = await import("pg");
+      const ClientCtor = pgModule.default?.Client ?? pgModule.Client;
+      client = new ClientCtor({
+        connectionString,
+        connectionTimeoutMillis: 10_000,
+        query_timeout: 30_000,
+      });
+      await client.connect();
+    },
+    query: async (text: string, values?: readonly unknown[]) => {
+      if (!client) {
+        throw new Error("PostgreSQL client is not connected");
+      }
+      const res = await client.query(text, values ? [...values] : undefined);
+      return { rows: res.rows as Record<string, unknown>[], rowCount: res.rowCount };
+    },
+    end: async () => {
+      if (client) {
+        const active = client;
+        client = null;
+        await active.end();
+      }
+    },
+  };
+}
+
+function getPgErrorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as PgErrorShape).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+export function resolvePostgresStrategy(config: PostgresStateConfig): "template" | "schema" {
+  if (config.strategy === "schema" || config.mode === "schema") {
+    return "schema";
+  }
+  return "template";
+}
+
+function sanitizeIdentSegment(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Safely quotes a PostgreSQL SQL identifier after rejecting NUL bytes, control
+ * characters, empty strings, and values exceeding PostgreSQL's 63-byte
+ * `NAMEDATALEN - 1` limit.
+ */
+export function quotePgIdentifier(identifier: string, label = "identifier"): string {
+  if (identifier.length === 0) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `PostgreSQL ${label} must not be empty`,
+    );
+  }
+  if (hasControlCharacters(identifier)) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `PostgreSQL ${label} contains forbidden control or NUL characters`,
+    );
+  }
+  if (Buffer.byteLength(identifier, "utf8") > PG_MAX_IDENTIFIER_BYTES) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `PostgreSQL ${label} "${identifier}" exceeds ${PG_MAX_IDENTIFIER_BYTES} bytes`,
+    );
+  }
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Generates a deterministic PostgreSQL database or schema identifier matching
+ * `wtlane_<proj>_<slug>_<hash4>` (only `[a-z0-9_]`, `<= 63` bytes, starting with
+ * both `wtlane_` and the configured `prefix`).
+ */
+export function buildPostgresIsolatedName(params: {
+  readonly prefix: string;
+  readonly projectName: string;
+  readonly slug: string;
+  readonly workspaceId: string;
+  readonly stateName: string;
+}): string {
+  const configuredPrefix = params.prefix.toLowerCase();
+  if (!MANAGED_PG_IDENT_PATTERN.test(configuredPrefix)) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `Invalid PostgreSQL prefix "${params.prefix}": must start with "${WTLANE_DB_PREFIX}" and contain only [a-z0-9_]`,
+    );
+  }
+
+  const basePrefix = configuredPrefix.endsWith("_") ? configuredPrefix : `${configuredPrefix}_`;
+  const hash4 = createHash("sha256")
+    .update(`${params.workspaceId}\0${params.stateName}`)
+    .digest("hex")
+    .slice(0, 4);
+  const suffix = `_${hash4}`;
+
+  const budget = PG_MAX_IDENTIFIER_BYTES - basePrefix.length - suffix.length;
+  if (budget < 4) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `PostgreSQL prefix "${params.prefix}" is too long (${params.prefix.length} chars); maximum prefix length is ${PG_MAX_IDENTIFIER_BYTES - 9}`,
+    );
+  }
+
+  const projPart = sanitizeIdentSegment(params.projectName) || "app";
+  const slugPart = sanitizeIdentSegment(params.slug) || "wt";
+
+  const includeProj = basePrefix === WTLANE_DB_PREFIX || !basePrefix.includes(`_${projPart}_`);
+
+  let middle: string;
+  if (includeProj) {
+    const maxProjLen = Math.max(1, Math.min(16, Math.floor(budget / 3)));
+    const trimmedProj = projPart.slice(0, maxProjLen).replace(/_+$/g, "") || "app";
+    const remainingForSlug = budget - trimmedProj.length - 1;
+    if (remainingForSlug >= 2) {
+      const trimmedSlug = slugPart.slice(0, remainingForSlug).replace(/_+$/g, "") || "wt";
+      middle = `${trimmedProj}_${trimmedSlug}`;
+    } else {
+      middle = `${trimmedProj}${slugPart}`.slice(0, budget).replace(/_+$/g, "");
+    }
+  } else {
+    middle = slugPart.slice(0, budget).replace(/_+$/g, "") || "wt";
+  }
+
+  const normalizedMiddle = middle.replace(/_+/g, "_").replace(/^_+|_+$/g, "") || "wt";
+  const candidate = `${basePrefix}${normalizedMiddle}${suffix}`;
+
+  if (
+    !MANAGED_PG_IDENT_PATTERN.test(candidate) ||
+    !candidate.startsWith(configuredPrefix) ||
+    Buffer.byteLength(candidate, "utf8") > PG_MAX_IDENTIFIER_BYTES
+  ) {
+    throw new DriverError(
+      "PG_IDENTIFIER_INVALID",
+      "postgres",
+      `Failed to generate a valid PostgreSQL identifier within ${PG_MAX_IDENTIFIER_BYTES} bytes`,
+    );
+  }
+
+  return candidate;
+}
+
+/**
+ * Enforces double guardrails before any destructive PostgreSQL DROP operation:
+ * 1. Target must start with `wtlane_` (and configured prefix) and match `[a-z0-9_]` <= 63 bytes.
+ * 2. Target must exactly match the persisted `registryMeta` database/schema.
+ * 3. Target must never be a system database/schema or the configured template database.
+ */
+export function assertPgTeardownAllowed(params: {
+  readonly strategy: "template" | "schema";
+  readonly target: string;
+  readonly registryMeta: ResourceMetadata | undefined;
+  readonly config?: PostgresStateConfig;
+  readonly templateDb?: string;
+  readonly stateName?: string;
+}): void {
+  const { strategy, target, registryMeta, config, templateDb, stateName } = params;
+  const label = strategy === "schema" ? "schema" : "database";
+
+  if (!target?.startsWith(WTLANE_DB_PREFIX)) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "postgres",
+      `Refusing to drop PostgreSQL ${label} "${target}": target must start with "${WTLANE_DB_PREFIX}"`,
+      { stateName },
+    );
+  }
+
+  if (
+    !MANAGED_PG_IDENT_PATTERN.test(target) ||
+    Buffer.byteLength(target, "utf8") > PG_MAX_IDENTIFIER_BYTES
+  ) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "postgres",
+      `Refusing to drop PostgreSQL ${label} "${target}": invalid identifier format`,
+      { stateName },
+    );
+  }
+
+  if (config?.prefix && !target.startsWith(config.prefix)) {
+    throw new DriverError(
+      "DRIVER_GUARDRAIL_BLOCKED",
+      "postgres",
+      `Refusing to drop PostgreSQL ${label} "${target}": does not match configured prefix "${config.prefix}"`,
+      { stateName },
+    );
+  }
+
+  if (strategy === "template") {
+    if (PROTECTED_PG_DATABASES.has(target.toLowerCase())) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "postgres",
+        `Refusing to drop protected PostgreSQL system database "${target}"`,
+        { stateName },
+      );
+    }
+    if (templateDb && target === templateDb) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "postgres",
+        `Refusing to drop PostgreSQL template database "${target}"`,
+        { stateName },
+      );
+    }
+    const registeredDb = registryMeta?.database;
+    if (!registeredDb || target !== registeredDb) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "postgres",
+        `Refusing to drop PostgreSQL database "${target}": does not match registered metadata (${registeredDb ?? "<unregistered>"})`,
+        { stateName },
+      );
+    }
+  } else {
+    if (PROTECTED_PG_SCHEMAS.has(target.toLowerCase())) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "postgres",
+        `Refusing to drop protected PostgreSQL system schema "${target}"`,
+        { stateName },
+      );
+    }
+    const registeredSchema = registryMeta?.schema;
+    if (!registeredSchema || target !== registeredSchema) {
+      throw new DriverError(
+        "DRIVER_GUARDRAIL_BLOCKED",
+        "postgres",
+        `Refusing to drop PostgreSQL schema "${target}": does not match registered metadata (${registeredSchema ?? "<unregistered>"})`,
+        { stateName },
+      );
+    }
+  }
+}
+
+function lookupEnvValue(key: string | undefined, ctx: DriverContext): string | undefined {
+  if (!key) {
+    return undefined;
+  }
+  const fromBase = ctx.baseVars[key]?.trim();
+  if (fromBase && fromBase.length > 0) {
+    return fromBase;
+  }
+  const fromHost = ctx.hostEnv[key]?.trim();
+  if (fromHost && fromHost.length > 0) {
+    return fromHost;
+  }
+  return undefined;
+}
+
+function parsePostgresUrl(raw: string, envVarName: string, stateName: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new DriverError(
+      "PG_URL_INVALID",
+      "postgres",
+      `Invalid PostgreSQL connection URL in ${envVarName} for state "${stateName}"`,
+      { stateName },
+    );
+  }
+  if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+    throw new DriverError(
+      "PG_URL_INVALID",
+      "postgres",
+      `Expected postgres:// or postgresql:// URL in ${envVarName} for state "${stateName}" (got ${parsed.protocol})`,
+      { stateName },
+    );
+  }
+  return parsed;
+}
+
+function extractDatabaseFromUrl(url: URL): string | undefined {
+  const rawDb = safeDecodeURIComponent(url.pathname.replace(/^\/+/, "")).trim();
+  return rawDb.length > 0 ? rawDb : undefined;
+}
+
+function stripBrackets(hostname: string): string {
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return hostname.slice(1, -1);
+  }
+  return hostname;
+}
+
+function applyHostAndPort(url: URL, host?: string, port?: number): void {
+  if (host) {
+    url.hostname = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  }
+  if (port !== undefined) {
+    url.port = String(port);
+  }
+}
+
+function resolvePostgresConnectionInfo(
+  stateName: string,
+  config: PostgresStateConfig | undefined,
+  meta: ResourceMetadata | undefined,
+  ctx: DriverContext,
+): {
+  readonly connectBaseUrl: URL;
+  readonly templateBaseUrl: URL;
+  readonly adminUrl: URL | undefined;
+  readonly appUrl: URL | undefined;
+  readonly host: string;
+  readonly port: number;
+} {
+  const adminEnvKey = config?.admin_url_env ?? "WTLANE_PG_ADMIN_URL";
+  const appEnvKey = config?.url_env ?? "DATABASE_URL";
+
+  const adminRaw = lookupEnvValue(adminEnvKey, ctx);
+  const appRaw = lookupEnvValue(appEnvKey, ctx);
+
+  const adminUrl = adminRaw ? parsePostgresUrl(adminRaw, adminEnvKey, stateName) : undefined;
+  const appUrl = appRaw ? parsePostgresUrl(appRaw, appEnvKey, stateName) : undefined;
+
+  const connectBase = adminUrl ?? appUrl;
+  const templateBase = appUrl ?? adminUrl;
+
+  if (!connectBase || !templateBase) {
+    throw new DriverError(
+      "PG_URL_MISSING",
+      "postgres",
+      `Missing PostgreSQL connection URL for state "${stateName}": set ${adminEnvKey} or ${appEnvKey} in your base .env or shell environment`,
+      { stateName },
+    );
+  }
+
+  const effectiveConnect = new URL(connectBase.toString());
+  const effectiveTemplate = new URL(templateBase.toString());
+
+  const hostOverride = config?.host ?? meta?.host;
+  const portOverride = config?.port ?? meta?.port;
+  applyHostAndPort(effectiveConnect, hostOverride, portOverride);
+  applyHostAndPort(effectiveTemplate, hostOverride, portOverride);
+
+  const host = stripBrackets(effectiveTemplate.hostname) || "127.0.0.1";
+  const parsedPort = effectiveTemplate.port ? Number.parseInt(effectiveTemplate.port, 10) : 5432;
+  const port = Number.isNaN(parsedPort) ? 5432 : parsedPort;
+
+  return {
+    connectBaseUrl: effectiveConnect,
+    templateBaseUrl: effectiveTemplate,
+    adminUrl,
+    appUrl,
+    host,
+    port,
+  };
+}
+
+function resolveTemplateDatabase(
+  config: PostgresStateConfig | undefined,
+  appUrl: URL | undefined,
+): string {
+  const configured = config?.template ?? config?.template_db;
+  if (configured) {
+    return configured;
+  }
+  const fromApp = appUrl ? extractDatabaseFromUrl(appUrl) : undefined;
+  if (fromApp) {
+    return fromApp;
+  }
+  return "template1";
+}
+
+function resolveMaintenanceDatabase(
+  config: PostgresStateConfig | undefined,
+  adminUrl: URL | undefined,
+  templateDb: string,
+  targetDb: string,
+): string {
+  if (config?.maintenance_db) {
+    return config.maintenance_db;
+  }
+  const adminDb = adminUrl ? extractDatabaseFromUrl(adminUrl) : undefined;
+  if (adminDb && adminDb !== templateDb && adminDb !== targetDb) {
+    return adminDb;
+  }
+  if (templateDb !== "postgres" && targetDb !== "postgres") {
+    return "postgres";
+  }
+  return "template1";
+}
+
+function withDatabasePathname(baseUrl: URL, database: string): string {
+  const cloned = new URL(baseUrl.toString());
+  cloned.pathname = `/${encodeURIComponent(database)}`;
+  return cloned.toString();
+}
+
+/**
+ * Strips any existing `search_path` option from a PostgreSQL `options` string
+ * while preserving unrelated options (e.g. `-cstatement_timeout=5000`).
+ */
+function stripExistingSearchPathOption(rawOptions: string): string {
+  return rawOptions
+    .replace(/(?:^|\s)(?:-c\s*|--?)search_path\s*=\s*(?:'[^']*'|"[^"]*"|\S+)/gi, "")
+    .trim();
+}
+
+/**
+ * Builds the isolated PostgreSQL connection URL for `{{state.<name>.url}}`:
+ * - `template` strategy replaces the database pathname while preserving auth & query params.
+ * - `schema` strategy preserves existing query params (e.g. `sslmode=require`, `connect_timeout=5`)
+ *   and sets URL-encoded `options=-csearch_path%3D<schema>`.
+ */
+export function buildPostgresConnectionUrl(params: {
+  readonly baseUrl: URL;
+  readonly strategy: "template" | "schema";
+  readonly database: string;
+  readonly schema?: string;
+}): string {
+  const url = new URL(params.baseUrl.toString());
+  url.pathname = `/${encodeURIComponent(params.database)}`;
+
+  if (params.strategy === "schema" && params.schema) {
+    // Remove stale `schema` / `currentSchema` query params (case-insensitive)
+    // so Prisma / pg / primary-fuse consistently see the isolated schema.
+    for (const key of Array.from(url.searchParams.keys())) {
+      const lower = key.toLowerCase();
+      if (lower === "schema" || lower === "currentschema") {
+        url.searchParams.delete(key);
+      }
+    }
+
+    // Preserve any existing options flags other than search_path.
+    let existingOptions = "";
+    for (const key of Array.from(url.searchParams.keys())) {
+      if (key.toLowerCase() === "options") {
+        existingOptions = url.searchParams.get(key) ?? "";
+        url.searchParams.delete(key);
+      }
+    }
+    const remainingOptions = stripExistingSearchPathOption(existingOptions);
+    const searchPathFlag = `-csearch_path=${params.schema}`;
+    const combinedOptions =
+      remainingOptions.length > 0 ? `${remainingOptions} ${searchPathFlag}` : searchPathFlag;
+    url.searchParams.set("options", combinedOptions);
+  }
+
+  return url.toString();
+}
+
+function buildTemplateVars(
+  meta: PostgresResourceMeta,
+  templateBaseUrl: URL,
+): Record<string, string> {
+  const url = buildPostgresConnectionUrl({
+    baseUrl: templateBaseUrl,
+    strategy: meta.strategy,
+    database: meta.database,
+    schema: meta.schema,
+  });
+
+  return {
+    url,
+    database: meta.database,
+    schema: meta.schema ?? "public",
+    host: meta.host,
+    port: String(meta.port),
+  };
+}
+
+export class PostgresDriver implements StateDriver<PostgresStateConfig, PostgresResourceMeta> {
+  readonly kind = "postgres" as const;
+  private readonly clientFactory: PostgresClientFactory;
+  private readonly sleep: SleepFn;
+
+  constructor(options: PostgresDriverOptions = {}) {
+    this.clientFactory = options.clientFactory ?? defaultClientFactory;
+    this.sleep = options.sleep ?? defaultSleep;
+  }
+
+  validateConfig(name: string, config: PostgresStateConfig): void {
+    if (
+      !config.prefix.startsWith(WTLANE_DB_PREFIX) ||
+      !MANAGED_PG_IDENT_PATTERN.test(config.prefix)
+    ) {
+      throw new DriverError(
+        "DRIVER_CONFIG_INVALID",
+        "postgres",
+        `State "${name}" has invalid PostgreSQL prefix "${config.prefix}": must start with "${WTLANE_DB_PREFIX}" and contain only [a-z0-9_]`,
+        { stateName: name },
+      );
+    }
+    if (config.prefix.length > PG_MAX_IDENTIFIER_BYTES - 9) {
+      throw new DriverError(
+        "DRIVER_CONFIG_INVALID",
+        "postgres",
+        `State "${name}" PostgreSQL prefix "${config.prefix}" is too long (max ${PG_MAX_IDENTIFIER_BYTES - 9} chars)`,
+        { stateName: name },
+      );
+    }
+    const templateDb = config.template ?? config.template_db;
+    if (templateDb !== undefined) {
+      quotePgIdentifier(templateDb, "template database");
+    }
+    if (config.maintenance_db !== undefined) {
+      quotePgIdentifier(config.maintenance_db, "maintenance database");
+    }
+  }
+
+  private async withClient<T>(
+    connectionString: string,
+    stateName: string,
+    fn: (client: PostgresClientLike) => Promise<T>,
+  ): Promise<T> {
+    const client = this.clientFactory(connectionString);
+    try {
+      await client.connect();
+      return await fn(client);
+    } catch (error) {
+      if (error instanceof DriverError) {
+        throw error;
+      }
+      throw new DriverError(
+        "PG_OPERATION_FAILED",
+        "postgres",
+        `PostgreSQL operation failed for state "${stateName}": ${formatSanitizedError(error)}`,
+        { stateName, cause: error },
+      );
+    } finally {
+      try {
+        await client.end();
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+  }
+
+  async provision(
+    name: string,
+    config: PostgresStateConfig,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
+    this.validateConfig(name, config);
+
+    const strategy = resolvePostgresStrategy(config);
+    const conn = resolvePostgresConnectionInfo(name, config, ctx.existingMeta, ctx);
+
+    if (strategy === "schema") {
+      return this.provisionSchema(name, config, conn, ctx);
+    }
+    return this.provisionTemplateDatabase(name, config, conn, ctx);
+  }
+
+  private async provisionTemplateDatabase(
+    name: string,
+    config: PostgresStateConfig,
+    conn: ReturnType<typeof resolvePostgresConnectionInfo>,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
+    const existingDb = ctx.existingMeta?.database;
+    const targetDb =
+      existingDb?.startsWith(config.prefix) && MANAGED_PG_IDENT_PATTERN.test(existingDb)
+        ? existingDb
+        : buildPostgresIsolatedName({
+            prefix: config.prefix,
+            projectName: ctx.projectName,
+            slug: ctx.slug,
+            workspaceId: ctx.workspaceId,
+            stateName: name,
+          });
+
+    const templateDb = resolveTemplateDatabase(config, conn.appUrl);
+    if (targetDb === templateDb || PROTECTED_PG_DATABASES.has(targetDb.toLowerCase())) {
+      throw new DriverError(
+        "PG_IDENTIFIER_INVALID",
+        "postgres",
+        `Isolated PostgreSQL database name "${targetDb}" collides with template or system database`,
+        { stateName: name },
+      );
+    }
+
+    const maintenanceDb = resolveMaintenanceDatabase(config, conn.adminUrl, templateDb, targetDb);
+    const maintenanceUrl = withDatabasePathname(conn.connectBaseUrl, maintenanceDb);
+
+    const created = await this.withClient(maintenanceUrl, name, async (client) => {
+      const existsRes = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [
+        targetDb,
+      ]);
+      if ((existsRes.rowCount ?? existsRes.rows.length) > 0) {
+        return false;
+      }
+
+      const createSql = `CREATE DATABASE ${quotePgIdentifier(targetDb, "database")} WITH TEMPLATE ${quotePgIdentifier(templateDb, "template database")}`;
+
+      try {
+        await client.query(createSql);
+        return true;
+      } catch (error) {
+        if (getPgErrorCode(error) !== PG_ERROR_OBJECT_IN_USE) {
+          throw error;
+        }
+
+        const allowTerminate =
+          config.terminate_template_connections === true || ctx.forceTerminate === true;
+
+        if (!allowTerminate) {
+          throw new DriverError(
+            "PG_TEMPLATE_IN_USE",
+            "postgres",
+            `PostgreSQL template database "${templateDb}" has active connections (error 55006) while provisioning state "${name}". ` +
+              "wtlane will not terminate template connections by default. " +
+              'Use a dedicated template database (`template = "..."`), close active sessions on the template DB, ' +
+              "set `terminate_template_connections = true` in wtlane.toml, or re-run with `--force-terminate`.",
+            {
+              stateName: name,
+              details: { pg_code: PG_ERROR_OBJECT_IN_USE, template_db: templateDb },
+            },
+          );
+        }
+
+        // Explicitly authorized to terminate connections on the template database and retry.
+        for (let attempt = 0; attempt <= PG_DROP_RETRY_BACKOFF_MS.length; attempt += 1) {
+          await client.query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            [templateDb],
+          );
+          try {
+            await client.query(createSql);
+            return true;
+          } catch (retryError) {
+            if (
+              getPgErrorCode(retryError) === PG_ERROR_OBJECT_IN_USE &&
+              attempt < PG_DROP_RETRY_BACKOFF_MS.length
+            ) {
+              const delayMs = PG_DROP_RETRY_BACKOFF_MS[attempt] ?? 200;
+              await this.sleep(delayMs);
+              continue;
+            }
+            throw retryError;
+          }
+        }
+        return true;
+      }
+    });
+
+    const meta: PostgresResourceMeta = {
+      kind: "postgres",
+      strategy: "template",
+      database: targetDb,
+      host: conn.host,
+      port: conn.port,
+    };
+
+    return {
+      meta,
+      templateVars: buildTemplateVars(meta, conn.templateBaseUrl),
+      created,
+    };
+  }
+
+  private async provisionSchema(
+    name: string,
+    config: PostgresStateConfig,
+    conn: ReturnType<typeof resolvePostgresConnectionInfo>,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
+    const database =
+      extractDatabaseFromUrl(conn.templateBaseUrl) ?? extractDatabaseFromUrl(conn.connectBaseUrl);
+    if (!database) {
+      throw new DriverError(
+        "PG_URL_INVALID",
+        "postgres",
+        `PostgreSQL URL for state "${name}" (schema strategy) must include a target database name in the URL path`,
+        { stateName: name },
+      );
+    }
+
+    const existingSchema = ctx.existingMeta?.schema;
+    const targetSchema =
+      existingSchema?.startsWith(config.prefix) && MANAGED_PG_IDENT_PATTERN.test(existingSchema)
+        ? existingSchema
+        : buildPostgresIsolatedName({
+            prefix: config.prefix,
+            projectName: ctx.projectName,
+            slug: ctx.slug,
+            workspaceId: ctx.workspaceId,
+            stateName: name,
+          });
+
+    const dbConnUrl = withDatabasePathname(conn.connectBaseUrl, database);
+
+    const created = await this.withClient(dbConnUrl, name, async (client) => {
+      const existsRes = await client.query(
+        "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+        [targetSchema],
+      );
+      const alreadyExists = (existsRes.rowCount ?? existsRes.rows.length) > 0;
+      await client.query(
+        `CREATE SCHEMA IF NOT EXISTS ${quotePgIdentifier(targetSchema, "schema")}`,
+      );
+      return !alreadyExists;
+    });
+
+    const meta: PostgresResourceMeta = {
+      kind: "postgres",
+      strategy: "schema",
+      database,
+      schema: targetSchema,
+      host: conn.host,
+      port: conn.port,
+    };
+
+    return {
+      meta,
+      templateVars: buildTemplateVars(meta, conn.templateBaseUrl),
+      created,
+    };
+  }
+
+  async teardown(
+    name: string,
+    config: PostgresStateConfig | undefined,
+    meta: PostgresResourceMeta,
+    ctx: DriverContext,
+  ): Promise<void> {
+    const strategy: "template" | "schema" =
+      meta.strategy ??
+      (config ? resolvePostgresStrategy(config) : meta.schema ? "schema" : "template");
+
+    const registryMeta =
+      ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
+
+    const appRawForGuard = lookupEnvValue(config?.url_env ?? "DATABASE_URL", ctx);
+    let appDbForGuard: string | undefined;
+    if (appRawForGuard) {
+      try {
+        appDbForGuard = extractDatabaseFromUrl(new URL(appRawForGuard));
+      } catch {
+        // Ignore malformed URL during early guardrail check; connection parsing will report it.
+      }
+    }
+    const guardTemplateDb = config?.template ?? config?.template_db ?? appDbForGuard;
+
+    if (strategy === "schema") {
+      const targetSchema = meta.schema ?? "";
+      assertPgTeardownAllowed({
+        strategy: "schema",
+        target: targetSchema,
+        registryMeta,
+        config,
+        stateName: name,
+      });
+
+      const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
+      const dbUrl = withDatabasePathname(conn.connectBaseUrl, meta.database);
+      await this.withClient(dbUrl, name, async (client) => {
+        await client.query(
+          `DROP SCHEMA IF EXISTS ${quotePgIdentifier(targetSchema, "schema")} CASCADE`,
+        );
+      });
+      return;
+    }
+
+    const targetDb = meta.database;
+    assertPgTeardownAllowed({
+      strategy: "template",
+      target: targetDb,
+      registryMeta,
+      config,
+      templateDb: guardTemplateDb,
+      stateName: name,
+    });
+
+    const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
+    const templateDb = resolveTemplateDatabase(config, conn.appUrl);
+    const maintenanceDb = resolveMaintenanceDatabase(config, conn.adminUrl, templateDb, targetDb);
+    const maintenanceUrl = withDatabasePathname(conn.connectBaseUrl, maintenanceDb);
+
+    await this.withClient(maintenanceUrl, name, async (client) => {
+      const versionRes = await client.query("SHOW server_version_num");
+      const rawVersion = versionRes.rows[0]?.server_version_num;
+      const versionNum =
+        typeof rawVersion === "number"
+          ? rawVersion
+          : typeof rawVersion === "string"
+            ? Number.parseInt(rawVersion, 10)
+            : 0;
+
+      const quotedDb = quotePgIdentifier(targetDb, "database");
+
+      if (!Number.isNaN(versionNum) && versionNum >= PG_FORCE_DROP_MIN_VERSION) {
+        try {
+          await client.query(`DROP DATABASE IF EXISTS ${quotedDb} WITH (FORCE)`);
+          return;
+        } catch (error) {
+          const code = getPgErrorCode(error);
+          if (code !== PG_ERROR_SYNTAX && code !== PG_ERROR_FEATURE_NOT_SUPPORTED) {
+            throw new DriverError(
+              "PG_DROP_FAILED",
+              "postgres",
+              `Failed to drop PostgreSQL database "${targetDb}" with FORCE: ${formatSanitizedError(error)}`,
+              { stateName: name, cause: error },
+            );
+          }
+          // Fall through to PG < 13 three-step drop when WITH (FORCE) is not supported.
+        }
+      }
+
+      await this.dropDatabaseLegacyThreeStep(client, targetDb, quotedDb, name);
+    });
+  }
+
+  private async dropDatabaseLegacyThreeStep(
+    client: PostgresClientLike,
+    targetDb: string,
+    quotedDb: string,
+    stateName: string,
+  ): Promise<void> {
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt <= PG_DROP_RETRY_BACKOFF_MS.length; attempt += 1) {
+      try {
+        await client.query(`REVOKE CONNECT ON DATABASE ${quotedDb} FROM PUBLIC`);
+      } catch (error) {
+        // Ignore if database already does not exist.
+        if (getPgErrorCode(error) !== PG_ERROR_INVALID_CATALOG_NAME) {
+          throw error;
+        }
+      }
+
+      await client.query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+        [targetDb],
+      );
+
+      try {
+        await client.query(`DROP DATABASE IF EXISTS ${quotedDb}`);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (
+          getPgErrorCode(error) === PG_ERROR_OBJECT_IN_USE &&
+          attempt < PG_DROP_RETRY_BACKOFF_MS.length
+        ) {
+          const delayMs = PG_DROP_RETRY_BACKOFF_MS[attempt] ?? 200;
+          await this.sleep(delayMs);
+          continue;
+        }
+        throw new DriverError(
+          "PG_DROP_FAILED",
+          "postgres",
+          `Failed to drop PostgreSQL database "${targetDb}" after terminating connections: ${formatSanitizedError(error)}`,
+          { stateName, cause: error },
+        );
+      }
+    }
+
+    throw new DriverError(
+      "PG_DROP_FAILED",
+      "postgres",
+      `Failed to drop PostgreSQL database "${targetDb}" after retries: ${formatSanitizedError(lastError)}`,
+      { stateName, cause: lastError },
+    );
+  }
+
+  async reset(
+    name: string,
+    config: PostgresStateConfig,
+    meta: PostgresResourceMeta,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
+    await this.teardown(name, config, meta, ctx);
+    return this.provision(name, config, {
+      ...ctx,
+      existingMeta: meta,
+    });
+  }
+
+  async healthcheck(
+    name: string,
+    config: PostgresStateConfig | undefined,
+    meta: PostgresResourceMeta,
+    ctx: DriverContext,
+  ): Promise<DriverHealthStatus> {
+    try {
+      const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
+      const dbUrl = withDatabasePathname(conn.connectBaseUrl, meta.database);
+      return await this.withClient(dbUrl, name, async (client) => {
+        await client.query("SELECT 1");
+        if (meta.strategy === "schema" && meta.schema) {
+          const res = await client.query(
+            "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+            [meta.schema],
+          );
+          if ((res.rowCount ?? res.rows.length) === 0) {
+            return {
+              healthy: false,
+              message: `PostgreSQL schema "${meta.schema}" does not exist in "${meta.database}"`,
+            };
+          }
+        }
+        return { healthy: true };
+      });
+    } catch (error) {
+      return {
+        healthy: false,
+        message: formatSanitizedError(error),
+      };
+    }
+  }
+
+  async resolveTemplateVars(
+    name: string,
+    config: PostgresStateConfig,
+    meta: PostgresResourceMeta | undefined,
+    ctx: DriverContext,
+  ): Promise<Record<string, string>> {
+    this.validateConfig(name, config);
+    const strategy = resolvePostgresStrategy(config);
+    const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
+
+    if (meta) {
+      return buildTemplateVars(
+        {
+          kind: "postgres",
+          strategy: meta.strategy ?? strategy,
+          database: meta.database,
+          ...(meta.schema ? { schema: meta.schema } : {}),
+          host: meta.host ?? conn.host,
+          port: meta.port ?? conn.port,
+        },
+        conn.templateBaseUrl,
+      );
+    }
+
+    const generatedName = buildPostgresIsolatedName({
+      prefix: config.prefix,
+      projectName: ctx.projectName,
+      slug: ctx.slug,
+      workspaceId: ctx.workspaceId,
+      stateName: name,
+    });
+
+    if (strategy === "schema") {
+      const database =
+        extractDatabaseFromUrl(conn.templateBaseUrl) ??
+        extractDatabaseFromUrl(conn.connectBaseUrl) ??
+        "postgres";
+      return buildTemplateVars(
+        {
+          kind: "postgres",
+          strategy: "schema",
+          database,
+          schema: generatedName,
+          host: conn.host,
+          port: conn.port,
+        },
+        conn.templateBaseUrl,
+      );
+    }
+
+    return buildTemplateVars(
+      {
+        kind: "postgres",
+        strategy: "template",
+        database: generatedName,
+        host: conn.host,
+        port: conn.port,
+      },
+      conn.templateBaseUrl,
+    );
+  }
+}

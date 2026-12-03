@@ -1,0 +1,107 @@
+import type { StateDriverKind } from "../config/constants.js";
+import type { StateDriverConfig } from "../config/schema.js";
+import type { Registry, ResourceMetadata } from "../core/registry-schema.js";
+
+export interface PostgresResourceMeta extends ResourceMetadata {
+  readonly kind: "postgres";
+  readonly strategy: "template" | "schema";
+  readonly database: string;
+  readonly schema?: string;
+  readonly host: string;
+  readonly port: number;
+}
+
+export interface SqliteResourceMeta extends ResourceMetadata {
+  readonly kind: "sqlite";
+  readonly strategy: "copy" | "empty";
+  readonly path: string;
+}
+
+export interface RedisResourceMeta extends ResourceMetadata {
+  readonly kind: "redis";
+  readonly strategy: "db_index";
+  readonly host: string;
+  readonly port: number;
+  readonly db: number;
+}
+
+export interface DriverContext {
+  readonly projectName: string;
+  readonly workspaceId: string;
+  readonly slug: string;
+  readonly slot: number;
+  readonly worktreePath: string;
+  readonly primaryWorktreePath: string;
+  readonly repoCommonDir: string;
+  readonly isPrimary: boolean;
+  /** Base environment variables loaded from primary worktree `env.base_files`. */
+  readonly baseVars: Readonly<Record<string, string>>;
+  /** Host process environment (never dumped directly to `.env` or `registry.json`). */
+  readonly hostEnv: NodeJS.ProcessEnv;
+  /** Registry snapshot (protected by `registry.lock` during `up` / `down`). */
+  readonly registry: Registry;
+  /** Existing metadata registered in `registry.json` for this state entry, if any. */
+  readonly existingMeta?: ResourceMetadata;
+  /** Pre-reserved metadata (e.g. Redis db_index reserved before provisioning). */
+  readonly reservedMeta?: ResourceMetadata;
+  /** Allows terminating active connections on a PG template DB on error 55006. */
+  readonly forceTerminate?: boolean;
+}
+
+export interface DriverProvisionResult<TMeta extends ResourceMetadata = ResourceMetadata> {
+  /** Safe metadata persisted in `registry.json` (never contains passwords/credentials). */
+  readonly meta: TMeta;
+  /** In-memory template variables for `{{state.<name>.*}}` (never persisted to `registry.json`). */
+  readonly templateVars: Record<string, string>;
+  /** Whether a brand-new external state resource was created in this call (for rollback). */
+  readonly created: boolean;
+  /** Optional sanitized diagnostic warnings. */
+  readonly warnings?: readonly string[];
+}
+
+export interface DriverHealthStatus {
+  readonly healthy: boolean;
+  readonly message?: string;
+}
+
+export interface StateDriver<
+  TConfig extends StateDriverConfig = StateDriverConfig,
+  TMeta extends ResourceMetadata = ResourceMetadata,
+> {
+  readonly kind: StateDriverKind;
+  validateConfig(name: string, config: TConfig): void;
+  provision(
+    name: string,
+    config: TConfig,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<TMeta>>;
+  reset(
+    name: string,
+    config: TConfig,
+    meta: TMeta,
+    ctx: DriverContext,
+  ): Promise<DriverProvisionResult<TMeta>>;
+  teardown(
+    name: string,
+    config: TConfig | undefined,
+    meta: TMeta,
+    ctx: DriverContext,
+  ): Promise<void>;
+  healthcheck(
+    name: string,
+    config: TConfig | undefined,
+    meta: TMeta,
+    ctx: DriverContext,
+  ): Promise<DriverHealthStatus>;
+  /**
+   * Resolves in-memory `{{state.<name>.*}}` template variables from registered
+   * metadata (or deterministic preview when unregistered) without modifying
+   * external state.
+   */
+  resolveTemplateVars(
+    name: string,
+    config: TConfig,
+    meta: TMeta | undefined,
+    ctx: DriverContext,
+  ): Promise<Record<string, string>>;
+}
