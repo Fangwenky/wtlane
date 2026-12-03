@@ -1,4 +1,3 @@
-import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import pkg from "../../package.json" with { type: "json" };
 import { classifyCliError } from "../cli/output.js";
@@ -24,15 +23,20 @@ export const JSONRPC_METHOD_NOT_FOUND = -32601;
 export const JSONRPC_INVALID_PARAMS = -32602;
 export const JSONRPC_INTERNAL_ERROR = -32603;
 
+/** Maximum allowed size (in UTF-8 bytes) for a single newline-delimited JSON-RPC frame. */
+export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
+
 export const REDACTED_PLACEHOLDER = "[REDACTED]" as const;
 
 /**
- * Matches sensitive environment variable key names across UPPER_SNAKE_CASE and
- * camelCase boundaries while leaving non-secret variables (such as `PORT`,
- * `APP_URL`, `API_URL`, `REDIS_HOST`, `COMPOSE_PROJECT_NAME`) intact.
+ * Matches sensitive environment variable key names across UPPER_SNAKE_CASE,
+ * concatenated prefixes (`PGPASSWORD`, `DBPASSWORD`, `CLIENTSECRET`, `APPTOKEN`,
+ * `PGPASS`), and camelCase boundaries while avoiding false positives on benign
+ * identifiers such as `COMPASS`, `BYPASS`, `PASSPORT`, `AUTHOR`, `TOKENIZER`,
+ * `DATABASE_URL`, `PORT`, and `APP_URL`.
  */
 export const SENSITIVE_KEY_PATTERN =
-  /(?:^|_)(?:PASS(?:WORD|WD|PHRASE)?|SECRET|SECRETS|TOKEN|TOKENS|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY|MASTER_?KEY|ENCRYPTION_?KEY|SESSION_?KEY|CLIENT_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|CREDENTIALS|COOKIE_?SECRET|JWT_?SECRET|HMAC_?KEY|WEBHOOK_?SECRET|CERT(?:IFICATE)?_?KEY)(?:$|_)/i;
+  /(?:(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|SECRETS|TOKEN|TOKENS|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY|MASTER_?KEY|ENCRYPTION_?KEY|SESSION_?KEY|CLIENT_?KEY|CREDENTIAL|CREDENTIALS|HMAC_?KEY|CERT(?:IFICATE)?_?KEY)(?:$|_)|(?:^|_)(?:(?:PG|DB|REDIS|MYSQL|MONGO|SMTP|MAIL|FTP|SSH|ADMIN|USER|APP|ROOT|CLIENT)PASS|PASS)(?:$|_)|(?:^|_)AUTH(?:ORIZATION)?(?:$|_))/i;
 
 const SENSITIVE_QUERY_KEYS = new Set([
   "password",
@@ -44,12 +48,18 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "api_key",
   "apikey",
   "access_token",
+  "x-amz-signature",
+  "signature",
+  "sig",
 ]);
 
 const URI_WITH_SCHEME_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi;
 const CREDENTIAL_URI_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
 const SENSITIVE_QUERY_PARAM_PATTERN =
-  /[?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=[^&#\s]+/i;
+  /[?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=[^&#\s]+/i;
+const SENSITIVE_QUERY_PARAM_REPLACE_PATTERN =
+  /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=)[^&#\s"'`]+/gi;
+const KV_PASSWORD_PATTERN = /(^|[\s;])(password|passwd|pwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;]+)/gi;
 const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
 const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
 const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
@@ -139,23 +149,28 @@ export function redactUriCredentials(rawUri: string): string {
   } catch {
     return rawUri
       .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***:***@")
-      .replace(
-        /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=)[^&#\s"'`]+/gi,
-        "$1***",
-      );
+      .replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
   }
 }
 
 /**
  * Strictly redacts a single environment variable value for MCP responses:
+ * - Any non-empty value under a sensitive key name -> `"[REDACTED]"` (no URI exemption)
  * - PEM private keys, HTTP Basic/Bearer credentials, and known API token prefixes -> `"[REDACTED]"`
- * - Credential-bearing URIs & sensitive query params -> `scheme://***:***@host/...`
- * - Opaque values under sensitive key names -> `"[REDACTED]"`
+ * - Credential-bearing URIs & sensitive query params (`password`, `token`, `x-amz-signature`, `signature`, `sig`, etc.) -> `scheme://***:***@host/...` / `param=***`
+ * - libpq / ODBC key-value connection string passwords (`password=...`, `passwd=...`, `pwd=...`) -> `password=***`
  */
 export function redactEnvValue(
   key: string,
   value: string,
 ): { readonly value: string; readonly redacted: boolean } {
+  if (isSensitiveEnvKey(key)) {
+    if (value.length === 0) {
+      return { value: "", redacted: false };
+    }
+    return { value: REDACTED_PLACEHOLDER, redacted: true };
+  }
+
   if (
     PEM_PRIVATE_KEY_PATTERN.test(value) ||
     BEARER_TOKEN_PATTERN.test(value) ||
@@ -165,29 +180,20 @@ export function redactEnvValue(
     return { value: REDACTED_PLACEHOLDER, redacted: true };
   }
 
-  const hasCredentialUri = CREDENTIAL_URI_PATTERN.test(value);
-  const hasSensitiveQuery = SENSITIVE_QUERY_PARAM_PATTERN.test(value);
-  if (hasCredentialUri || hasSensitiveQuery) {
-    const scrubbed = value.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
-    const finalScrubbed = scrubbed.replace(
-      /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=)[^&#\s"'`]+/gi,
-      "$1***",
-    );
-    return { value: finalScrubbed, redacted: finalScrubbed !== value };
+  let scrubbed = value;
+
+  if (CREDENTIAL_URI_PATTERN.test(scrubbed) || SENSITIVE_QUERY_PARAM_PATTERN.test(scrubbed)) {
+    scrubbed = scrubbed.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
+    scrubbed = scrubbed.replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
   }
 
-  if (isSensitiveEnvKey(key)) {
-    if (value.length === 0) {
-      return { value: "", redacted: false };
-    }
-    // If a sensitive key (e.g. `PG_DSN`) holds a URI without credentials, keep the host/db visible.
-    if (/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(value.trim())) {
-      return { value, redacted: false };
-    }
-    return { value: REDACTED_PLACEHOLDER, redacted: true };
+  KV_PASSWORD_PATTERN.lastIndex = 0;
+  if (KV_PASSWORD_PATTERN.test(scrubbed)) {
+    KV_PASSWORD_PATTERN.lastIndex = 0;
+    scrubbed = scrubbed.replace(KV_PASSWORD_PATTERN, "$1$2$3***");
   }
 
-  return { value, redacted: false };
+  return { value: scrubbed, redacted: scrubbed !== value };
 }
 
 export function redactEnvMap(vars: Readonly<Record<string, string>>): {
@@ -813,8 +819,19 @@ export class WtlaneMcpServer {
   }
 }
 
+function decodeLineBuffer(chunks: readonly Buffer[], totalBytes: number): string {
+  const combined =
+    chunks.length === 1 ? (chunks[0] ?? Buffer.alloc(0)) : Buffer.concat(chunks, totalBytes);
+  const withoutCr =
+    combined.length > 0 && combined[combined.length - 1] === 0x0d
+      ? combined.subarray(0, combined.length - 1)
+      : combined;
+  return withoutCr.toString("utf8");
+}
+
 /**
- * Starts the read-only wtlane MCP stdio server over newline-delimited JSON-RPC 2.0.
+ * Starts the read-only wtlane MCP stdio server over newline-delimited JSON-RPC 2.0
+ * with a strict `MAX_MCP_MESSAGE_BYTES` (1 MiB) per-line byte limit.
  * Strictly writes ONLY JSON-RPC frames to `output` (default `process.stdout`);
  * any diagnostics go exclusively to `stderr` (default `process.stderr`).
  */
@@ -823,12 +840,6 @@ export async function runMcpStdioServer(options: McpServerOptions = {}): Promise
   const output = options.output ?? process.stdout;
   const writeStderr = options.stderr ?? ((msg: string) => process.stderr.write(msg));
   const server = new WtlaneMcpServer(options);
-
-  const rl = readline.createInterface({
-    input,
-    crlfDelay: Number.POSITIVE_INFINITY,
-    terminal: false,
-  });
 
   // Serialize message handling so responses are emitted in strict request order
   // and uncaught errors can never terminate the stdio loop.
@@ -857,10 +868,113 @@ export async function runMcpStdioServer(options: McpServerOptions = {}): Promise
       });
   };
 
+  const enqueueOversizedError = (): void => {
+    queue = queue
+      .then(async () => {
+        const response = makeErrorResponse(
+          null,
+          JSONRPC_INVALID_REQUEST,
+          "Invalid Request: message exceeds maximum size",
+        );
+        output.write(`${JSON.stringify(response)}\n`);
+      })
+      .catch((error) => {
+        const msg = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error));
+        writeStderr(`wtlane mcp: stream write error: ${msg}\n`);
+      });
+  };
+
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let discardingOversizedLine = false;
+
   await new Promise<void>((resolve) => {
-    rl.on("line", enqueueLine);
-    rl.once("close", () => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       void queue.finally(() => resolve());
-    });
+    };
+
+    const onData = (rawChunk: Buffer | string): void => {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+      let offset = 0;
+
+      while (offset < chunk.length) {
+        const newlineIdx = chunk.indexOf(0x0a, offset);
+
+        if (discardingOversizedLine) {
+          if (newlineIdx === -1) {
+            offset = chunk.length;
+          } else {
+            discardingOversizedLine = false;
+            enqueueOversizedError();
+            offset = newlineIdx + 1;
+          }
+          continue;
+        }
+
+        if (newlineIdx === -1) {
+          const slice = chunk.subarray(offset);
+          if (lineBytes + slice.length > MAX_MCP_MESSAGE_BYTES) {
+            // Immediately drop buffered bytes to keep memory strictly bounded.
+            lineChunks = [];
+            lineBytes = 0;
+            discardingOversizedLine = true;
+          } else if (slice.length > 0) {
+            lineChunks.push(slice);
+            lineBytes += slice.length;
+          }
+          offset = chunk.length;
+        } else {
+          let segEnd = newlineIdx;
+          if (segEnd > offset && chunk[segEnd - 1] === 0x0d) {
+            segEnd -= 1;
+          }
+          const seg = chunk.subarray(offset, segEnd);
+          const totalBytes = lineBytes + seg.length;
+
+          if (totalBytes > MAX_MCP_MESSAGE_BYTES) {
+            lineChunks = [];
+            lineBytes = 0;
+            enqueueOversizedError();
+          } else {
+            if (seg.length > 0) {
+              lineChunks.push(seg);
+            }
+            const decoded = decodeLineBuffer(lineChunks, totalBytes);
+            lineChunks = [];
+            lineBytes = 0;
+            enqueueLine(decoded);
+          }
+          offset = newlineIdx + 1;
+        }
+      }
+    };
+
+    const onEnd = (): void => {
+      if (discardingOversizedLine) {
+        discardingOversizedLine = false;
+        enqueueOversizedError();
+      } else if (lineBytes > 0) {
+        const decoded = decodeLineBuffer(lineChunks, lineBytes);
+        lineChunks = [];
+        lineBytes = 0;
+        enqueueLine(decoded);
+      }
+      finish();
+    };
+
+    const onError = (error: Error): void => {
+      writeStderr(`wtlane mcp: input stream error: ${sanitizeDiagnosticText(error.message)}\n`);
+      finish();
+    };
+
+    input.on("data", onData);
+    input.once("end", onEnd);
+    input.once("close", finish);
+    input.once("error", onError);
   });
 }

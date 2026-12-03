@@ -37,6 +37,7 @@ import {
   type RespValue,
   resolvePostgresStrategy,
   resolveRedisDbRange,
+  sanitizeComposeHostEnv,
 } from "../drivers/index.js";
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
@@ -427,6 +428,7 @@ async function readSafeOptionalTextFile(
   | { readonly status: "ok"; readonly content: string }
   | { readonly status: "missing" }
   | { readonly status: "security_error"; readonly message: string }
+  | { readonly status: "read_error"; readonly message: string }
 > {
   let resolvedPath: string;
   try {
@@ -435,17 +437,23 @@ async function readSafeOptionalTextFile(
     if (error instanceof EnvPathSecurityError) {
       return { status: "security_error", message: sanitizeDiagnosticText(error.message) };
     }
-    throw error;
+    return {
+      status: "read_error",
+      message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+    };
   }
 
   try {
     const content = await readFile(resolvedPath, "utf8");
     return { status: "ok", content };
   } catch (error) {
-    if (isErrnoException(error) && (error.code === "ENOENT" || error.code === "EISDIR")) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
       return { status: "missing" };
     }
-    throw error;
+    return {
+      status: "read_error",
+      message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+    };
   }
 }
 
@@ -727,6 +735,13 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
       severity: "warn",
       message: `Skipped scanning package.json: ${pkgRead.message}`,
     });
+  } else if (pkgRead.status === "read_error") {
+    checks.push({
+      id: "scripts.package_json.read_error",
+      category: "scripts",
+      severity: "warn",
+      message: `Could not read package.json while scanning for hardcoded ports: ${pkgRead.message}`,
+    });
   } else if (pkgRead.status === "ok") {
     try {
       const parsed = JSON.parse(pkgRead.content) as { scripts?: unknown };
@@ -765,6 +780,13 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
       severity: "warn",
       message: `Skipped scanning Makefile: ${makeRead.message}`,
     });
+  } else if (makeRead.status === "read_error") {
+    checks.push({
+      id: "scripts.makefile.read_error",
+      category: "scripts",
+      severity: "warn",
+      message: `Could not read Makefile while scanning for hardcoded ports: ${makeRead.message}`,
+    });
   } else if (makeRead.status === "ok") {
     const lines = makeRead.content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i += 1) {
@@ -788,6 +810,13 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
       category: "scripts",
       severity: "warn",
       message: `Skipped scanning pyproject.toml: ${pyRead.message}`,
+    });
+  } else if (pyRead.status === "read_error") {
+    checks.push({
+      id: "scripts.pyproject.read_error",
+      category: "scripts",
+      severity: "warn",
+      message: `Could not read pyproject.toml while scanning for hardcoded ports: ${pyRead.message}`,
     });
   } else if (pyRead.status === "ok") {
     try {
@@ -1310,7 +1339,16 @@ async function checkSqliteDriver(params: {
       });
       return checks;
     }
-    throw error;
+    checks.push({
+      id: `drivers.${stateName}.sqlite.source`,
+      category: "drivers",
+      severity: "error",
+      message: `Unable to inspect SQLite source database "${stateConfig.source}" (${resolvedSource}): ${sanitizeDiagnosticText(
+        error instanceof Error ? error.message : String(error),
+      )}`,
+      fix_hint: `Verify filesystem permissions for "${stateConfig.source}" in the primary worktree.`,
+    });
+    return checks;
   }
 
   let walNonEmpty = false;
@@ -1369,12 +1407,13 @@ async function checkDockerDriver(params: {
   readonly dockerRunner: ComposeCommandRunner;
 }): Promise<DoctorCheck[]> {
   const { stateNames, hostEnv, dockerRunner } = params;
+  const sanitizedEnv = sanitizeComposeHostEnv(hostEnv);
   const checks: DoctorCheck[] = [];
 
   let daemonVersion = "";
   try {
     const infoRes = await dockerRunner("docker", ["info", "--format", "{{.ServerVersion}}"], {
-      env: hostEnv,
+      env: sanitizedEnv,
       timeoutMs: 8_000,
     });
     daemonVersion = infoRes.stdout.trim() || "connected";
@@ -1397,7 +1436,7 @@ async function checkDockerDriver(params: {
   }
 
   try {
-    const composeVer = await assertDockerComposeVersion(dockerRunner, hostEnv, stateNames[0]);
+    const composeVer = await assertDockerComposeVersion(dockerRunner, sanitizedEnv, stateNames[0]);
     checks.push({
       id: "drivers.docker.compose_version",
       category: "drivers",
@@ -1438,7 +1477,7 @@ async function runDriverChecks(params: {
     probeSqliteCli,
   } = params;
 
-  if (!config || Object.keys(config.state).length === 0) {
+  if (!config) {
     return [
       {
         id: "drivers.none",
@@ -1449,14 +1488,44 @@ async function runDriverChecks(params: {
     ];
   }
 
+  const checks: DoctorCheck[] = [];
   let baseVars: Record<string, string> = {};
   try {
     baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
-  } catch {
+  } catch (error) {
     baseVars = {};
+    if (error instanceof EnvPathSecurityError) {
+      checks.push({
+        id: "drivers.base_env",
+        category: "drivers",
+        severity: "error",
+        message: `Failed to load env.base_files due to path security violation: ${sanitizeDiagnosticText(error.message)}`,
+        fix_hint:
+          "Ensure all entries in [env].base_files are relative paths strictly inside the primary worktree root.",
+      });
+    } else {
+      checks.push({
+        id: "drivers.base_env",
+        category: "drivers",
+        severity: "warn",
+        message: `Could not load env.base_files while checking drivers: ${sanitizeDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+        )}`,
+        fix_hint: "Verify permissions and readability of files listed in [env].base_files.",
+      });
+    }
   }
 
-  const checks: DoctorCheck[] = [];
+  if (Object.keys(config.state).length === 0) {
+    checks.push({
+      id: "drivers.none",
+      category: "drivers",
+      severity: "pass",
+      message: "No state drivers configured in wtlane.toml.",
+    });
+    return checks;
+  }
+
   const dockerStates: string[] = [];
 
   for (const [stateName, stateConfig] of Object.entries(config.state)) {

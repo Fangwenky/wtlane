@@ -12,6 +12,7 @@ import {
   JSONRPC_INVALID_REQUEST,
   JSONRPC_METHOD_NOT_FOUND,
   JSONRPC_PARSE_ERROR,
+  MAX_MCP_MESSAGE_BYTES,
   REDACTED_PLACEHOLDER,
   redactEnvMap,
   redactUriCredentials,
@@ -205,6 +206,84 @@ describe("wtlane mcp redaction & stdio integration", () => {
     expect(redactedKeys).toContain("DATABASE_URL");
   });
 
+  it("strictly redacts concatenated sensitive keys, webhook URLs, libpq/ODBC passwords, and signed URLs without false positives", () => {
+    const { env, redactedKeys } = redactEnvMap({
+      // Concatenated sensitive keys & short PASS prefixes
+      PGPASSWORD: "pg-secret-value",
+      DBPASSWORD: "db-secret-value",
+      CLIENTSECRET: "oauth-client-secret",
+      APPTOKEN: "app-token-secret",
+      STRIPE_APIKEY: "stripe-api-key-val",
+      PGPASS: "pg-short-pass",
+      // Sensitive key with webhook URL (must NOT be exempted as a URI)
+      SLACK_WEBHOOK_SECRET: "https://hooks.slack.com/services/T00/B00/SECRET123",
+      // libpq / ODBC key-value connection string passwords
+      PG_DSN: "host=127.0.0.1 user=admin password=hunter2 dbname=app",
+      ODBC_CONN: 'Server=127.0.0.1;Uid=sa;Pwd="quoted secret";Database=app',
+      // Signed URLs (X-Amz-Signature, signature, sig)
+      S3_DOWNLOAD_URL:
+        "https://bucket.s3.amazonaws.com/file.tar.gz?X-Amz-Signature=deadbeef9876&X-Amz-Expires=60",
+      SIGNED_LINK: "https://cdn.example.com/a?sig=sigval123&signature=sigfull456&v=1",
+      // Benign non-sensitive keys (must NOT be false-positived)
+      PASSPORT: "passport-local",
+      COMPASS: "north-east",
+      BYPASS: "false",
+      AUTHOR: "Ada Lovelace",
+      TOKENIZER: "cl100k_base",
+      DATABASE_URL: "postgres://127.0.0.1:5432/wtlane_app",
+    });
+
+    expect(env.PGPASSWORD).toBe(REDACTED_PLACEHOLDER);
+    expect(env.DBPASSWORD).toBe(REDACTED_PLACEHOLDER);
+    expect(env.CLIENTSECRET).toBe(REDACTED_PLACEHOLDER);
+    expect(env.APPTOKEN).toBe(REDACTED_PLACEHOLDER);
+    expect(env.STRIPE_APIKEY).toBe(REDACTED_PLACEHOLDER);
+    expect(env.PGPASS).toBe(REDACTED_PLACEHOLDER);
+    expect(env.SLACK_WEBHOOK_SECRET).toBe(REDACTED_PLACEHOLDER);
+
+    expect(env.PG_DSN).toBe("host=127.0.0.1 user=admin password=*** dbname=app");
+    expect(env.ODBC_CONN).toBe("Server=127.0.0.1;Uid=sa;Pwd=***;Database=app");
+    expect(env.S3_DOWNLOAD_URL).toContain("X-Amz-Signature=***");
+    expect(env.SIGNED_LINK).toContain("sig=***");
+    expect(env.SIGNED_LINK).toContain("signature=***");
+
+    // Benign values preserved verbatim
+    expect(env.PASSPORT).toBe("passport-local");
+    expect(env.COMPASS).toBe("north-east");
+    expect(env.BYPASS).toBe("false");
+    expect(env.AUTHOR).toBe("Ada Lovelace");
+    expect(env.TOKENIZER).toBe("cl100k_base");
+    expect(env.DATABASE_URL).toBe("postgres://127.0.0.1:5432/wtlane_app");
+
+    const serialized = JSON.stringify(env);
+    for (const leaked of [
+      "pg-secret-value",
+      "db-secret-value",
+      "oauth-client-secret",
+      "app-token-secret",
+      "stripe-api-key-val",
+      "pg-short-pass",
+      "SECRET123",
+      "hooks.slack.com",
+      "hunter2",
+      "quoted secret",
+      "deadbeef9876",
+      "sigval123",
+      "sigfull456",
+    ]) {
+      expect(serialized).not.toContain(leaked);
+    }
+
+    expect(redactedKeys).toContain("PGPASSWORD");
+    expect(redactedKeys).toContain("SLACK_WEBHOOK_SECRET");
+    expect(redactedKeys).toContain("PG_DSN");
+    expect(redactedKeys).not.toContain("PASSPORT");
+    expect(redactedKeys).not.toContain("COMPASS");
+    expect(redactedKeys).not.toContain("AUTHOR");
+    expect(redactedKeys).not.toContain("TOKENIZER");
+    expect(redactedKeys).not.toContain("DATABASE_URL");
+  });
+
   it("handles full MCP lifecycle over stdio with strict read-only guarantees and error resilience", async () => {
     const repoDir = await makeTempDir("wtlane-mcp-repo-");
     const stateDir = await makeTempDir("wtlane-mcp-state-");
@@ -220,6 +299,13 @@ describe("wtlane mcp redaction & stdio integration", () => {
       [
         "API_KEY=top-secret-api-key",
         "DB_PASSWORD=top-secret-db-pass",
+        "PGPASSWORD=top-secret-pgpassword",
+        "SLACK_WEBHOOK_SECRET=https://hooks.slack.com/services/T00/B00/SECRET123",
+        'PG_DSN="host=127.0.0.1 user=admin password=hunter2 dbname=app"',
+        "PRESIGNED_URL=https://bucket.example.com/obj?X-Amz-Signature=deadbeef777&sig=sigabc888",
+        "PASSPORT=passport-ok",
+        "AUTHOR=Ada",
+        "TOKENIZER=bpe",
         "DATABASE_URL=postgres://user:supersecret@localhost:5432/app",
         "OPENAI_RAW=sk-1234567890abcdef1234",
         "GITHUB_RAW=ghp_1234567890abcdef1234",
@@ -345,6 +431,11 @@ port_ref = "web"
       expect(envRawText).not.toContain("supersecret");
       expect(envRawText).not.toContain("top-secret-api-key");
       expect(envRawText).not.toContain("top-secret-db-pass");
+      expect(envRawText).not.toContain("top-secret-pgpassword");
+      expect(envRawText).not.toContain("SECRET123");
+      expect(envRawText).not.toContain("hunter2");
+      expect(envRawText).not.toContain("deadbeef777");
+      expect(envRawText).not.toContain("sigabc888");
       expect(envRawText).not.toContain("sk-1234567890");
       expect(envRawText).not.toContain("ghp_1234567890");
       expect(envRawText).not.toContain("xoxb-1234567890");
@@ -358,6 +449,15 @@ port_ref = "web"
       expect(envPayload.ok).toBe(true);
       expect(envPayload.env.API_KEY).toBe(REDACTED_PLACEHOLDER);
       expect(envPayload.env.DB_PASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(envPayload.env.PGPASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(envPayload.env.SLACK_WEBHOOK_SECRET).toBe(REDACTED_PLACEHOLDER);
+      expect(envPayload.env.PG_DSN).toBe("host=127.0.0.1 user=admin password=*** dbname=app");
+      expect(envPayload.env.PRESIGNED_URL).toBe(
+        "https://bucket.example.com/obj?X-Amz-Signature=***&sig=***",
+      );
+      expect(envPayload.env.PASSPORT).toBe("passport-ok");
+      expect(envPayload.env.AUTHOR).toBe("Ada");
+      expect(envPayload.env.TOKENIZER).toBe("bpe");
       expect(envPayload.env.DATABASE_URL).toBe("postgres://***:***@localhost:5432/app");
       expect(envPayload.env.OPENAI_RAW).toBe(REDACTED_PLACEHOLDER);
       expect(envPayload.env.GITHUB_RAW).toBe(REDACTED_PLACEHOLDER);
@@ -424,6 +524,35 @@ port_ref = "web"
       client.sendJson({ jsonrpc: "2.0", id: 11, method: "ping" });
       const finalPing = await client.nextResponse();
       expect(finalPing).toEqual({ jsonrpc: "2.0", id: 11, result: {} });
+
+      // 10. Oversized (> 1 MiB) single-line frame must return -32600 without crashing the loop.
+      const oversizedPadding = "a".repeat(MAX_MCP_MESSAGE_BYTES + 256);
+      client.sendRaw(
+        `{"jsonrpc":"2.0","id":12,"method":"ping","params":{"pad":"${oversizedPadding}"}}`,
+      );
+      const oversizedErr = await client.nextResponse();
+      expect(oversizedErr).toEqual({
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: JSONRPC_INVALID_REQUEST,
+          message: "Invalid Request: message exceeds maximum size",
+        },
+      });
+
+      // Subsequent normal requests after oversized line must still succeed cleanly!
+      client.sendJson({ jsonrpc: "2.0", id: 13, method: "ping" });
+      const afterOversizedPing = await client.nextResponse();
+      expect(afterOversizedPing).toEqual({ jsonrpc: "2.0", id: 13, result: {} });
+
+      client.sendJson({ jsonrpc: "2.0", id: 14, method: "tools/list", params: {} });
+      const afterOversizedList = await client.nextResponse();
+      expect(afterOversizedList.id).toBe(14);
+      expect(
+        ((afterOversizedList.result as { tools: Array<{ name: string }> }).tools ?? []).map(
+          (t) => t.name,
+        ),
+      ).toEqual(["wtlane_status", "wtlane_env", "wtlane_routes", "wtlane_doctor"]);
     } finally {
       const closed = await client.close();
       expect(closed.code).toBe(0);

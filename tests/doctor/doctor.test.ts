@@ -739,4 +739,98 @@ mode = "off"
     expect(fixEnv.data?.summary.error).toBe(0);
     expect(fixEnv.data?.summary.fixed).toBe(2);
   });
+
+  it("handles non-ENOENT script/SQLite errors, base_files path security violations, and sanitizes host Compose env", async () => {
+    const repoDir = await makeTempDir("wtlane-doc-resilience-");
+    const stateDir = await makeTempDir("wtlane-doc-state-");
+    await initGitRepo(repoDir);
+    await writeFile(path.join(repoDir, ".gitignore"), ".wtlane/\n.env.local\n", "utf8");
+
+    // 1. Create a directory named `package.json` so readFile triggers non-ENOENT `EISDIR`.
+    await mkdir(path.join(repoDir, "package.json"), { recursive: true });
+    // 2. Create a regular file named `not-a-dir` so `stat("not-a-dir/dev.db")` triggers non-ENOENT `ENOTDIR`.
+    await writeFile(path.join(repoDir, "not-a-dir"), "blocking file\n", "utf8");
+    await writeFile(
+      path.join(repoDir, "docker-compose.yml"),
+      "services:\n  app:\n    image: alpine\n",
+      "utf8",
+    );
+
+    await writeFile(
+      path.join(repoDir, "wtlane.toml"),
+      `version = 1
+[project]
+name = "resilience-test"
+
+[env]
+base_files = ["../outside-escape.env"]
+output_mode = "file"
+target = ".env.local"
+
+[proxy]
+mode = "off"
+
+[state.local]
+driver = "sqlite"
+strategy = "copy"
+source = "not-a-dir/dev.db"
+target = ".wtlane/dev.db"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+`,
+      "utf8",
+    );
+
+    const capturedDockerEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+
+    const res = await runDoctor({
+      worktreePath: repoDir,
+      registry: { stateDir },
+      env: {
+        ...process.env,
+        COMPOSE_FILE: "/tmp/evil-compose.yml",
+        COMPOSE_PATH_SEPARATOR: ";",
+        COMPOSE_PROFILES: "evil",
+        COMPOSE_ENV_FILES: "/tmp/evil.env",
+      },
+      proxyManager: createUnusedPortlessManager(),
+      dockerRunner: async (_cmd, args, opts) => {
+        capturedDockerEnvs.push(opts?.env);
+        return args[0] === "info"
+          ? { stdout: "27.0.0\n", stderr: "" }
+          : { stdout: "v2.29.0\n", stderr: "" };
+      },
+      lookupLocalhost: async () => [{ address: "127.0.0.1", family: 4 }],
+      probeLoopbackBind: async () => ({ ok: true }),
+    });
+
+    // Non-ENOENT script error produces a warn check without crashing doctor.
+    expect(res.checks.find((c) => c.id === "scripts.package_json.read_error")?.severity).toBe(
+      "warn",
+    );
+
+    // base_files EnvPathSecurityError produces drivers.base_env error while remaining checks still run.
+    expect(res.checks.find((c) => c.id === "drivers.base_env")?.severity).toBe("error");
+
+    // SQLite non-ENOENT stat error (ENOTDIR) produces drivers.local.sqlite.source error without crashing.
+    expect(res.checks.find((c) => c.id === "drivers.local.sqlite.source")?.severity).toBe("error");
+
+    // Remaining driver, proxy, and network checks all ran cleanly.
+    expect(res.checks.find((c) => c.id === "drivers.docker.daemon")?.severity).toBe("pass");
+    expect(res.checks.find((c) => c.id === "drivers.docker.compose_version")?.severity).toBe(
+      "pass",
+    );
+    expect(res.checks.find((c) => c.id === "network.loopback_ipv4")?.severity).toBe("pass");
+
+    // Host Compose control env vars were stripped before invoking docker / docker compose.
+    expect(capturedDockerEnvs.length).toBe(2);
+    for (const env of capturedDockerEnvs) {
+      expect(env?.COMPOSE_FILE).toBeUndefined();
+      expect(env?.COMPOSE_PATH_SEPARATOR).toBeUndefined();
+      expect(env?.COMPOSE_PROFILES).toBeUndefined();
+      expect(env?.COMPOSE_ENV_FILES).toBeUndefined();
+    }
+  });
 });

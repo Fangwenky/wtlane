@@ -95,6 +95,8 @@ jobs:
           TARBALL_FILES="$(tar -tzf "$TARBALL")"
           grep -Fxq 'package/dist/cli.js' <<< "$TARBALL_FILES"
           grep -Fxq 'package/dist/proxy-daemon.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/README.md' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/LICENSE' <<< "$TARBALL_FILES"
 
           cd "$SMOKE_DIR"
           npm init -y >/dev/null
