@@ -1,5 +1,5 @@
 import { TomlError } from "smol-toml";
-import { ZodError } from "zod";
+import { ZodError, type z } from "zod";
 
 export interface ConfigIssue {
   path: string;
@@ -39,27 +39,67 @@ export function formatFieldPath(path: readonly PropertyKey[]): string {
   return formatted;
 }
 
-export function extractZodIssues(error: ZodError): ConfigIssue[] {
-  const issues: ConfigIssue[] = [];
+type ZodIssueLike = z.core.$ZodIssue;
 
-  for (const issue of error.issues) {
+function collectZodIssues(
+  rawIssues: readonly ZodIssueLike[],
+  prefixPath: readonly PropertyKey[],
+  out: ConfigIssue[],
+  seen: Set<string>,
+): void {
+  const pushUnique = (path: string, message: string): void => {
+    const key = `${path}\0${message}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({ path, message });
+    }
+  };
+
+  for (const issue of rawIssues) {
+    const fullIssuePath = [...prefixPath, ...issue.path];
+
     if (issue.code === "unrecognized_keys" && Array.isArray(issue.keys) && issue.keys.length > 0) {
       for (const key of issue.keys) {
-        const fullPath = formatFieldPath([...issue.path, key]);
-        issues.push({
-          path: fullPath,
-          message: `Unknown field "${key}"`,
-        });
+        pushUnique(formatFieldPath([...fullIssuePath, key]), `Unknown field "${key}"`);
       }
       continue;
     }
 
-    issues.push({
-      path: formatFieldPath(issue.path),
-      message: issue.message,
-    });
-  }
+    if (issue.code === "invalid_union" && Array.isArray(issue.errors) && issue.errors.length > 0) {
+      const specificBranchIssues: ZodIssueLike[] = [];
+      for (const branch of issue.errors) {
+        for (const subIssue of branch) {
+          if (
+            subIssue.path.length > 0 ||
+            subIssue.code === "unrecognized_keys" ||
+            subIssue.code === "invalid_union"
+          ) {
+            specificBranchIssues.push(subIssue);
+          }
+        }
+      }
 
+      if (specificBranchIssues.length > 0) {
+        collectZodIssues(specificBranchIssues, fullIssuePath, out, seen);
+        continue;
+      }
+
+      const branchMessages = Array.from(
+        new Set(issue.errors.flatMap((branch) => branch.map((sub) => sub.message))),
+      );
+      if (branchMessages.length > 0) {
+        pushUnique(formatFieldPath(fullIssuePath), branchMessages.join("; "));
+        continue;
+      }
+    }
+
+    pushUnique(formatFieldPath(fullIssuePath), issue.message);
+  }
+}
+
+export function extractZodIssues(error: ZodError): ConfigIssue[] {
+  const issues: ConfigIssue[] = [];
+  collectZodIssues(error.issues, [], issues, new Set<string>());
   return issues;
 }
 

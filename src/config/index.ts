@@ -28,8 +28,14 @@ export {
 } from "./errors.js";
 export { loadWtlaneConfig, parseWtlaneConfig } from "./loader.js";
 export {
+  type DockerComposePortMappingConfig,
+  type DockerComposeServiceConfig,
   type DockerComposeStateConfig,
+  type DockerComposeVolumesConfig,
+  dockerComposePortMappingSchema,
+  dockerComposeServiceSchema,
   dockerComposeStateSchema,
+  dockerComposeVolumesSchema,
   type EnvConfig,
   envConfigSchema,
   type PortsConfig,

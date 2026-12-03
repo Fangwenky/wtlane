@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -7,8 +7,7 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 export const DEFAULT_LOCK_RETRY_MS = 20;
 export const DEFAULT_LOCK_STALE_MS = 30_000;
 
-const REAP_LOCK_STALE_MS = 5_000;
-const EMPTY_LOCK_GRACE_MS = 2_000;
+const REAP_LOCK_STALE_MS = 10_000;
 
 export interface LockMetadata {
   token: string;
@@ -23,7 +22,11 @@ export interface FileLockOptions {
   timeoutMs?: number;
   /** Base polling interval between retries, in milliseconds. */
   retryIntervalMs?: number;
-  /** Maximum age before an existing lock is considered stale, in milliseconds. */
+  /**
+   * Maximum age (ms) before a cross-host or corrupt lock is considered stale.
+   * Live locks owned by an active process on the same host are never reaped
+   * regardless of age.
+   */
   staleMs?: number;
   /** Optional override for host name (primarily for testing). */
   hostname?: string;
@@ -110,10 +113,95 @@ function parseLockMetadata(raw: string): LockMetadata | null {
   }
 }
 
+function createLockMetadata(hostname: string, now: number = Date.now()): LockMetadata {
+  return {
+    token: randomUUID(),
+    pid: process.pid,
+    hostname,
+    created_at: new Date(now).toISOString(),
+    created_at_ms: now,
+  };
+}
+
+/**
+ * Atomically publishes a complete, fsynced lock file using a unique sibling
+ * temp file + POSIX `link(2)` so the lock path is never observable as 0 bytes
+ * or partially written JSON.
+ */
+async function tryCreateLockFileAtomically(
+  lockPath: string,
+  metadata: LockMetadata,
+): Promise<boolean> {
+  const dir = path.dirname(lockPath);
+  const base = path.basename(lockPath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${randomBytes(8).toString("hex")}.locktmp`,
+  );
+
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(tmpPath, "wx", 0o600);
+    await handle.writeFile(`${JSON.stringify(metadata)}\n`, "utf8");
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+
+    try {
+      await link(tmpPath, lockPath);
+      return true;
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "EEXIST") {
+        return false;
+      }
+      throw error;
+    }
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+    await unlink(tmpPath).catch(() => {});
+  }
+}
+
+/**
+ * Releases a lock file only when positive ownership is confirmed: the lock
+ * file must be readable, parseable as valid LockMetadata, and carry the exact
+ * token created by this holder.
+ */
+async function releaseLockByToken(lockPath: string, expectedToken: string): Promise<void> {
+  let raw: string;
+  try {
+    raw = await readFile(lockPath, "utf8");
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return;
+    }
+    return;
+  }
+
+  const current = parseLockMetadata(raw);
+  if (!current || current.token !== expectedToken) {
+    return;
+  }
+
+  try {
+    await unlink(lockPath);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+}
+
 interface LockInspection {
   exists: boolean;
   stale: boolean;
   metadata?: LockMetadata;
+  dev?: number;
+  ino?: number;
+  mtimeMs?: number;
 }
 
 async function inspectLock(
@@ -121,11 +209,9 @@ async function inspectLock(
   staleMs: number,
   currentHostname: string,
 ): Promise<LockInspection> {
-  let fileStat: Awaited<ReturnType<typeof stat>>;
-  let raw: string;
-
+  let handle: Awaited<ReturnType<typeof open>>;
   try {
-    [fileStat, raw] = await Promise.all([stat(lockPath), readFile(lockPath, "utf8")]);
+    handle = await open(lockPath, "r");
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
       return { exists: false, stale: false };
@@ -133,73 +219,143 @@ async function inspectLock(
     throw error;
   }
 
+  let fileStat: Awaited<ReturnType<typeof handle.stat>>;
+  let raw: string;
+  try {
+    fileStat = await handle.stat();
+    raw = await handle.readFile("utf8");
+  } finally {
+    await handle.close().catch(() => {});
+  }
+
   const now = Date.now();
   const metadata = parseLockMetadata(raw);
 
   if (!metadata) {
-    // Another process may have just created the lock file and not finished
-    // writing its JSON payload yet; allow a short grace period before reaping.
-    const graceMs = Math.min(staleMs, EMPTY_LOCK_GRACE_MS);
+    // Valid lock files are published atomically via fs.link; an unparseable or
+    // empty file is only considered stale once its mtime exceeds staleMs.
     const fileAgeMs = now - fileStat.mtimeMs;
     return {
       exists: true,
-      stale: fileAgeMs >= graceMs,
+      stale: fileAgeMs >= staleMs,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+      mtimeMs: fileStat.mtimeMs,
     };
   }
 
+  if (metadata.hostname === currentHostname) {
+    // Never reap a lock held by an active process on the same host, regardless
+    // of how long the lock has been held.
+    const alive = isProcessAlive(metadata.pid);
+    return {
+      exists: true,
+      stale: !alive,
+      metadata,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+      mtimeMs: fileStat.mtimeMs,
+    };
+  }
+
+  // Cross-host lock: we cannot check remote PID liveness, so rely on staleMs.
   const ageMs = now - metadata.created_at_ms;
-  if (ageMs >= staleMs) {
-    return { exists: true, stale: true, metadata };
+  return {
+    exists: true,
+    stale: ageMs >= staleMs,
+    metadata,
+    dev: fileStat.dev,
+    ino: fileStat.ino,
+    mtimeMs: fileStat.mtimeMs,
+  };
+}
+
+async function tryAcquireReapGuard(
+  reapPath: string,
+  currentHostname: string,
+): Promise<LockMetadata | null> {
+  const reapMeta = createLockMetadata(currentHostname);
+  const acquired = await tryCreateLockFileAtomically(reapPath, reapMeta);
+  if (acquired) {
+    return reapMeta;
   }
 
-  if (metadata.hostname === currentHostname && !isProcessAlive(metadata.pid)) {
-    return { exists: true, stale: true, metadata };
+  // If an existing .reap guard itself is stale (e.g. previous reaper crashed),
+  // move it aside to a unique path before unlinking that unique path, then
+  // attempt to acquire once more.
+  const reapCheck = await inspectLock(reapPath, REAP_LOCK_STALE_MS, currentHostname);
+  if (!reapCheck.exists) {
+    const retryAcquired = await tryCreateLockFileAtomically(reapPath, reapMeta);
+    return retryAcquired ? reapMeta : null;
   }
 
-  return { exists: true, stale: false, metadata };
+  if (!reapCheck.stale) {
+    return null;
+  }
+
+  const deadReapPath = `${reapPath}.dead.${randomUUID()}`;
+  try {
+    await rename(reapPath, deadReapPath);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  await unlink(deadReapPath).catch(() => {});
+
+  const retryAcquired = await tryCreateLockFileAtomically(reapPath, reapMeta);
+  return retryAcquired ? reapMeta : null;
 }
 
 async function tryReapStaleLock(
   lockPath: string,
   staleMs: number,
   currentHostname: string,
+  expected: LockInspection,
 ): Promise<boolean> {
   const reapPath = `${lockPath}.reap`;
-  let reapHandle: Awaited<ReturnType<typeof open>> | undefined;
-
-  try {
-    reapHandle = await open(reapPath, "wx", 0o600);
-  } catch (error) {
-    if (isErrnoException(error) && error.code === "EEXIST") {
-      try {
-        const reapStat = await stat(reapPath);
-        if (Date.now() - reapStat.mtimeMs >= REAP_LOCK_STALE_MS) {
-          await unlink(reapPath).catch(() => {});
-        }
-      } catch {
-        // Ignore ENOENT if reaper already finished.
-      }
-      return false;
-    }
-    throw error;
+  const reapMeta = await tryAcquireReapGuard(reapPath, currentHostname);
+  if (!reapMeta) {
+    return false;
   }
 
   try {
-    // Re-verify staleness while holding the reap lock so we never unlink a
-    // freshly acquired lock from another process.
+    // Re-inspect while exclusively holding the reaper guard to verify the
+    // target lock is still the same stale inode and token.
     const check = await inspectLock(lockPath, staleMs, currentHostname);
     if (!check.exists || !check.stale) {
       return false;
     }
-    await unlink(lockPath).catch((err: unknown) => {
-      if (!isErrnoException(err) || err.code !== "ENOENT") {
-        throw err;
+
+    if (
+      expected.dev !== undefined &&
+      expected.ino !== undefined &&
+      (check.dev !== expected.dev || check.ino !== expected.ino)
+    ) {
+      return false;
+    }
+
+    if (expected.metadata?.token !== check.metadata?.token) {
+      return false;
+    }
+
+    // Move the confirmed stale lock to a unique path before unlinking so we
+    // never bare-unlink a path that could be recreated by another process.
+    const reapedPath = `${lockPath}.reaped.${randomUUID()}`;
+    try {
+      await rename(lockPath, reapedPath);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        return false;
       }
-    });
+      throw error;
+    }
+
+    await unlink(reapedPath).catch(() => {});
     return true;
   } finally {
-    await reapHandle.close().catch(() => {});
-    await unlink(reapPath).catch(() => {});
+    await releaseLockByToken(reapPath, reapMeta.token);
   }
 }
 
@@ -219,24 +375,10 @@ export async function acquireFileLock(
   let lastHolder: LockMetadata | undefined;
 
   while (true) {
-    const now = Date.now();
-    const metadata: LockMetadata = {
-      token: randomUUID(),
-      pid: process.pid,
-      hostname,
-      created_at: new Date(now).toISOString(),
-      created_at_ms: now,
-    };
+    const metadata = createLockMetadata(hostname);
+    const created = await tryCreateLockFileAtomically(resolvedLockPath, metadata);
 
-    try {
-      const handle = await open(resolvedLockPath, "wx", 0o600);
-      try {
-        await handle.writeFile(`${JSON.stringify(metadata)}\n`, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-
+    if (created) {
       let released = false;
       return {
         lockPath: resolvedLockPath,
@@ -246,26 +388,9 @@ export async function acquireFileLock(
             return;
           }
           released = true;
-          try {
-            const raw = await readFile(resolvedLockPath, "utf8");
-            const current = parseLockMetadata(raw);
-            if (current && current.token !== metadata.token) {
-              // Lock ownership changed (e.g. reaped after timeout); do not unlink.
-              return;
-            }
-            await unlink(resolvedLockPath);
-          } catch (error) {
-            if (isErrnoException(error) && error.code === "ENOENT") {
-              return;
-            }
-            throw error;
-          }
+          await releaseLockByToken(resolvedLockPath, metadata.token);
         },
       };
-    } catch (error) {
-      if (!isErrnoException(error) || error.code !== "EEXIST") {
-        throw error;
-      }
     }
 
     const inspection = await inspectLock(resolvedLockPath, staleMs, hostname);
@@ -278,7 +403,7 @@ export async function acquireFileLock(
     }
 
     if (inspection.stale) {
-      const reaped = await tryReapStaleLock(resolvedLockPath, staleMs, hostname);
+      const reaped = await tryReapStaleLock(resolvedLockPath, staleMs, hostname, inspection);
       if (reaped) {
         continue;
       }

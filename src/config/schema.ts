@@ -36,6 +36,30 @@ const dbPrefixSchema = z
     error: `Database prefix must start with "${WTLANE_DB_PREFIX}" and contain only lowercase letters, digits, and '_'`,
   });
 
+const composeProjectPrefixSchema = z
+  .string()
+  .trim()
+  .min(WTLANE_DB_PREFIX.length)
+  .regex(/^wtlane_[a-z0-9_-]*$/, {
+    error: `Docker Compose project_name_prefix must start with "${WTLANE_DB_PREFIX}" and contain only lowercase letters, digits, '_' or '-'`,
+  });
+
+/**
+ * Validates DNS subdomain labels or template expressions such as "web",
+ * "api.v1", "{slug}", "api-{slug}", or "{{slug}}.app".
+ */
+const subdomainTemplateSchema = z
+  .string()
+  .trim()
+  .min(1, { error: "Subdomain must not be empty" })
+  .regex(
+    /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\})(?:[.-](?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?|\{\{?[a-zA-Z0-9_]+\}?\}))*$/i,
+    {
+      error:
+        "Subdomain must be a valid DNS label/subdomain or template (e.g. 'web', 'api-{slug}', '{slug}.app')",
+    },
+  );
+
 export const projectConfigSchema = z
   .object({
     name: identifierSchema,
@@ -119,21 +143,38 @@ export const redisStateSchema = z
   })
   .strict();
 
+export const dockerComposeVolumesSchema = z
+  .object({
+    strategy: z.literal("project_scoped").default("project_scoped"),
+    external_policy: z.enum(["warn", "error", "allow"]).default("warn"),
+    down_volumes: z.boolean().default(false),
+  })
+  .strict();
+
+export const dockerComposePortMappingSchema = z
+  .object({
+    container: portSchema,
+    port_ref: identifierSchema,
+    bind_host: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const dockerComposeServiceSchema = z
+  .object({
+    ports: z.array(dockerComposePortMappingSchema).default([]),
+  })
+  .strict();
+
 export const dockerComposeStateSchema = z
   .object({
     driver: z.literal("docker-compose"),
-    files: z.array(z.string().trim().min(1)).min(1).default(["docker-compose.yml"]),
-    project_prefix: z
-      .string()
-      .trim()
-      .regex(/^[a-z0-9][a-z0-9_-]*$/, {
-        error: "Docker Compose project_prefix must contain lowercase letters, digits, '_' or '-'",
-      })
-      .default("wtlane"),
-    services: z.array(z.string().trim().min(1)).optional(),
-    profiles: z.array(z.string().trim().min(1)).optional(),
-    env_files: z.array(z.string().trim().min(1)).optional(),
-    remove_volumes: z.boolean().default(true),
+    compose_files: z.array(z.string().trim().min(1)).min(1).default(["docker-compose.yml"]),
+    project_name_prefix: composeProjectPrefixSchema.default(WTLANE_DB_PREFIX),
+    override_file: z.string().trim().min(1).default(".wtlane/docker-compose.override.yml"),
+    up_args: z.array(z.string().trim().min(1)).default([]),
+    profiles: z.array(z.string().trim().min(1)).default([]),
+    volumes: dockerComposeVolumesSchema.prefault({}),
+    services: z.record(identifierSchema, dockerComposeServiceSchema).default({}),
   })
   .strict();
 
@@ -154,15 +195,13 @@ export const proxyConfigSchema = z
 
 export const routeConfigSchema = z
   .object({
-    service: identifierSchema,
-    host: z.string().trim().min(1).optional(),
-    subdomain: z.string().trim().min(1).optional(),
+    subdomain: subdomainTemplateSchema,
+    port_ref: identifierSchema,
     path: z
       .string()
       .trim()
       .startsWith("/", { error: 'Route path must start with "/"' })
       .default("/"),
-    port: portSchema.optional(),
     websocket: z.boolean().default(true),
   })
   .strict();
@@ -184,7 +223,13 @@ export const wtlaneConfigSchema = z
     const [poolStart, poolEnd] = config.ports.pool;
     const poolSize = poolEnd - poolStart + 1;
 
-    if (poolSize < config.ports.slot_size) {
+    if (poolSize <= 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["ports", "pool"],
+        message: "Port pool capacity must be greater than 0",
+      });
+    } else if (poolSize < config.ports.slot_size) {
       ctx.addIssue({
         code: "custom",
         path: ["ports", "slot_size"],
@@ -229,14 +274,28 @@ export const wtlaneConfigSchema = z
           message: 'sqlite driver with mode = "copy" requires a non-empty "source" path',
         });
       }
+      if (stateDef.driver === "docker-compose") {
+        for (const [svcName, svcDef] of Object.entries(stateDef.services)) {
+          for (let idx = 0; idx < svcDef.ports.length; idx += 1) {
+            const mapping = svcDef.ports[idx];
+            if (mapping && !Object.hasOwn(config.ports.services, mapping.port_ref)) {
+              ctx.addIssue({
+                code: "custom",
+                path: ["state", stateName, "services", svcName, "ports", idx, "port_ref"],
+                message: `Docker Compose port mapping references unknown port_ref "${mapping.port_ref}" (define it under [ports.services])`,
+              });
+            }
+          }
+        }
+      }
     }
 
     for (const [routeName, routeDef] of Object.entries(config.routes)) {
-      if (routeDef.port === undefined && !(routeDef.service in config.ports.services)) {
+      if (!Object.hasOwn(config.ports.services, routeDef.port_ref)) {
         ctx.addIssue({
           code: "custom",
-          path: ["routes", routeName, "service"],
-          message: `Route references unknown service "${routeDef.service}" (define it under [ports.services] or set an explicit port)`,
+          path: ["routes", routeName, "port_ref"],
+          message: `Route references unknown port_ref "${routeDef.port_ref}" (define it under [ports.services])`,
         });
       }
     }
@@ -250,6 +309,9 @@ export type EnvConfig = z.infer<typeof envConfigSchema>;
 export type PostgresStateConfig = z.infer<typeof postgresStateSchema>;
 export type SqliteStateConfig = z.infer<typeof sqliteStateSchema>;
 export type RedisStateConfig = z.infer<typeof redisStateSchema>;
+export type DockerComposeVolumesConfig = z.infer<typeof dockerComposeVolumesSchema>;
+export type DockerComposePortMappingConfig = z.infer<typeof dockerComposePortMappingSchema>;
+export type DockerComposeServiceConfig = z.infer<typeof dockerComposeServiceSchema>;
 export type DockerComposeStateConfig = z.infer<typeof dockerComposeStateSchema>;
 export type StateDriverConfig = z.infer<typeof stateDriverSchema>;
 export type ProxyConfig = z.infer<typeof proxyConfigSchema>;

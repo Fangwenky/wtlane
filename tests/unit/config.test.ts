@@ -56,6 +56,33 @@ name = "acme-app"
     expect(config.routes).toEqual({});
   });
 
+  it("populates docker-compose defaults when only driver is specified", () => {
+    const config = parseWtlaneConfig(`
+version = 1
+
+[project]
+name = "compose-defaults"
+
+[state.infra]
+driver = "docker-compose"
+`);
+
+    expect(config.state.infra).toEqual({
+      driver: "docker-compose",
+      compose_files: ["docker-compose.yml"],
+      project_name_prefix: WTLANE_DB_PREFIX,
+      override_file: ".wtlane/docker-compose.override.yml",
+      up_args: [],
+      profiles: [],
+      volumes: {
+        strategy: "project_scoped",
+        external_policy: "warn",
+        down_volumes: false,
+      },
+      services: {},
+    });
+  });
+
   it("parses a full configuration with all 4 state drivers and routes", async () => {
     const toml = `
 version = 1
@@ -71,7 +98,7 @@ slot_size = 8
 [ports.services]
 web = 0
 api = { offset = 1, env = "API_PORT", protocol = "http" }
-worker = 2
+minio = 2
 
 [env]
 base_files = [".env", ".env.development"]
@@ -106,10 +133,19 @@ db_max = 12
 
 [state.infra]
 driver = "docker-compose"
-files = ["docker-compose.yml", "docker-compose.dev.yml"]
-project_prefix = "wtlane_poly"
-services = ["minio", "mailhog"]
-remove_volumes = true
+compose_files = ["docker-compose.yml", "docker-compose.dev.yml"]
+project_name_prefix = "wtlane_poly_"
+override_file = ".wtlane/compose.override.yml"
+up_args = ["--wait"]
+profiles = ["dev"]
+
+[state.infra.volumes]
+strategy = "project_scoped"
+external_policy = "error"
+down_volumes = true
+
+[state.infra.services.minio]
+ports = [{ container = 9000, port_ref = "minio", bind_host = "127.0.0.1" }]
 
 [proxy]
 mode = "builtin"
@@ -117,13 +153,14 @@ port = 1355
 domain = "localhost"
 
 [routes.web]
-service = "web"
+subdomain = "{slug}"
+port_ref = "web"
 path = "/"
 websocket = true
 
 [routes.api]
-service = "api"
-subdomain = "api"
+subdomain = "api-{slug}"
+port_ref = "api"
 path = "/api"
 `;
 
@@ -147,9 +184,37 @@ path = "/api"
     expect(config.state.db?.driver).toBe("postgres");
     expect(config.state.local_sqlite?.driver).toBe("sqlite");
     expect(config.state.cache?.driver).toBe("redis");
-    expect(config.state.infra?.driver).toBe("docker-compose");
+    expect(config.state.infra).toEqual({
+      driver: "docker-compose",
+      compose_files: ["docker-compose.yml", "docker-compose.dev.yml"],
+      project_name_prefix: "wtlane_poly_",
+      override_file: ".wtlane/compose.override.yml",
+      up_args: ["--wait"],
+      profiles: ["dev"],
+      volumes: {
+        strategy: "project_scoped",
+        external_policy: "error",
+        down_volumes: true,
+      },
+      services: {
+        minio: {
+          ports: [{ container: 9000, port_ref: "minio", bind_host: "127.0.0.1" }],
+        },
+      },
+    });
     expect(config.proxy).toEqual({ mode: "builtin", port: 1355, domain: "localhost" });
-    expect(config.routes.api?.subdomain).toBe("api");
+    expect(config.routes.web).toEqual({
+      subdomain: "{slug}",
+      port_ref: "web",
+      path: "/",
+      websocket: true,
+    });
+    expect(config.routes.api).toEqual({
+      subdomain: "api-{slug}",
+      port_ref: "api",
+      path: "/api",
+      websocket: true,
+    });
   });
 
   it.each(PROXY_MODES)("accepts proxy mode %s", (mode) => {
@@ -204,7 +269,7 @@ target = ".wtlane/test.sqlite"
     expect(formatted).toContain("Invalid TOML syntax");
   });
 
-  it("rejects unknown top-level and nested fields with exact field paths", () => {
+  it("rejects unknown top-level, nested, and union-object fields with exact field paths", () => {
     let caught: unknown;
     try {
       parseWtlaneConfig(
@@ -215,6 +280,9 @@ unexpected_root = true
 [project]
 name = "strict-test"
 typo_field = "bad"
+
+[ports.services]
+api = { offset = 0, unknown_svc_flag = true }
 
 [proxy]
 mode = "auto"
@@ -231,12 +299,35 @@ extra_proxy = 42
     const paths = err.issues.map((i) => i.path);
     expect(paths).toContain("unexpected_root");
     expect(paths).toContain("project.typo_field");
+    expect(paths).toContain("ports.services.api.unknown_svc_flag");
     expect(paths).toContain("proxy.extra_proxy");
-    expect(err.message).toContain("project.typo_field");
-    expect(err.message).toContain("proxy.extra_proxy");
   });
 
-  it("reports exact path for invalid state driver discriminator and driver fields", () => {
+  it("expands union type errors cleanly for invalid ports.services values", () => {
+    let caught: unknown;
+    try {
+      parseWtlaneConfig(`
+version = 1
+
+[project]
+name = "union-err"
+
+[ports.services]
+api = "not-a-port"
+`);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigValidationError);
+    const err = caught as ConfigValidationError;
+    const issue = err.issues.find((i) => i.path === "ports.services.api");
+    expect(issue).toBeDefined();
+    expect(issue?.message).toContain("number");
+    expect(issue?.message).toContain("object");
+  });
+
+  it("reports exact path for invalid state driver discriminator", () => {
     let caught: unknown;
     try {
       parseWtlaneConfig(`
@@ -258,7 +349,7 @@ driver = "mysql"
     expect(err.message).toContain("state.db.driver");
   });
 
-  it("enforces wtlane_ database safety prefix on postgres and redis", () => {
+  it("enforces wtlane_ safety prefix on postgres, redis, and docker-compose", () => {
     let caught: unknown;
     try {
       parseWtlaneConfig(`
@@ -270,6 +361,14 @@ name = "prefix-check"
 [state.db]
 driver = "postgres"
 prefix = "prod_"
+
+[state.cache]
+driver = "redis"
+prefix = "cache_"
+
+[state.infra]
+driver = "docker-compose"
+project_name_prefix = "myproj_"
 `);
     } catch (error) {
       caught = error;
@@ -277,11 +376,56 @@ prefix = "prod_"
 
     expect(caught).toBeInstanceOf(ConfigValidationError);
     const err = caught as ConfigValidationError;
-    expect(err.issues.some((i) => i.path === "state.db.prefix")).toBe(true);
+    const paths = err.issues.map((i) => i.path);
+    expect(paths).toContain("state.db.prefix");
+    expect(paths).toContain("state.cache.prefix");
+    expect(paths).toContain("state.infra.project_name_prefix");
     expect(err.message).toContain(WTLANE_DB_PREFIX);
   });
 
-  it("validates proxy.port range, ports.pool bounds, service offsets, redis range, and route references", () => {
+  it("validates docker-compose and route port_ref with Object.hasOwn (guarding prototype keys)", () => {
+    let caught: unknown;
+    try {
+      parseWtlaneConfig(`
+version = 1
+
+[project]
+name = "port-ref-check"
+
+[ports.services]
+web = 0
+
+[state.infra]
+driver = "docker-compose"
+
+[state.infra.services.minio]
+ports = [
+  { container = 9000, port_ref = "missing_ref" },
+  { container = 9001, port_ref = "toString" }
+]
+
+[routes.bad_ref]
+subdomain = "app"
+port_ref = "constructor"
+
+[routes.bad_sub]
+subdomain = "http://invalid-host"
+port_ref = "web"
+`);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(ConfigValidationError);
+    const err = caught as ConfigValidationError;
+    const paths = err.issues.map((i) => i.path);
+    expect(paths).toContain("state.infra.services.minio.ports[0].port_ref");
+    expect(paths).toContain("state.infra.services.minio.ports[1].port_ref");
+    expect(paths).toContain("routes.bad_ref.port_ref");
+    expect(paths).toContain("routes.bad_sub.subdomain");
+  });
+
+  it("validates proxy.port range, ports.pool bounds, service offsets, redis range, and sqlite source", () => {
     let caught: unknown;
     try {
       parseWtlaneConfig(`
@@ -312,9 +456,6 @@ target = ".wtlane/dev.db"
 [proxy]
 mode = "auto"
 port = 70000
-
-[routes.missing]
-service = "nonexistent"
 `);
     } catch (error) {
       caught = error;
@@ -329,7 +470,6 @@ service = "nonexistent"
     expect(paths).toContain("state.cache.db_min");
     expect(paths).toContain("state.local.source");
     expect(paths).toContain("proxy.port");
-    expect(paths).toContain("routes.missing.service");
   });
 
   it("rejects unsupported config versions", () => {

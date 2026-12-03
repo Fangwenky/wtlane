@@ -20,6 +20,7 @@ export {
 } from "./registry.js";
 export {
   assertRegistrySafe,
+  isSensitiveRegistryKey,
   REGISTRY_VERSION,
   type Registry,
   RegistrySecurityError,

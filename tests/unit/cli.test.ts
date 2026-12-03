@@ -5,7 +5,12 @@ import path from "node:path";
 import { build } from "tsup";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import pkg from "../../package.json" with { type: "json" };
-import { CLI_SUBCOMMANDS, createProgram, EXIT_NOT_IMPLEMENTED } from "../../src/cli/program.js";
+import {
+  CLI_SUBCOMMANDS,
+  createProgram,
+  EXIT_ERROR,
+  EXIT_NOT_IMPLEMENTED,
+} from "../../src/cli/program.js";
 
 function runCliBinary(
   cliPath: string,
@@ -107,5 +112,11 @@ describe("wtlane CLI skeleton", () => {
     const res = await runCliBinary(cliBundlePath, ["status"]);
     expect(res.code).toBe(EXIT_NOT_IMPLEMENTED);
     expect(res.stderr).toContain("wtlane status: not implemented yet");
+  });
+
+  it("returns EXIT_ERROR (1) on unknown subcommands", async () => {
+    const res = await runCliBinary(cliBundlePath, ["unknown-command"]);
+    expect(res.code).toBe(EXIT_ERROR);
+    expect(res.stderr).toContain("unknown command");
   });
 });

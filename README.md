@@ -9,12 +9,12 @@ Running multiple git worktrees (or parallel coding agents) on the same machine q
 ## Core Capabilities (Roadmap & M0 Foundation)
 
 - **Declarative Configuration (`wtlane.toml`)**: Strictly validated `version = 1` TOML schema covering project metadata, deterministic port pools & slots, `.env` generation rules, state drivers, proxy mode, and HTTP/WS routes.
-- **State Drivers**: Schema and contracts for `postgres`, `sqlite`, `redis`, and `docker-compose`, enforcing the `wtlane_` safety prefix for managed databases and namespaces.
+- **State Drivers**: Schema and contracts for `postgres`, `sqlite`, `redis`, and `docker-compose`, enforcing the `wtlane_` safety prefix for managed databases, key namespaces, and Docker Compose project names.
 - **Local Reverse Proxy**: Supports `mode = "auto" | "portless" | "builtin" | "off"` (default `"auto"` — integrates with `portless` when available, falling back to a built-in proxy on port `1355`).
 - **Crash-Safe XDG State Registry**:
   - State directory resolution order: `$WTLANE_STATE_DIR` → `$XDG_STATE_HOME/wtlane` → `~/.local/state/wtlane`.
-  - Cross-process file locking (`registry.lock`) with stale-lock detection and atomic `registry.json` writes.
-  - Strict metadata-only storage: plaintext passwords, tokens, and credential-bearing URIs are never written to `registry.json`.
+  - Cross-process file locking (`registry.lock`) with atomic lock publication, serialized stale-lock reaping, and atomic `registry.json` writes.
+  - Strict metadata-only storage: plaintext passwords, tokens, PEM keys, and credential-bearing URIs are never written to `registry.json`.
 
 ## Configuration Overview (`wtlane.toml`)
 
@@ -31,6 +31,7 @@ slot_size = 10
 [ports.services]
 web = 0
 api = 1
+minio = 2
 
 [env]
 base_files = [".env"]
@@ -50,13 +51,33 @@ driver = "redis"
 mode = "db-index"
 url_env = "REDIS_URL"
 
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_acme_"
+override_file = ".wtlane/docker-compose.override.yml"
+profiles = ["dev"]
+
+[state.infra.volumes]
+strategy = "project_scoped"
+external_policy = "warn"
+down_volumes = false
+
+[state.infra.services.minio]
+ports = [{ container = 9000, port_ref = "minio", bind_host = "127.0.0.1" }]
+
 [proxy]
 mode = "auto"
 port = 1355
 
 [routes.web]
-service = "web"
-path = "/"
+subdomain = "{slug}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{slug}"
+port_ref = "api"
+path = "/api"
 ```
 
 ## CLI Commands
@@ -70,7 +91,7 @@ Planned subcommands registered in the CLI skeleton: `init`, `up`, `down`, `statu
 
 ## Local Development
 
-Requires **Node.js 22+** and **pnpm**.
+Requires **Node.js 22.12+** and **pnpm**.
 
 ```sh
 pnpm install
@@ -78,7 +99,7 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
-node dist/cli.js --help
+./dist/cli.js --help
 ```
 
 ## License

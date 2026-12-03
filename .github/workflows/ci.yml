@@ -8,14 +8,18 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   ci-ubuntu:
     name: CI (ubuntu-latest)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # M2 integration tests will add postgres:16-alpine and redis:7-alpine services here.
     steps:
       - name: Checkout
@@ -47,12 +51,14 @@ jobs:
 
       - name: CLI smoke check
         run: |
+          ./dist/cli.js --version
           node dist/cli.js --version
-          node dist/cli.js --help
+          ./dist/cli.js --help
 
   ci-macos:
     name: CI (macos-latest)
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -83,5 +89,6 @@ jobs:
 
       - name: CLI smoke check
         run: |
+          ./dist/cli.js --version
           node dist/cli.js --version
-          node dist/cli.js --help
+          ./dist/cli.js --help

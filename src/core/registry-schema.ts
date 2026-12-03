@@ -4,18 +4,102 @@ import { portSchema } from "../config/schema.js";
 
 export const REGISTRY_VERSION = 1 as const;
 
-const isoDateTimeSchema = z.string().datetime({ offset: true });
+const isoDateTimeSchema = z.iso.datetime({ offset: true });
 
-const SENSITIVE_KEY_PATTERN =
-  /^(password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|credentials|dsn|connection[_-]?string)$/i;
+const SENSITIVE_SINGLE_TOKENS = new Set([
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "secrets",
+  "token",
+  "tokens",
+  "auth",
+  "authorization",
+  "credential",
+  "credentials",
+  "dsn",
+  "passphrase",
+]);
+
+const SENSITIVE_COMPOUND_PAIRS: readonly (readonly [string, string])[] = [
+  ["api", "key"],
+  ["access", "key"],
+  ["private", "key"],
+  ["signing", "key"],
+  ["master", "key"],
+  ["encryption", "key"],
+  ["session", "key"],
+  ["client", "key"],
+  ["database", "url"],
+  ["db", "url"],
+  ["postgres", "url"],
+  ["pg", "url"],
+  ["redis", "url"],
+  ["admin", "url"],
+  ["connection", "string"],
+  ["connection", "url"],
+  ["conn", "str"],
+  ["conn", "string"],
+];
+
+function tokenizeKey(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 0);
+}
 
 /**
- * Matches URIs containing inline credentials such as `postgres://user:pass@host`
- * or `redis://:secret@127.0.0.1:6379`.
+ * Matches standalone and compound sensitive key names across snake_case,
+ * kebab-case, and camelCase boundaries (e.g. `db_password`, `admin_token`,
+ * `clientSecret`, `database_url`, `api_key`, `auth_header`) while permitting
+ * non-secret metadata fields such as `env_key`.
  */
-const CREDENTIAL_URI_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]*:[^/\s@]+@/i;
+export function isSensitiveRegistryKey(key: string): boolean {
+  const tokens = tokenizeKey(key);
+  if (tokens.length === 0) {
+    return false;
+  }
+
+  for (const token of tokens) {
+    if (SENSITIVE_SINGLE_TOKENS.has(token)) {
+      return true;
+    }
+  }
+
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    const first = tokens[i];
+    const second = tokens[i + 1];
+    for (const [a, b] of SENSITIVE_COMPOUND_PAIRS) {
+      if (first === a && second === b) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Matches any URI carrying userinfo credentials, including both colon-delimited
+ * (`postgres://user:pass@host`) and colon-less (`redis://secret@127.0.0.1`,
+ * `https://ghp_xxx@github.com`) forms.
+ */
+const CREDENTIAL_URI_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
+
+/**
+ * Matches sensitive credentials passed via URI query parameters such as
+ * `?token=xxx`, `&password=yyy`, or `&api_key=zzz`.
+ */
+const CREDENTIAL_QUERY_PARAM_PATTERN =
+  /[?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=[^&#\s]+/i;
 
 const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
+const BASIC_AUTH_PATTERN = /\bbasic\s+[a-z0-9+/=]{4,}/i;
+const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
 
 export class RegistrySecurityError extends Error {
   readonly path: string;
@@ -29,7 +113,8 @@ export class RegistrySecurityError extends Error {
 
 /**
  * Defense-in-depth recursive scan ensuring `registry.json` never persists
- * plaintext passwords, secrets, tokens, or credential-bearing connection URIs.
+ * plaintext passwords, secrets, tokens, PEM private keys, or credential-bearing
+ * URIs and auth headers.
  */
 export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void {
   if (typeof value === "string") {
@@ -39,8 +124,23 @@ export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void
         "Credential-bearing URI is forbidden in registry.json",
       );
     }
+    if (CREDENTIAL_QUERY_PARAM_PATTERN.test(value)) {
+      throw new RegistrySecurityError(
+        currentPath,
+        "URI query parameter credential is forbidden in registry.json",
+      );
+    }
     if (BEARER_TOKEN_PATTERN.test(value)) {
       throw new RegistrySecurityError(currentPath, "Bearer token is forbidden in registry.json");
+    }
+    if (BASIC_AUTH_PATTERN.test(value)) {
+      throw new RegistrySecurityError(
+        currentPath,
+        "Basic auth credential is forbidden in registry.json",
+      );
+    }
+    if (PEM_PRIVATE_KEY_PATTERN.test(value)) {
+      throw new RegistrySecurityError(currentPath, "PEM private key is forbidden in registry.json");
     }
     return;
   }
@@ -55,7 +155,7 @@ export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void
   if (typeof value === "object" && value !== null) {
     for (const [key, nested] of Object.entries(value)) {
       const nextPath = currentPath === "<root>" ? key : `${currentPath}.${key}`;
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
+      if (isSensitiveRegistryKey(key)) {
         throw new RegistrySecurityError(
           nextPath,
           `Sensitive credential field "${key}" is forbidden in registry.json`,
@@ -66,12 +166,19 @@ export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void
   }
 }
 
+const safeHostSchema = z
+  .string()
+  .min(1)
+  .refine((host) => !host.includes("://") && !/[\s?@]/.test(host), {
+    error: 'Host must be a bare hostname or IP (must not contain "://", whitespace, "?", or "@")',
+  });
+
 export const resourceMetadataSchema = z
   .object({
     driver: z.enum(STATE_DRIVERS),
     name: z.string().min(1),
     mode: z.string().min(1).optional(),
-    host: z.string().min(1).optional(),
+    host: safeHostSchema.optional(),
     port: portSchema.optional(),
     db_index: z.number().int().min(0).max(15).optional(),
     path: z.string().min(1).optional(),
@@ -85,7 +192,7 @@ export const resourceMetadataSchema = z
 export const routeRegistryEntrySchema = z
   .object({
     service: z.string().min(1),
-    host: z.string().min(1),
+    host: safeHostSchema,
     path: z.string().startsWith("/"),
     port: portSchema,
     proxy_mode: z.enum(["portless", "builtin", "off"]),
