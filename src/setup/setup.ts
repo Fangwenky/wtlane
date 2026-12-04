@@ -140,7 +140,251 @@ async function resolveLinkPointsToDir(linkPath: string, expectedDir: string): Pr
   }
 }
 
+function isPathInsideDir(candidatePath: string, baseDir: string): boolean {
+  const rel = path.relative(baseDir, candidatePath);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+async function resolveCanonicalHomeDir(homeDir: string): Promise<string> {
+  const resolved = path.resolve(homeDir);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+interface PathSafetyCheckResult {
+  readonly safe: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Validates that every existing path segment strictly below `homeDir` down to
+ * `targetPath` is free of symlinks and resolves inside the canonical `homeDir`.
+ */
+async function validatePathChainUnderHome(options: {
+  readonly homeDir: string;
+  readonly targetPath: string;
+  readonly checkTarget: "none" | "directory" | "file";
+}): Promise<PathSafetyCheckResult> {
+  const resolvedHome = path.resolve(options.homeDir);
+  const resolvedTarget = path.resolve(options.targetPath);
+
+  if (!isPathInsideDir(resolvedTarget, resolvedHome)) {
+    return {
+      safe: false,
+      reason: `path "${resolvedTarget}" escapes home directory "${resolvedHome}"`,
+    };
+  }
+
+  const canonicalHome = await resolveCanonicalHomeDir(resolvedHome);
+  const rel = path.relative(resolvedHome, resolvedTarget);
+  const segments = rel.split(path.sep).filter((segment) => segment.length > 0);
+  const limit = options.checkTarget === "none" ? segments.length - 1 : segments.length;
+
+  let current = resolvedHome;
+  for (let i = 0; i < limit; i += 1) {
+    const segment = segments[i];
+    if (!segment) {
+      continue;
+    }
+    current = path.join(current, segment);
+    const isFinalTarget = i === segments.length - 1;
+
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(current);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        break;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        safe: false,
+        reason: `could not inspect "${current}": ${message}`,
+      };
+    }
+
+    if (info.isSymbolicLink()) {
+      return {
+        safe: false,
+        reason: isFinalTarget
+          ? `target path "${current}" is a symbolic link`
+          : `parent directory "${current}" is a symbolic link`,
+      };
+    }
+
+    if (isFinalTarget && options.checkTarget === "file") {
+      if (!info.isFile()) {
+        return {
+          safe: false,
+          reason: `target path "${current}" is not a regular file`,
+        };
+      }
+    } else if (!info.isDirectory()) {
+      return {
+        safe: false,
+        reason: isFinalTarget
+          ? `target path "${current}" is not a directory`
+          : `parent path "${current}" is not a directory`,
+      };
+    }
+
+    let realCurrent: string;
+    try {
+      realCurrent = await realpath(current);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        safe: false,
+        reason: `could not resolve realpath for "${current}": ${message}`,
+      };
+    }
+
+    if (!isPathInsideDir(realCurrent, canonicalHome)) {
+      return {
+        safe: false,
+        reason: `path "${current}" resolves to "${realCurrent}" outside home directory "${canonicalHome}"`,
+      };
+    }
+  }
+
+  return { safe: true };
+}
+
+function isManagedSkillEntry(
+  skillRecord: ManifestAgentEntry["skill"] | undefined,
+  expectedTargetDir: string,
+): boolean {
+  return Boolean(skillRecord && path.resolve(skillRecord.path) === path.resolve(expectedTargetDir));
+}
+
+async function installCanonicalSkill(options: {
+  readonly homeDir: string;
+  readonly canonicalSkillDir: string;
+  readonly canonicalSkillFile: string;
+  readonly bundledContent: string;
+  readonly bundledHash: string;
+  readonly existingCanonicalManifest?: SetupManifest["canonicalSkill"];
+  readonly dryRun: boolean;
+  readonly nowIso: string;
+  readonly stateOpts: StatePathOptions;
+}): Promise<{
+  readonly safe: boolean;
+  readonly action: SetupActionItem;
+  readonly backupPath?: string;
+  readonly warning?: string;
+  readonly nextCanonicalSkill?: SetupManifest["canonicalSkill"];
+}> {
+  const {
+    homeDir,
+    canonicalSkillDir,
+    canonicalSkillFile,
+    bundledContent,
+    bundledHash,
+    existingCanonicalManifest,
+    dryRun,
+    nowIso,
+    stateOpts,
+  } = options;
+
+  // Validate ~/.agents, ~/.agents/skills, ~/.agents/skills/wtlane, and SKILL.md
+  // to ensure none is a symlink and all resolve strictly inside homeDir.
+  const safety = await validatePathChainUnderHome({
+    homeDir,
+    targetPath: canonicalSkillFile,
+    checkTarget: "file",
+  });
+  if (!safety.safe) {
+    const warning = `Security warning: refused to write canonical skill at "${canonicalSkillFile}": ${safety.reason}.`;
+    return {
+      safe: false,
+      action: {
+        agent: "canonical",
+        component: "skill",
+        status: "skipped",
+        target: canonicalSkillFile,
+        method: "copy",
+        message: warning,
+      },
+      warning,
+      nextCanonicalSkill: existingCanonicalManifest,
+    };
+  }
+
+  const existingCanonical = await readFileIfExists(canonicalSkillFile);
+  if (existingCanonical !== null && sha256Hex(existingCanonical) === bundledHash) {
+    return {
+      safe: true,
+      action: {
+        agent: "canonical",
+        component: "skill",
+        status: "unchanged",
+        target: canonicalSkillFile,
+        method: "copy",
+        message: `Canonical skill at ${canonicalSkillFile} is already up to date`,
+      },
+      nextCanonicalSkill: {
+        dir: canonicalSkillDir,
+        file: canonicalSkillFile,
+        sha256: bundledHash,
+        installedAt: existingCanonicalManifest?.installedAt ?? nowIso,
+      },
+    };
+  }
+
+  if (dryRun) {
+    return {
+      safe: true,
+      action: {
+        agent: "canonical",
+        component: "skill",
+        status: "planned",
+        target: canonicalSkillFile,
+        method: "copy",
+        message:
+          existingCanonical !== null
+            ? `Would update canonical skill at ${canonicalSkillFile}`
+            : `Would install canonical skill to ${canonicalSkillFile}`,
+      },
+      nextCanonicalSkill: existingCanonicalManifest,
+    };
+  }
+
+  let backupPath: string | undefined;
+  if (existingCanonical !== null) {
+    backupPath = await createConfigBackup(canonicalSkillFile, stateOpts);
+  }
+  await mkdir(canonicalSkillDir, { recursive: true });
+  await writeFileAtomic(canonicalSkillFile, bundledContent, { mode: 0o644 });
+
+  return {
+    safe: true,
+    action: {
+      agent: "canonical",
+      component: "skill",
+      status: existingCanonical !== null ? "updated" : "installed",
+      target: canonicalSkillFile,
+      method: "copy",
+      ...(backupPath ? { backupPath } : {}),
+      message:
+        existingCanonical !== null
+          ? `Updated canonical skill at ${canonicalSkillFile}`
+          : `Installed canonical skill to ${canonicalSkillFile}`,
+    },
+    ...(backupPath ? { backupPath } : {}),
+    nextCanonicalSkill: {
+      dir: canonicalSkillDir,
+      file: canonicalSkillFile,
+      sha256: bundledHash,
+      installedAt: nowIso,
+    },
+  };
+}
+
 async function installAgentSkill(options: {
+  readonly homeDir: string;
   readonly spec: AgentSpec;
   readonly canonicalSkillDir: string;
   readonly bundledContent: string;
@@ -153,9 +397,31 @@ async function installAgentSkill(options: {
   action: SetupActionItem;
   mode?: SkillInstallMode;
   backupPath?: string;
+  warning?: string;
 }> {
-  const { spec, canonicalSkillDir, bundledContent, bundledHash } = options;
+  const { homeDir, spec, canonicalSkillDir, bundledContent, bundledHash } = options;
   const targetDir = spec.skillTargetDir;
+
+  const parentSafety = await validatePathChainUnderHome({
+    homeDir,
+    targetPath: targetDir,
+    checkTarget: "none",
+  });
+  if (!parentSafety.safe) {
+    const warning = `Security warning: skipped installing ${spec.displayName} skill at "${targetDir}": ${parentSafety.reason}.`;
+    return {
+      action: {
+        agent: spec.id,
+        component: "skill",
+        status: "skipped",
+        target: targetDir,
+        message: warning,
+      },
+      warning,
+    };
+  }
+
+  const managedByWtlane = isManagedSkillEntry(options.existingManifestEntry?.skill, targetDir);
 
   let existingStat: Awaited<ReturnType<typeof lstat>> | null = null;
   try {
@@ -183,7 +449,7 @@ async function installAgentSkill(options: {
         };
       }
       // Symlink points elsewhere: only replace if previously managed by wtlane.
-      if (!options.existingManifestEntry?.skill) {
+      if (!managedByWtlane) {
         return {
           action: {
             agent: spec.id,
@@ -194,7 +460,37 @@ async function installAgentSkill(options: {
           },
         };
       }
+    } else if (!managedByWtlane) {
+      // Protect user-authored unmanaged directory or file at targetDir; never silently overwrite or delete.
+      const kind = existingStat.isDirectory() ? "directory" : "file";
+      return {
+        action: {
+          agent: spec.id,
+          component: "skill",
+          status: "skipped",
+          target: targetDir,
+          message: `Skipped ${targetDir}: existing ${kind} is not managed by wtlane (preserving user content; remove or rename it to let wtlane manage this skill)`,
+        },
+      };
     } else if (existingStat.isDirectory()) {
+      const targetSafety = await validatePathChainUnderHome({
+        homeDir,
+        targetPath: targetDir,
+        checkTarget: "directory",
+      });
+      if (!targetSafety.safe) {
+        const warning = `Security warning: skipped updating ${spec.displayName} skill at "${targetDir}": ${targetSafety.reason}.`;
+        return {
+          action: {
+            agent: spec.id,
+            component: "skill",
+            status: "skipped",
+            target: targetDir,
+            message: warning,
+          },
+          warning,
+        };
+      }
       const existingSkillFile = path.join(targetDir, "SKILL.md");
       const existingSkillContent = await readFileIfExists(existingSkillFile);
       if (existingSkillContent !== null && sha256Hex(existingSkillContent) === bundledHash) {
@@ -208,17 +504,6 @@ async function installAgentSkill(options: {
             message: `Skill copy at ${targetDir} is already up to date`,
           },
           mode: "copy",
-        };
-      }
-      if (!options.existingManifestEntry?.skill && existingSkillContent === null) {
-        return {
-          action: {
-            agent: spec.id,
-            component: "skill",
-            status: "skipped",
-            target: targetDir,
-            message: `Skipped ${targetDir}: directory exists without a wtlane SKILL.md`,
-          },
         };
       }
     } else {
@@ -385,6 +670,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
 
   let bundledContent = "";
   let bundledHash = "";
+  let canonicalSkillSafe = true;
 
   // 1. Canonical Skill installation (~/.agents/skills/wtlane/SKILL.md)
   if (installSkills) {
@@ -392,61 +678,26 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
     bundledContent = await readFile(bundledSkillPath, "utf8");
     bundledHash = sha256Hex(bundledContent);
 
-    const existingCanonical = await readFileIfExists(canonicalSkillFile);
-    if (existingCanonical !== null && sha256Hex(existingCanonical) === bundledHash) {
-      actions.push({
-        agent: "canonical",
-        component: "skill",
-        status: "unchanged",
-        target: canonicalSkillFile,
-        method: "copy",
-        message: `Canonical skill at ${canonicalSkillFile} is already up to date`,
-      });
-      nextCanonicalSkill = {
-        dir: canonicalSkillDir,
-        file: canonicalSkillFile,
-        sha256: bundledHash,
-        installedAt: loadedManifest.canonicalSkill?.installedAt ?? nowIso,
-      };
-    } else if (dryRun) {
-      actions.push({
-        agent: "canonical",
-        component: "skill",
-        status: "planned",
-        target: canonicalSkillFile,
-        method: "copy",
-        message:
-          existingCanonical !== null
-            ? `Would update canonical skill at ${canonicalSkillFile}`
-            : `Would install canonical skill to ${canonicalSkillFile}`,
-      });
-    } else {
-      let backupPath: string | undefined;
-      if (existingCanonical !== null) {
-        backupPath = await createConfigBackup(canonicalSkillFile, stateOpts);
-        backups.push(backupPath);
-      }
-      await mkdir(canonicalSkillDir, { recursive: true });
-      await writeFileAtomic(canonicalSkillFile, bundledContent, { mode: 0o644 });
-      actions.push({
-        agent: "canonical",
-        component: "skill",
-        status: existingCanonical !== null ? "updated" : "installed",
-        target: canonicalSkillFile,
-        method: "copy",
-        ...(backupPath ? { backupPath } : {}),
-        message:
-          existingCanonical !== null
-            ? `Updated canonical skill at ${canonicalSkillFile}`
-            : `Installed canonical skill to ${canonicalSkillFile}`,
-      });
-      nextCanonicalSkill = {
-        dir: canonicalSkillDir,
-        file: canonicalSkillFile,
-        sha256: bundledHash,
-        installedAt: nowIso,
-      };
+    const canonicalRes = await installCanonicalSkill({
+      homeDir,
+      canonicalSkillDir,
+      canonicalSkillFile,
+      bundledContent,
+      bundledHash,
+      existingCanonicalManifest: loadedManifest.canonicalSkill,
+      dryRun,
+      nowIso,
+      stateOpts,
+    });
+    canonicalSkillSafe = canonicalRes.safe;
+    actions.push(canonicalRes.action);
+    if (canonicalRes.backupPath) {
+      backups.push(canonicalRes.backupPath);
     }
+    if (canonicalRes.warning) {
+      warnings.push(canonicalRes.warning);
+    }
+    nextCanonicalSkill = canonicalRes.nextCanonicalSkill;
   }
 
   let claudeHooksActiveInRun = false;
@@ -466,33 +717,47 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
 
     // 2a. Skill symlink/copy
     if (installSkills) {
-      const skillRes = await installAgentSkill({
-        spec,
-        canonicalSkillDir,
-        bundledContent,
-        bundledHash,
-        existingManifestEntry: prevEntry,
-        dryRun,
-        stateOpts,
-        symlinkFn,
-      });
-      actions.push(skillRes.action);
-      if (skillRes.backupPath) {
-        backups.push(skillRes.backupPath);
-      }
-      if (
-        !dryRun &&
-        skillRes.mode &&
-        (skillRes.action.status === "installed" ||
-          skillRes.action.status === "updated" ||
-          skillRes.action.status === "unchanged")
-      ) {
-        updatedSkill = {
-          path: spec.skillTargetDir,
-          mode: skillRes.mode,
-          canonicalTarget: canonicalSkillDir,
-          installedAt: prevEntry.skill?.installedAt ?? nowIso,
-        };
+      if (!canonicalSkillSafe) {
+        actions.push({
+          agent: spec.id,
+          component: "skill",
+          status: "skipped",
+          target: spec.skillTargetDir,
+          message: `Skipped ${spec.skillTargetDir}: canonical skill path ${canonicalSkillDir} failed safety check`,
+        });
+      } else {
+        const skillRes = await installAgentSkill({
+          homeDir,
+          spec,
+          canonicalSkillDir,
+          bundledContent,
+          bundledHash,
+          existingManifestEntry: prevEntry,
+          dryRun,
+          stateOpts,
+          symlinkFn,
+        });
+        actions.push(skillRes.action);
+        if (skillRes.backupPath) {
+          backups.push(skillRes.backupPath);
+        }
+        if (skillRes.warning) {
+          warnings.push(skillRes.warning);
+        }
+        if (
+          !dryRun &&
+          skillRes.mode &&
+          (skillRes.action.status === "installed" ||
+            skillRes.action.status === "updated" ||
+            skillRes.action.status === "unchanged")
+        ) {
+          updatedSkill = {
+            path: spec.skillTargetDir,
+            mode: skillRes.mode,
+            canonicalTarget: canonicalSkillDir,
+            installedAt: prevEntry.skill?.installedAt ?? nowIso,
+          };
+        }
       }
     }
 
@@ -776,6 +1041,7 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
 
   const allSpecs = buildAgentSpecs(homeDir);
   const specById = new Map<AgentId, AgentSpec>(allSpecs.map((s) => [s.id, s]));
+  const expectedCanonicalSkillDir = path.resolve(resolveCanonicalSkillDir(homeDir));
   const canonicalSkillFile = resolveCanonicalSkillFile(homeDir);
 
   const {
@@ -972,105 +1238,148 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
 
     // 3. Uninstall Skill if present in manifest
     if (entry.skill && uninstallSkills) {
-      const skillPath = entry.skill.path;
-      let targetStat: Awaited<ReturnType<typeof lstat>> | null = null;
-      try {
-        targetStat = await lstat(skillPath);
-      } catch (error) {
-        if (!(isErrnoException(error) && error.code === "ENOENT")) {
-          throw error;
-        }
-      }
+      const manifestSkillPath = entry.skill.path;
+      const expectedSkillPath = spec ? path.resolve(spec.skillTargetDir) : null;
 
-      if (!targetStat) {
+      // Never trust arbitrary paths from setup-manifest.json: require an exact match
+      // against the known agent skill target directory.
+      if (!spec || !expectedSkillPath || path.resolve(manifestSkillPath) !== expectedSkillPath) {
+        const warning = `Security warning: skipped removing ${agentId} skill at "${manifestSkillPath}" because it does not match expected target "${spec?.skillTargetDir ?? "(unknown agent)"}".`;
+        warnings.push(warning);
         actions.push({
           agent: agentId,
           component: "skill",
-          status: "unchanged",
-          target: skillPath,
+          status: "skipped",
+          target: manifestSkillPath,
           method: entry.skill.mode,
-          message: `${skillPath} already absent`,
+          message: warning,
         });
-        if (!dryRun) {
-          remainingSkill = undefined;
-        }
-      } else if (entry.skill.mode === "symlink") {
-        if (!targetStat.isSymbolicLink()) {
-          actions.push({
-            agent: agentId,
-            component: "skill",
-            status: "skipped",
-            target: skillPath,
-            method: "symlink",
-            message: `Skipped removing ${skillPath}: expected a symlink managed by wtlane`,
-          });
-        } else {
-          const matchesCanonical = await resolveLinkPointsToDir(
-            skillPath,
-            entry.skill.canonicalTarget,
-          );
-          if (!matchesCanonical) {
-            actions.push({
-              agent: agentId,
-              component: "skill",
-              status: "skipped",
-              target: skillPath,
-              method: "symlink",
-              message: `Skipped removing ${skillPath}: symlink no longer points to ${entry.skill.canonicalTarget}`,
-            });
-          } else if (dryRun) {
-            actions.push({
-              agent: agentId,
-              component: "skill",
-              status: "planned",
-              target: skillPath,
-              method: "symlink",
-              message: `Would remove skill symlink ${skillPath}`,
-            });
-          } else {
-            await unlink(skillPath);
-            actions.push({
-              agent: agentId,
-              component: "skill",
-              status: "removed",
-              target: skillPath,
-              method: "symlink",
-              message: `Removed skill symlink ${skillPath}`,
-            });
-            remainingSkill = undefined;
-          }
-        }
       } else {
-        // mode === "copy"
-        if (!targetStat.isDirectory() || targetStat.isSymbolicLink()) {
+        const chainSafety = await validatePathChainUnderHome({
+          homeDir,
+          targetPath: expectedSkillPath,
+          checkTarget: entry.skill.mode === "copy" ? "directory" : "none",
+        });
+
+        if (!chainSafety.safe) {
+          const warning = `Security warning: skipped removing ${agentId} skill at "${expectedSkillPath}": ${chainSafety.reason}.`;
+          warnings.push(warning);
           actions.push({
             agent: agentId,
             component: "skill",
             status: "skipped",
-            target: skillPath,
-            method: "copy",
-            message: `Skipped removing ${skillPath}: expected a copied skill directory`,
-          });
-        } else if (dryRun) {
-          actions.push({
-            agent: agentId,
-            component: "skill",
-            status: "planned",
-            target: skillPath,
-            method: "copy",
-            message: `Would remove copied skill directory ${skillPath}`,
+            target: expectedSkillPath,
+            method: entry.skill.mode,
+            message: warning,
           });
         } else {
-          await rm(skillPath, { recursive: true, force: true });
-          actions.push({
-            agent: agentId,
-            component: "skill",
-            status: "removed",
-            target: skillPath,
-            method: "copy",
-            message: `Removed copied skill directory ${skillPath}`,
-          });
-          remainingSkill = undefined;
+          let targetStat: Awaited<ReturnType<typeof lstat>> | null = null;
+          try {
+            targetStat = await lstat(expectedSkillPath);
+          } catch (error) {
+            if (!(isErrnoException(error) && error.code === "ENOENT")) {
+              throw error;
+            }
+          }
+
+          if (!targetStat) {
+            actions.push({
+              agent: agentId,
+              component: "skill",
+              status: "unchanged",
+              target: expectedSkillPath,
+              method: entry.skill.mode,
+              message: `${expectedSkillPath} already absent`,
+            });
+            if (!dryRun) {
+              remainingSkill = undefined;
+            }
+          } else if (entry.skill.mode === "symlink") {
+            if (!targetStat.isSymbolicLink()) {
+              actions.push({
+                agent: agentId,
+                component: "skill",
+                status: "skipped",
+                target: expectedSkillPath,
+                method: "symlink",
+                message: `Skipped removing ${expectedSkillPath}: expected a symlink managed by wtlane`,
+              });
+            } else {
+              const expectedCanonicalTarget =
+                path.resolve(entry.skill.canonicalTarget) === expectedCanonicalSkillDir
+                  ? expectedCanonicalSkillDir
+                  : null;
+              const matchesCanonical = expectedCanonicalTarget
+                ? await resolveLinkPointsToDir(expectedSkillPath, expectedCanonicalTarget)
+                : false;
+              if (!matchesCanonical) {
+                const warning = `Security warning: skipped removing ${expectedSkillPath}: symlink does not point to canonical skill directory "${expectedCanonicalSkillDir}".`;
+                warnings.push(warning);
+                actions.push({
+                  agent: agentId,
+                  component: "skill",
+                  status: "skipped",
+                  target: expectedSkillPath,
+                  method: "symlink",
+                  message: warning,
+                });
+              } else if (dryRun) {
+                actions.push({
+                  agent: agentId,
+                  component: "skill",
+                  status: "planned",
+                  target: expectedSkillPath,
+                  method: "symlink",
+                  message: `Would remove skill symlink ${expectedSkillPath}`,
+                });
+              } else {
+                await unlink(expectedSkillPath);
+                actions.push({
+                  agent: agentId,
+                  component: "skill",
+                  status: "removed",
+                  target: expectedSkillPath,
+                  method: "symlink",
+                  message: `Removed skill symlink ${expectedSkillPath}`,
+                });
+                remainingSkill = undefined;
+              }
+            }
+          } else {
+            // mode === "copy"
+            if (!targetStat.isDirectory() || targetStat.isSymbolicLink()) {
+              const warning = `Security warning: skipped removing ${expectedSkillPath}: expected a regular copied skill directory.`;
+              warnings.push(warning);
+              actions.push({
+                agent: agentId,
+                component: "skill",
+                status: "skipped",
+                target: expectedSkillPath,
+                method: "copy",
+                message: warning,
+              });
+            } else if (dryRun) {
+              actions.push({
+                agent: agentId,
+                component: "skill",
+                status: "planned",
+                target: expectedSkillPath,
+                method: "copy",
+                message: `Would remove copied skill directory ${expectedSkillPath}`,
+              });
+            } else {
+              await rm(expectedSkillPath, { recursive: true, force: true });
+              actions.push({
+                agent: agentId,
+                component: "skill",
+                status: "removed",
+                target: expectedSkillPath,
+                method: "copy",
+                message: `Removed copied skill directory ${expectedSkillPath}`,
+              });
+              remainingSkill = undefined;
+            }
+          }
         }
       }
     }
@@ -1091,46 +1400,77 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
   const anyRemainingSkill = Object.values(nextAgents).some((entry) => Boolean(entry?.skill));
 
   if (manifest.canonicalSkill && uninstallSkills && !anyRemainingSkill) {
-    const canonicalDir = manifest.canonicalSkill.dir;
-    let dirStat: Awaited<ReturnType<typeof lstat>> | null = null;
-    try {
-      dirStat = await lstat(canonicalDir);
-    } catch (error) {
-      if (!(isErrnoException(error) && error.code === "ENOENT")) {
-        throw error;
-      }
-    }
-
-    if (!dirStat) {
-      if (!dryRun) {
-        nextCanonicalSkill = undefined;
-      }
-    } else if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    const manifestCanonicalDir = manifest.canonicalSkill.dir;
+    if (path.resolve(manifestCanonicalDir) !== expectedCanonicalSkillDir) {
+      const warning = `Security warning: skipped removing canonical skill directory "${manifestCanonicalDir}" because it does not match expected path "${expectedCanonicalSkillDir}".`;
+      warnings.push(warning);
       actions.push({
         agent: "canonical",
         component: "skill",
         status: "skipped",
-        target: canonicalDir,
-        message: `Skipped removing canonical skill ${canonicalDir}: not a regular directory`,
-      });
-    } else if (dryRun) {
-      actions.push({
-        agent: "canonical",
-        component: "skill",
-        status: "planned",
-        target: canonicalDir,
-        message: `Would remove canonical skill directory ${canonicalDir}`,
+        target: manifestCanonicalDir,
+        message: warning,
       });
     } else {
-      await rm(canonicalDir, { recursive: true, force: true });
-      actions.push({
-        agent: "canonical",
-        component: "skill",
-        status: "removed",
-        target: canonicalDir,
-        message: `Removed canonical skill directory ${canonicalDir}`,
+      const canonicalSafety = await validatePathChainUnderHome({
+        homeDir,
+        targetPath: expectedCanonicalSkillDir,
+        checkTarget: "directory",
       });
-      nextCanonicalSkill = undefined;
+      if (!canonicalSafety.safe) {
+        const warning = `Security warning: skipped removing canonical skill directory "${expectedCanonicalSkillDir}": ${canonicalSafety.reason}.`;
+        warnings.push(warning);
+        actions.push({
+          agent: "canonical",
+          component: "skill",
+          status: "skipped",
+          target: expectedCanonicalSkillDir,
+          message: warning,
+        });
+      } else {
+        let dirStat: Awaited<ReturnType<typeof lstat>> | null = null;
+        try {
+          dirStat = await lstat(expectedCanonicalSkillDir);
+        } catch (error) {
+          if (!(isErrnoException(error) && error.code === "ENOENT")) {
+            throw error;
+          }
+        }
+
+        if (!dirStat) {
+          if (!dryRun) {
+            nextCanonicalSkill = undefined;
+          }
+        } else if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+          const warning = `Security warning: skipped removing canonical skill directory "${expectedCanonicalSkillDir}": not a regular directory.`;
+          warnings.push(warning);
+          actions.push({
+            agent: "canonical",
+            component: "skill",
+            status: "skipped",
+            target: expectedCanonicalSkillDir,
+            message: warning,
+          });
+        } else if (dryRun) {
+          actions.push({
+            agent: "canonical",
+            component: "skill",
+            status: "planned",
+            target: expectedCanonicalSkillDir,
+            message: `Would remove canonical skill directory ${expectedCanonicalSkillDir}`,
+          });
+        } else {
+          await rm(expectedCanonicalSkillDir, { recursive: true, force: true });
+          actions.push({
+            agent: "canonical",
+            component: "skill",
+            status: "removed",
+            target: expectedCanonicalSkillDir,
+            message: `Removed canonical skill directory ${expectedCanonicalSkillDir}`,
+          });
+          nextCanonicalSkill = undefined;
+        }
+      }
     }
   }
 
