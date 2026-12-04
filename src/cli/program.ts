@@ -28,8 +28,16 @@ import {
 } from "../core/orchestrator.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
+import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
+import { runHook } from "../hooks/index.js";
 import { runMcpStdioServer } from "../mcp/index.js";
 import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
+import {
+  runSetup,
+  runSetupStatus,
+  runSetupUninstall,
+  type SetupCliRunner,
+} from "../setup/index.js";
 import { resolveGlobalConfigPath } from "../utils/xdg.js";
 import {
   CliError,
@@ -95,6 +103,19 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     name: "config",
     description: "Inspect effective resolved configuration, source layer, and artifact storage",
   },
+  {
+    name: "setup",
+    description:
+      "Detect installed AI coding agents and configure global wtlane Skill, MCP, and optional hooks",
+  },
+  {
+    name: "hook",
+    description: "Run lightweight deterministic hooks for Claude Code and Cursor",
+  },
+  {
+    name: "wt",
+    description: "Create or remove git worktrees with automatic wtlane up / down lifecycle",
+  },
 ] as const;
 
 export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
@@ -106,6 +127,9 @@ export interface CreateProgramOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   stateDir?: string;
+  homeDir?: string;
+  setupCliRunner?: SetupCliRunner;
+  hookStdin?: string;
 }
 
 function toWorkspaceInfo(worktree: WorktreeInfo | null, slug?: string): JsonWorkspaceInfo | null {
@@ -1237,6 +1261,408 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         handleCommandError("config show", asJson, error);
       }
     });
+
+  // 12. setup
+  program
+    .command("setup")
+    .description(getSubcommandDescription("setup"))
+    .option(
+      "--agents <list>",
+      "Comma-separated agent filter (claude,codex,cursor,gemini,antigravity,opencode,windsurf)",
+    )
+    .option("--skills-only", "Install or remove only the global wtlane Skill")
+    .option("--mcp-only", "Install or remove only the global wtlane MCP Server")
+    .option(
+      "--with-hooks",
+      "Opt-in: also install lightweight non-blocking (advise) hooks for Claude Code and Cursor",
+    )
+    .option("--dry-run", "Preview planned setup or uninstall actions without modifying any files")
+    .option("--status", "Inspect detected agents, Skill/MCP/Hook status, and PATH reachability")
+    .option("--uninstall", "Cleanly remove wtlane-managed Skills, MCP entries, and Hooks")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: {
+        agents?: string;
+        skillsOnly?: boolean;
+        mcpOnly?: boolean;
+        withHooks?: boolean;
+        dryRun?: boolean;
+        status?: boolean;
+        uninstall?: boolean;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const setupOpts = {
+            agents: cmdOpts.agents ? [cmdOpts.agents] : undefined,
+            skillsOnly: Boolean(cmdOpts.skillsOnly),
+            mcpOnly: Boolean(cmdOpts.mcpOnly),
+            withHooks: Boolean(cmdOpts.withHooks),
+            dryRun: Boolean(cmdOpts.dryRun),
+            status: Boolean(cmdOpts.status),
+            uninstall: Boolean(cmdOpts.uninstall),
+            env: baseEnv,
+            ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+            ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+            ...(options.setupCliRunner ? { cliRunner: options.setupCliRunner } : {}),
+          };
+
+          if (cmdOpts.status) {
+            const status = await runSetupStatus(setupOpts);
+            emitWarnings(status.warnings);
+
+            if (asJson) {
+              const envelope = createSuccessEnvelope(
+                "setup",
+                null,
+                {
+                  mode: "status",
+                  wtlane_in_path: status.wtlaneInPath,
+                  wtlane_path: status.wtlanePath,
+                  manifest_path: status.manifestPath,
+                  manifest_exists: status.manifestExists,
+                  canonical_skill: status.canonicalSkill,
+                  agents: status.agents,
+                },
+                status.warnings,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              writeStdout(
+                `wtlane in PATH:  ${status.wtlaneInPath ? `yes (${status.wtlanePath})` : "no"}\n`,
+              );
+              writeStdout(
+                `Canonical skill: ${status.canonicalSkill.exists ? (status.canonicalSkill.inSync ? "in sync" : "out of sync") : "not installed"} (${status.canonicalSkill.path})\n`,
+              );
+              writeStdout(
+                `Setup manifest:  ${status.manifestExists ? status.manifestPath : "(none)"}\n`,
+              );
+              for (const agent of status.agents) {
+                const detLabel = agent.detected ? "detected" : "not detected";
+                const skillLabel = agent.skill.mode
+                  ? `${agent.skill.status} (${agent.skill.mode})`
+                  : agent.skill.status;
+                const mcpLabel = agent.mcp.method
+                  ? `${agent.mcp.status} (${agent.mcp.method})`
+                  : agent.mcp.status;
+                const hooksLabel = agent.hooks.supported ? agent.hooks.status : "n/a";
+                writeStdout(
+                  `  ${agent.displayName} [${detLabel}]: skill=${skillLabel}, mcp=${mcpLabel}, hooks=${hooksLabel}\n`,
+                );
+              }
+            }
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          const result = cmdOpts.uninstall
+            ? await runSetupUninstall(setupOpts)
+            : await runSetup(setupOpts);
+
+          emitWarnings(result.warnings);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "setup",
+              null,
+              {
+                mode: result.mode,
+                dry_run: result.dryRun,
+                manifest_path: result.manifestPath,
+                canonical_skill_path: result.canonicalSkillPath,
+                detected_agents: result.detectedAgents,
+                actions: result.actions,
+                backups: result.backups,
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const prefix = result.dryRun ? "[dry-run] " : "";
+            if (result.actions.length === 0) {
+              writeStdout(
+                result.mode === "uninstall"
+                  ? `${prefix}No wtlane-managed setup items found to uninstall.\n`
+                  : `${prefix}No supported coding agents detected on this machine; nothing was modified.\n`,
+              );
+            } else {
+              writeStdout(
+                `${prefix}wtlane setup (${result.mode}) completed with ${result.actions.length} action(s):\n`,
+              );
+              for (const action of result.actions) {
+                writeStdout(
+                  `  [${action.status.toUpperCase()}] (${action.agent}/${action.component}) ${action.message}\n`,
+                );
+                if (action.backupPath) {
+                  writeStdout(`      backup: ${action.backupPath}\n`);
+                }
+                if (action.manualSnippet) {
+                  writeStdout(`      manual snippet:\n${action.manualSnippet}\n`);
+                }
+              }
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("setup", asJson, error);
+        }
+      },
+    );
+
+  // 13. hook
+  const hookCmd = program.command("hook").description(getSubcommandDescription("hook"));
+
+  hookCmd
+    .command("claude-session-start")
+    .description("Emit read-only wtlane context reminder on Claude Code SessionStart")
+    .action(async () => {
+      const result = await runHook({
+        event: "claude-session-start",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("claude-pre-tool")
+    .description("Advise (or enforce) wtlane exec wrapping on Claude Code PreToolUse (Bash)")
+    .action(async () => {
+      const result = await runHook({
+        event: "claude-pre-tool",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("cursor-before-shell")
+    .description("Advise (or enforce) wtlane exec wrapping on Cursor beforeShellExecution")
+    .action(async () => {
+      const result = await runHook({
+        event: "cursor-before-shell",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  // 14. wt (add / remove)
+  const wtCmd = program.command("wt").description(getSubcommandDescription("wt"));
+
+  wtCmd
+    .command("add")
+    .description("Create a git worktree and automatically run wtlane up (unless --no-up)")
+    .passThroughOptions()
+    .allowUnknownOption(true)
+    .option("--no-up", "Skip running wtlane up after creating the git worktree")
+    .option("--json", "Output machine-readable JSON envelope")
+    .argument("<path>", "Path for the new git worktree")
+    .argument(
+      "[gitArgs...]",
+      "Additional arguments forwarded to `git worktree add` (e.g. -b <branch>)",
+    )
+    .action(
+      async (
+        targetPath: string,
+        rawGitArgs: string[],
+        cmdOpts: { up?: boolean; json?: boolean },
+      ) => {
+        let noUp = cmdOpts.up === false;
+        let asJson = Boolean(cmdOpts.json);
+        const forwardedGitArgs: string[] = [];
+        let pastSeparator = false;
+
+        for (const arg of rawGitArgs) {
+          if (!pastSeparator && arg === "--") {
+            pastSeparator = true;
+            forwardedGitArgs.push(arg);
+            continue;
+          }
+          if (!pastSeparator && arg === "--no-up") {
+            noUp = true;
+            continue;
+          }
+          if (!pastSeparator && arg === "--json") {
+            asJson = true;
+            continue;
+          }
+          forwardedGitArgs.push(arg);
+        }
+
+        try {
+          const result = await runWtAdd({
+            targetPath,
+            gitArgs: forwardedGitArgs,
+            cwd: baseCwd,
+            noUp,
+            env: baseEnv,
+            registry: registryOpts,
+          });
+
+          emitWarnings(result.warnings);
+
+          if (result.fuseBlocked) {
+            const payload = {
+              worktree_created: true,
+              worktree_path: result.worktreePath,
+              up_skipped: false,
+              up_blocked_by_fuse: true,
+              violations: result.fuseBlocked.violations,
+            };
+            if (asJson) {
+              const envelope = createErrorEnvelope(
+                "wt add",
+                { path: result.worktreePath, is_primary: false },
+                {
+                  code: "PRIMARY_DB_FUSE",
+                  message: result.fuseBlocked.message,
+                  details: {
+                    worktree_created: true,
+                    worktree_path: result.worktreePath,
+                    violations: result.fuseBlocked.violations,
+                  },
+                },
+                result.warnings,
+                payload,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              writeStderr(
+                `Created worktree at ${result.worktreePath} (preserved on disk), but automatic "wtlane up" was blocked:\n${result.fuseBlocked.message}\n`,
+              );
+            }
+            setExitCode(EXIT_ERROR);
+            return;
+          }
+
+          const workspace = result.upResult
+            ? toWorkspaceInfo(result.upResult.worktree, result.upResult.slug)
+            : { path: result.worktreePath, is_primary: false };
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "wt add",
+              workspace,
+              {
+                worktree_created: true,
+                worktree_path: result.worktreePath,
+                up_skipped: result.upSkipped,
+                ...(result.upResult
+                  ? {
+                      config_source: result.upResult.configSource,
+                      artifact_storage: result.upResult.artifactStorage,
+                      slot: result.upResult.slot,
+                      ports: result.upResult.ports,
+                      resources: result.upResult.resources,
+                      routes: result.upResult.routes,
+                    }
+                  : {}),
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (result.upSkipped) {
+            writeStdout(
+              `Created worktree at ${result.worktreePath} (skipped "wtlane up" due to --no-up)\n`,
+            );
+          } else if (result.upResult) {
+            writeStdout(
+              `Created worktree "${result.upResult.slug}" at ${result.worktreePath} (slot ${result.upResult.slot}, config=${result.upResult.configSource})\n`,
+            );
+            const portEntries = Object.entries(result.upResult.ports);
+            if (portEntries.length > 0) {
+              writeStdout(`  Ports: ${portEntries.map(([k, v]) => `${k}=${v}`).join(", ")}\n`);
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("wt add", asJson, error);
+        }
+      },
+    );
+
+  wtCmd
+    .command("remove")
+    .description("Run wtlane down on a worktree and then remove it via `git worktree remove`")
+    .option("--force", "Force removal via `git worktree remove --force`")
+    .option("--keep-state", "Keep isolated state resources intact during wtlane down")
+    .option("--json", "Output machine-readable JSON envelope")
+    .argument("<path>", "Path of the git worktree to remove")
+    .action(
+      async (
+        targetPath: string,
+        cmdOpts: { force?: boolean; keepState?: boolean; json?: boolean },
+      ) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runWtRemove({
+            targetPath,
+            cwd: baseCwd,
+            force: Boolean(cmdOpts.force),
+            keepState: Boolean(cmdOpts.keepState),
+            env: baseEnv,
+            registry: registryOpts,
+          });
+
+          emitWarnings(result.warnings);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "wt remove",
+              result.downResult ? toWorkspaceInfo(result.downResult.worktree) : null,
+              {
+                worktree_path: result.worktreePath,
+                removed: result.removed,
+                force: result.force,
+                keep_state: result.keepState,
+                down_skipped: result.downSkipped,
+                ...(result.downResult
+                  ? {
+                      down_removed: result.downResult.removed,
+                      workspace_state: result.downResult.workspaceState,
+                      released_slot: result.downResult.releasedSlot,
+                    }
+                  : {}),
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const stateNote = result.keepState ? " (state kept via --keep-state)" : "";
+            writeStdout(`Removed worktree ${result.worktreePath}${stateNote}\n`);
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("wt remove", asJson, error);
+        }
+      },
+    );
 
   return program;
 }

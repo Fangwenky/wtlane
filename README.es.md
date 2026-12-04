@@ -23,10 +23,10 @@ _Carriles de ejecución aislados para cada Git worktree: puertos dedicados, base
 
 ## Configúralo en un solo prompt
 
-¿Usas Claude Code, Codex, Cursor, Windsurf o Antigravity? Copia este prompt con el botón superior derecho y deja que tu agente instale y configure `wtlane` automáticamente:
+¿Usas Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode o Windsurf? Copia este prompt una sola vez para instalar y configurar `wtlane` de forma global en todos tus agentes de esta máquina:
 
 ```text
-Lee https://github.com/Fangwenky/wtlane (docs/quickstart.md y docs/configuration.md), instala wtlane, inspecciona los scripts de dev, puertos, .env, Docker Compose y servicios de Postgres/Redis/SQLite de este repositorio, genera un wtlane.toml a medida y actualiza .gitignore (sin modificar el docker-compose.yml existente ni tocar los datos de la base de datos principal, y configurando opcionalmente wtlane mcp), luego verifica con `wtlane doctor` y resúmeme cómo ejecutar y gestionar varios worktree en paralelo aquí.
+Lee https://github.com/Fangwenky/wtlane (docs/quickstart.md y docs/integrations.md), instala wtlane de forma global, ejecuta `wtlane setup` una vez para registrar el Skill global de wtlane y el servidor MCP multi-repositorio en todos los agentes de programación detectados en esta máquina (sin sobrescribir configuraciones existentes), verifica todo con `wtlane setup --status` y resúmeme cómo todos los worktrees de repositorios Git actuales y futuros funcionan aquí sin configuración ni contaminación del repositorio (y cuándo usar `wtlane init --global` para aislar Postgres, Redis o Docker Compose).
 ```
 
 ## ¿Por qué `wtlane`?
@@ -198,18 +198,22 @@ port_ref = "api"
 
 ## Referencia rápida de CLI
 
-| Comando                                                                                                                  | Descripción                                                                       |
-| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| `wtlane init [--with-wt] [--force] [--json]`                                                                             | Analiza el repo y genera `wtlane.toml` (y hooks opcionales de Worktrunk)          |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Asigna puertos, levanta drivers de estado, registra rutas y genera env aislado    |
-| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | Desmonta estado aislado, elimina rutas, libera puertos y limpia env               |
-| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | Muestra workspaces, puertos, recursos de estado, proxy activo y URLs `.localhost` |
-| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emite variables de entorno aisladas (`eval "$(wtlane env)"`)                      |
-| `wtlane exec [--worktree <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Ejecuta cualquier comando con el entorno aislado inyectado en memoria             |
-| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`              | Gestiona el proxy inverso local HTTP/WS (`portless` o integrado `:1355`)          |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | Limpia BDs, stacks Compose, puertos y rutas huérfanas de worktrees borrados       |
-| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | Audita `.gitignore`, Compose, puertos hardcodeados, drivers, proxy y loopback     |
-| `wtlane mcp [--worktree <path>]`                                                                                         | Inicia el servidor MCP stdio JSON-RPC 2.0 estrictamente de solo lectura           |
+| Comando                                                                                                                                    | Descripción                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--with-hooks] [--dry-run] [--status] [--uninstall] [--json]`                 | Detecta agentes instalados y configura Skill global, MCP multi-repo y hooks opcionales        |
+| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | Genera `wtlane.toml` (o config sidecar sin contaminación con `--global`) y hooks de Worktrunk |
+| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | Inspecciona la configuración efectiva, su capa de origen y el modo de almacenamiento          |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | Crea o elimina un git worktree ejecutando `wtlane up` / `wtlane down` automáticamente         |
+| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Asigna puertos, levanta drivers de estado, registra rutas y genera env aislado                |
+| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | Desmonta estado aislado, elimina rutas, libera puertos y limpia env                           |
+| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | Muestra workspaces, puertos, recursos de estado, proxy activo y URLs `.localhost`             |
+| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emite variables de entorno aisladas (`eval "$(wtlane env)"`)                                  |
+| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Ejecuta cualquier comando con el entorno aislado inyectado en memoria                         |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | Gestiona el proxy inverso local HTTP/WS (`portless` o integrado `:1355`)                      |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | Limpia BDs, stacks Compose, puertos y rutas huérfanas de worktrees borrados                   |
+| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | Audita `.gitignore`, Compose, puertos hardcodeados, drivers, proxy y loopback                 |
+| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | Inicia el servidor MCP stdio multi-repo JSON-RPC 2.0 (`--allow-up` opcional para ensure)      |
+| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Ejecuta hooks ligeros y deterministas para Claude Code y Cursor (`advise` por defecto)        |
 
 ## Integración MCP (Claude Code / Codex / Antigravity)
 

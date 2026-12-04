@@ -1,8 +1,74 @@
-# Configuration Reference (`wtlane.toml` v1)
+# Configuration Reference (`wtlane.toml` v1, Global Config & Sidecars)
 
-`wtlane` reads `wtlane.toml` from the active worktree root (falling back to the primary worktree root when a linked worktree has not modified it). All fields are strictly validated against schema `version = 1`.
+`wtlane` supports **zero-config** operation out of the box, zero-pollution global sidecar configs (`wtlane init --global`), global user defaults (`~/.config/wtlane/config.toml`), and repository-local `wtlane.toml` files. All configuration files are strictly validated against schema `version = 1`.
 
-## Top-Level Structure
+## Configuration Resolution Layers
+
+When you run any command in a git worktree, `wtlane` resolves effective configuration in strict priority order:
+
+1. **Explicit `--config <path>`** — fails immediately if the file does not exist.
+2. **Repository-local `wtlane.toml`** (`<worktree>/wtlane.toml` → `<primaryWorktree>/wtlane.toml`) — `config_source: "repo"`, `artifact_storage: "worktree"`.
+3. **Global Sidecar Config** (`$WTLANE_CONFIG_DIR/repos/<repoKey>.toml`, created with `wtlane init --global`) — `config_source: "sidecar"`, `artifact_storage: "state-dir"` (zero files written inside the repository).
+4. **Runtime Zero-Config Auto-Detection** (when `zero_config.enabled = true`, the default) — `config_source: "zero-config"`, `artifact_storage: "state-dir"`. Automatically infers services, ports, `.localhost` routes, and safe in-memory env delivery (`output_mode = "none"`).
+
+Undeclared `[ports]` and `[proxy]` defaults from `~/.config/wtlane/config.toml` are merged into layers 2–4 without ever overwriting explicit repository or sidecar fields.
+
+Inspect the active layer, paths, and merged settings at any time:
+
+```sh
+wtlane config show
+wtlane config show --json
+```
+
+## XDG Directories & Environment Variables
+
+| Directory      | Precedence Order                                                         | Contents                                                                                                                             |
+| -------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| **Config dir** | `$WTLANE_CONFIG_DIR` → `$XDG_CONFIG_HOME/wtlane` → `~/.config/wtlane`    | `config.toml` (global defaults), `repos/<repoKey>.toml` (sidecar configs)                                                            |
+| **State dir**  | `$WTLANE_STATE_DIR` → `$XDG_STATE_HOME/wtlane` → `~/.local/state/wtlane` | `registry.json`, `setup-manifest.json`, `backups/`, `proxy.*`, `workspaces/<workspaceId>/` (sidecar & zero-config runtime artifacts) |
+
+### Global Defaults (`~/.config/wtlane/config.toml`)
+
+Optional machine-wide configuration file:
+
+```toml
+version = 1
+
+[ports]
+pool = [14000, 19999]
+slot_size = 10
+
+[proxy]
+mode = "auto"
+port = 1355
+domain = "localhost"
+
+[zero_config]
+enabled = true
+auto_compose = false
+
+[hooks]
+mode = "advise" # "advise" (default, non-blocking) | "enforce" (opt-in deny with rewrite hint)
+```
+
+| Section / Field            | Type                                         | Default          | Description                                                                                                |
+| -------------------------- | -------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
+| `ports.pool`               | `[int, int]`                                 | `[14000, 19999]` | Default port pool used when a repo/sidecar omits `[ports].pool`.                                           |
+| `ports.slot_size`          | `int` (`1..1000`)                            | `10`             | Default ports reserved per worktree slot.                                                                  |
+| `proxy.mode`               | `"auto" \| "portless" \| "builtin" \| "off"` | `"auto"`         | Default reverse proxy mode.                                                                                |
+| `proxy.port`               | `int`                                        | `1355`           | Default built-in / portless proxy port.                                                                    |
+| `proxy.domain`             | `string`                                     | `"localhost"`    | Default DNS routing suffix.                                                                                |
+| `zero_config.enabled`      | `boolean`                                    | `true`           | Enable automatic runtime Zero-Config when no `wtlane.toml` or sidecar exists.                              |
+| `zero_config.auto_compose` | `boolean`                                    | `false`          | Reserved opt-in flag for automatic Compose discovery in Zero-Config mode.                                  |
+| `hooks.mode`               | `"advise" \| "enforce"`                      | `"advise"`       | Controls `wtlane hook claude-pre-tool` and `wtlane hook cursor-before-shell` behavior in linked worktrees. |
+
+### Zero-Pollution Sidecar Config (`wtlane init --global`)
+
+Run `wtlane init --global` inside any repository to scaffold `$WTLANE_CONFIG_DIR/repos/<repoKey>.toml` with `env.output_mode = "none"` and `artifact_storage: "state-dir"`. All generated SQLite copies and Compose override files live strictly under `$WTLANE_STATE_DIR/workspaces/<workspaceId>/`, keeping `git status` clean without modifying `.gitignore`.
+
+---
+
+## Repository / Sidecar Schema (`wtlane.toml` v1)
 
 ```toml
 version = 1
@@ -70,13 +136,13 @@ websocket = true
 
 ## `[env]`
 
-| Field             | Type                                  | Default        | Description                                                                                                                                                                                        |
-| ----------------- | ------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `base_files`      | `string[]`                            | `[".env"]`     | Base dotenv files loaded sequentially from the **primary** worktree root.                                                                                                                          |
-| `output_mode`     | `"file" \| "managed-block" \| "none"` | `"file"`       | `file`: atomic write guarded by `# Generated by wtlane`. `managed-block`: updates `# >>> wtlane managed` / `# <<< wtlane managed` in-place. `none`: in-memory only (`wtlane env` / `wtlane exec`). |
-| `target`          | `string`                              | `".env.local"` | Relative output path inside the worktree root (symlink escapes rejected).                                                                                                                          |
-| `protect_main_db` | `boolean`                             | `true`         | Enables the primary DB/Redis/SQLite/Compose safety fuse for linked worktrees.                                                                                                                      |
-| `vars`            | `Record<string, string>`              | `{}`           | Template expressions rendered in declared order.                                                                                                                                                   |
+| Field             | Type                                  | Default        | Description                                                                                                                                                                                                                                            |
+| ----------------- | ------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `base_files`      | `string[]`                            | `[".env"]`     | Base dotenv files loaded sequentially from the **primary** worktree root.                                                                                                                                                                              |
+| `output_mode`     | `"file" \| "managed-block" \| "none"` | `"file"`       | `file`: atomic write guarded by `# Generated by wtlane`. `managed-block`: updates `# >>> wtlane managed` / `# <<< wtlane managed` in-place. `none`: in-memory only (`wtlane env` / `wtlane exec`, default for Zero-Config and `wtlane init --global`). |
+| `target`          | `string`                              | `".env.local"` | Relative output path inside the worktree root (symlink escapes rejected).                                                                                                                                                                              |
+| `protect_main_db` | `boolean`                             | `true`         | Enables the primary DB/Redis/SQLite/Compose safety fuse for linked worktrees.                                                                                                                                                                          |
+| `vars`            | `Record<string, string>`              | `{}`           | Template expressions rendered in declared order.                                                                                                                                                                                                       |
 
 ### Template Variables
 
@@ -111,12 +177,12 @@ Each `[state.<name>]` block selects a `driver`:
 
 ### `driver = "sqlite"`
 
-| Field               | Default  | Description                                                                 |
-| ------------------- | -------- | --------------------------------------------------------------------------- |
-| `strategy` / `mode` | `"copy"` | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.     |
-| `source`            | —        | Relative path to source DB inside primary worktree (required for `"copy"`). |
-| `target`            | Required | Relative target DB path inside the worktree (e.g. `".wtlane/dev.db"`).      |
-| `url_env`           | —        | Optional env var name auto-bound to `file:<targetPath>`.                    |
+| Field               | Default  | Description                                                                                                                              |
+| ------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy` / `mode` | `"copy"` | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.                                                                  |
+| `source`            | —        | Relative path to source DB inside primary worktree (required for `"copy"`).                                                              |
+| `target`            | Required | Relative target DB path (placed inside worktree in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<id>/` in `sidecar`/`zero-config` mode). |
+| `url_env`           | —        | Optional env var name auto-bound to `file:<targetPath>`.                                                                                 |
 
 ### `driver = "redis"`
 
@@ -130,17 +196,17 @@ Each `[state.<name>]` block selects a `driver`:
 
 ### `driver = "docker-compose"`
 
-| Field                     | Default                                 | Description                                                                               |
-| ------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `compose_files`           | `["docker-compose.yml"]`                | One or more relative Compose files (never modified in-place).                             |
-| `project_name_prefix`     | `"wtlane_"`                             | Managed `COMPOSE_PROJECT_NAME` prefix (must start with `wtlane_`).                        |
-| `override_file`           | `".wtlane/docker-compose.override.yml"` | Generated override file path (must be distinct across multiple Compose states).           |
-| `up_args`                 | `[]`                                    | Allowlisted `docker compose up` flags (e.g. `["--wait", "--remove-orphans"]`).            |
-| `profiles`                | `[]`                                    | Compose profiles passed via `--profile`.                                                  |
-| `volumes.strategy`        | `"project_scoped"`                      | Keeps named volumes scoped to `COMPOSE_PROJECT_NAME`.                                     |
-| `volumes.external_policy` | `"warn"`                                | Static scanner policy for external/fixed-name volumes: `"warn"`, `"error"`, or `"allow"`. |
-| `volumes.down_volumes`    | `false`                                 | Pass `-v` during `docker compose down` teardown.                                          |
-| `services.<svc>.ports`    | `[]`                                    | Array of `{ container, port_ref, bind_host? }` overridden via Compose v2.20+ `!override`. |
+| Field                     | Default                                 | Description                                                                                                                                                                 |
+| ------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compose_files`           | `["docker-compose.yml"]`                | One or more relative Compose files (never modified in-place).                                                                                                               |
+| `project_name_prefix`     | `"wtlane_"`                             | Managed `COMPOSE_PROJECT_NAME` prefix (must start with `wtlane_`).                                                                                                          |
+| `override_file`           | `".wtlane/docker-compose.override.yml"` | Generated override file path (must be distinct across multiple Compose states; relocated under `$WTLANE_STATE_DIR/workspaces/<id>/` when `artifact_storage = "state-dir"`). |
+| `up_args`                 | `[]`                                    | Allowlisted `docker compose up` flags (e.g. `["--wait", "--remove-orphans"]`).                                                                                              |
+| `profiles`                | `[]`                                    | Compose profiles passed via `--profile`.                                                                                                                                    |
+| `volumes.strategy`        | `"project_scoped"`                      | Keeps named volumes scoped to `COMPOSE_PROJECT_NAME`.                                                                                                                       |
+| `volumes.external_policy` | `"warn"`                                | Static scanner policy for external/fixed-name volumes: `"warn"`, `"error"`, or `"allow"`.                                                                                   |
+| `volumes.down_volumes`    | `false`                                 | Pass `-v` during `docker compose down` teardown.                                                                                                                            |
+| `services.<svc>.ports`    | `[]`                                    | Array of `{ container, port_ref, bind_host? }` overridden via Compose v2.20+ `!override`.                                                                                   |
 
 ## `[proxy]` & `[routes.<name>]`
 

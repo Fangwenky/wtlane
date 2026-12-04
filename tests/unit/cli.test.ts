@@ -66,7 +66,7 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 11 expected subcommands with none left unimplemented", () => {
+  it("registers all 14 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -81,6 +81,9 @@ describe("wtlane CLI skeleton", () => {
       "doctor",
       "mcp",
       "config",
+      "setup",
+      "hook",
+      "wt",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });
@@ -106,7 +109,7 @@ describe("wtlane CLI skeleton", () => {
     expect(helpRes.stdout).toContain(`Usage: wtlane ${subcommand}`);
   });
 
-  it("supports proxy and config subcommand help flags", async () => {
+  it("supports proxy, config, setup, hook, and wt subcommand help flags", async () => {
     for (const sub of ["start", "stop", "status", "logs"]) {
       const res = await runCliBinary(cliBundlePath, ["proxy", sub, "--help"]);
       expect(res.code).toBe(0);
@@ -118,6 +121,20 @@ describe("wtlane CLI skeleton", () => {
     const mcpHelpRes = await runCliBinary(cliBundlePath, ["mcp", "--help"]);
     expect(mcpHelpRes.code).toBe(0);
     expect(mcpHelpRes.stdout).toContain("--allow-up");
+    const setupHelpRes = await runCliBinary(cliBundlePath, ["setup", "--help"]);
+    expect(setupHelpRes.code).toBe(0);
+    expect(setupHelpRes.stdout).toContain("--with-hooks");
+    expect(setupHelpRes.stdout).toContain("--uninstall");
+    for (const hookSub of ["claude-session-start", "claude-pre-tool", "cursor-before-shell"]) {
+      const res = await runCliBinary(cliBundlePath, ["hook", hookSub, "--help"]);
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain(`Usage: wtlane hook ${hookSub}`);
+    }
+    for (const wtSub of ["add", "remove"]) {
+      const res = await runCliBinary(cliBundlePath, ["wt", wtSub, "--help"]);
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain(`Usage: wtlane wt ${wtSub}`);
+    }
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {
