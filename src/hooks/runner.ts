@@ -186,7 +186,7 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
       const lines = [
         `[wtlane] Linked git worktree detected (${wtCheck.worktreeRoot ?? cwd}).`,
         "[wtlane] Check isolated ports and routes first via wtlane_status(cwd) (or `wtlane status --json`) instead of guessing default ports.",
-        "[wtlane] Launch dev servers, DB migrations, and Docker Compose via `wtlane exec -- <cmd>`.",
+        "[wtlane] Launch dev servers, DB migrations, tests, and Docker Compose via `wtlane exec -- <cmd>`.",
       ];
       return {
         exitCode: 0,

@@ -2,7 +2,7 @@
 name: wtlane
 description: "Isolate ports, .localhost URLs, databases (Postgres, Redis, SQLite), and Docker Compose stacks per git worktree using wtlane. Use whenever creating or removing parallel git worktrees, running parallel dev servers, tests, or DB migrations, troubleshooting port/database conflicts or hardcoded ports, inspecting isolated routes, or cleaning up worktree state resources."
 license: MIT
-compatibility: Node.js >= 22.12, Git, wtlane CLI
+compatibility: Node.js >= 22.12 (macOS, Linux, WSL2), Git, wtlane CLI
 ---
 
 # wtlane — Parallel Git Worktree Isolation
@@ -89,12 +89,13 @@ If `wtlane exec`, `wtlane up`, `wtlane env`, `wtlane wt add`, or `wtlane_ensure`
 2. Explain to the user that this linked worktree currently points at the primary worktree's
    database, Redis DB, SQLite file, or Docker Compose project, risking data loss or migration
    corruption on the main workspace.
-3. Recommend the safe fix:
-   - Run `wtlane init --global` to create a zero-pollution sidecar config
-     (`config_source: "sidecar"`, `artifact_storage: "state-dir"`) outside the repo, then
-     uncomment the needed `[state.*]` driver (`postgres`, `redis`, `sqlite`, or `docker-compose`).
-   - Or, if the repository maintains shared config, configure `[state.*]` in `wtlane.toml` via
-     `wtlane init`.
+3. Recommend the safe one-command fix:
+   - Run `wtlane init --global --auto-isolate` to automatically generate a zero-pollution
+     sidecar config (`config_source: "sidecar"`, `artifact_storage: "state-dir"`) with active
+     Postgres, SQLite, or Redis `[state.*]` drivers (env var names only, never plaintext secrets)
+     while leaving `git status` untouched, then re-run your command.
+   - Or, if the repository maintains shared config, run `wtlane init --auto-isolate` (or edit
+     `[state.*]` in `wtlane.toml`).
 
 Only proceed with shared primary state if the user explicitly confirms the risk and approves
 the override themselves.
@@ -127,6 +128,6 @@ the override themselves.
 | Diagnose repo & hardcoded ports      | `wtlane_doctor({ cwd })`                           | `wtlane doctor --json`                         |
 | Ensure lane is provisioned           | `wtlane_ensure({ cwd })` _(requires `--allow-up`)_ | `wtlane up`                                    |
 | Run dev server / tests / scripts     | —                                                  | `wtlane exec -- <cmd>`                         |
-| Create zero-pollution sidecar config | —                                                  | `wtlane init --global`                         |
+| Auto-isolate DB/cache (sidecar)      | —                                                  | `wtlane init --global --auto-isolate`          |
 | Tear down worktree resources         | —                                                  | `wtlane down`                                  |
 | Garbage-collect deleted worktrees    | —                                                  | `wtlane gc --dry-run` / `wtlane gc`            |

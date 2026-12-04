@@ -47,6 +47,16 @@ export {
 } from "./docker-compose/index.js";
 export { DriverError, type DriverErrorCode, formatSanitizedError } from "./errors.js";
 export {
+  defaultLifecycleCommandRunner,
+  type ExecuteDriverLifecycleCommandParams,
+  executeDriverLifecycleCommand,
+  type LifecycleCommandExecution,
+  type LifecycleCommandRunner,
+  type LifecycleCommandRunOptions,
+  type LifecycleCommandRunResult,
+  type LifecycleCommandStep,
+} from "./lifecycle-cmd.js";
+export {
   assertPgTeardownAllowed,
   buildPostgresConnectionUrl,
   buildPostgresIsolatedName,

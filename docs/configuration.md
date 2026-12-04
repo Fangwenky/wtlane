@@ -51,20 +51,22 @@ auto_compose = false
 mode = "advise" # "advise" (default, non-blocking) | "enforce" (opt-in deny with rewrite hint)
 ```
 
-| Section / Field            | Type                                         | Default          | Description                                                                                                |
-| -------------------------- | -------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------- |
-| `ports.pool`               | `[int, int]`                                 | `[14000, 19999]` | Default port pool used when a repo/sidecar omits `[ports].pool`.                                           |
-| `ports.slot_size`          | `int` (`1..1000`)                            | `10`             | Default ports reserved per worktree slot.                                                                  |
-| `proxy.mode`               | `"auto" \| "portless" \| "builtin" \| "off"` | `"auto"`         | Default reverse proxy mode.                                                                                |
-| `proxy.port`               | `int`                                        | `1355`           | Default built-in / portless proxy port.                                                                    |
-| `proxy.domain`             | `string`                                     | `"localhost"`    | Default DNS routing suffix.                                                                                |
-| `zero_config.enabled`      | `boolean`                                    | `true`           | Enable automatic runtime Zero-Config when no `wtlane.toml` or sidecar exists.                              |
-| `zero_config.auto_compose` | `boolean`                                    | `false`          | Reserved opt-in flag for automatic Compose discovery in Zero-Config mode.                                  |
-| `hooks.mode`               | `"advise" \| "enforce"`                      | `"advise"`       | Controls `wtlane hook claude-pre-tool` and `wtlane hook cursor-before-shell` behavior in linked worktrees. |
+| Section / Field            | Type                                         | Default          | Description                                                                                                                                                                                              |
+| -------------------------- | -------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ports.pool`               | `[int, int]`                                 | `[14000, 19999]` | Default port pool used when a repo/sidecar omits `[ports].pool`.                                                                                                                                         |
+| `ports.slot_size`          | `int` (`1..1000`)                            | `10`             | Default ports reserved per worktree slot.                                                                                                                                                                |
+| `proxy.mode`               | `"auto" \| "portless" \| "builtin" \| "off"` | `"auto"`         | Default reverse proxy mode.                                                                                                                                                                              |
+| `proxy.port`               | `int`                                        | `1355`           | Default built-in / portless proxy port.                                                                                                                                                                  |
+| `proxy.domain`             | `string`                                     | `"localhost"`    | Default DNS routing suffix.                                                                                                                                                                              |
+| `zero_config.enabled`      | `boolean`                                    | `true`           | Enable automatic runtime Zero-Config when no `wtlane.toml` or sidecar exists.                                                                                                                            |
+| `zero_config.auto_compose` | `boolean`                                    | `false`          | Opt-in flag to enable the `[state.infra]` Docker Compose driver in Zero-Config mode (note: does not auto-generate service port overrides; keep `false` unless Compose files avoid hardcoded host ports). |
+| `hooks.mode`               | `"advise" \| "enforce"`                      | `"advise"`       | Controls `wtlane hook claude-pre-tool` and `wtlane hook cursor-before-shell` behavior in linked worktrees.                                                                                               |
 
-### Zero-Pollution Sidecar Config (`wtlane init --global`)
+### Zero-Pollution Sidecar Config (`wtlane init --global [--auto-isolate]`)
 
-Run `wtlane init --global` inside any repository to scaffold `$WTLANE_CONFIG_DIR/repos/<repoKey>.toml` with `env.output_mode = "none"` and `artifact_storage: "state-dir"`. All generated SQLite copies and Compose override files live strictly under `$WTLANE_STATE_DIR/workspaces/<workspaceId>/`, keeping `git status` clean without modifying `.gitignore`.
+Run `wtlane init --global --auto-isolate` inside any repository to auto-detect Postgres, SQLite, and Redis signals from `.env`/`.env.local` or project files and scaffold `$WTLANE_CONFIG_DIR/repos/<repoKey>.toml` with active `[state.*]` isolation blocks (referencing env var names only — never writing plaintext credentials), `env.output_mode = "none"`, and `artifact_storage: "state-dir"`. Omit `--auto-isolate` to generate commented templates instead. All generated SQLite copies and Compose override files live strictly under `$WTLANE_STATE_DIR/workspaces/<workspaceId>/`, keeping `git status` clean without modifying `.gitignore`.
+
+> **Primary worktree preservation:** Running `wtlane up`, `wtlane exec`, or `wtlane down` in the **primary** worktree always preserves primary databases, primary SQLite files, Redis DB 0, and primary Docker Compose state untouched (only linked worktrees are isolated or torn down).
 
 ---
 
@@ -78,7 +80,7 @@ name = "acme-app"
 description = "Optional project description"
 
 [ports]
-pool = [40000, 59999]
+pool = [14000, 19999]
 slot_size = 10
 
 [ports.services]
@@ -89,7 +91,7 @@ redis = 2
 [env]
 base_files = [".env"]
 output_mode = "file"
-target = ".env.wtlane"
+target = ".env.local"
 protect_main_db = true
 
 [env.vars]
@@ -130,7 +132,7 @@ websocket = true
 
 | Field             | Type                                   | Default          | Description                                                                                                                        |
 | ----------------- | -------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `pool`            | `[int, int]`                           | `[14000, 19999]` | Inclusive TCP port range for deterministic slot allocation (`wtlane init` scaffolds `[40000, 59999]`).                             |
+| `pool`            | `[int, int]`                           | `[14000, 19999]` | Inclusive TCP port range for deterministic slot allocation.                                                                        |
 | `slot_size`       | `int` (`1..1000`)                      | `10`             | Number of consecutive ports reserved per worktree slot.                                                                            |
 | `services.<name>` | `int` or `{ offset, env?, protocol? }` | `{}`             | Port offset (`0 .. slot_size - 1`). Optional `env` auto-exports the allocated port; `protocol` is `"http"`, `"https"`, or `"tcp"`. |
 
@@ -140,7 +142,7 @@ websocket = true
 | ----------------- | ------------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `base_files`      | `string[]`                            | `[".env"]`     | Base dotenv files loaded sequentially from the **primary** worktree root.                                                                                                                                                                              |
 | `output_mode`     | `"file" \| "managed-block" \| "none"` | `"file"`       | `file`: atomic write guarded by `# Generated by wtlane`. `managed-block`: updates `# >>> wtlane managed` / `# <<< wtlane managed` in-place. `none`: in-memory only (`wtlane env` / `wtlane exec`, default for Zero-Config and `wtlane init --global`). |
-| `target`          | `string`                              | `".env.local"` | Relative output path inside the worktree root (symlink escapes rejected).                                                                                                                                                                              |
+| `target`          | `string`                              | `".env.local"` | Relative output path inside the worktree root (symlink escapes rejected). Note: `wtlane init` explicitly sets `".env.wtlane"` to avoid colliding with hand-edited `.env.local` files in `file` mode.                                                   |
 | `protect_main_db` | `boolean`                             | `true`         | Enables the primary DB/Redis/SQLite/Compose safety fuse for linked worktrees.                                                                                                                                                                          |
 | `vars`            | `Record<string, string>`              | `{}`           | Template expressions rendered in declared order.                                                                                                                                                                                                       |
 
@@ -164,35 +166,38 @@ Each `[state.<name>]` block selects a `driver`:
 
 ### `driver = "postgres"`
 
-| Field                            | Default                                 | Description                                                                                                              |
-| -------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `strategy` / `mode`              | `"template"`                            | `"template"` (`CREATE DATABASE ... WITH TEMPLATE`) or `"schema"` (`CREATE SCHEMA` + `options=-csearch_path%3D<schema>`). |
-| `admin_url_env`                  | `"WTLANE_PG_ADMIN_URL"`                 | Env var name providing admin PostgreSQL URL (falls back to `url_env`).                                                   |
-| `url_env`                        | `"DATABASE_URL"`                        | Env var name for app URL and automatic output binding.                                                                   |
-| `prefix`                         | `"wtlane_"`                             | Managed DB/schema prefix (must start with `wtlane_`).                                                                    |
-| `template` / `template_db`       | Derived from `url_env` or `"template1"` | Template database name for `template` strategy.                                                                          |
-| `maintenance_db`                 | `"postgres"` / `"template1"`            | Maintenance database used for `CREATE`/`DROP DATABASE`.                                                                  |
-| `terminate_template_connections` | `false`                                 | Allow terminating active connections on the template DB on PG error `55006`.                                             |
-| `host` / `port`                  | From URL                                | Optional host/port override.                                                                                             |
+| Field                            | Default                                 | Description                                                                                                                                                                                                                 |
+| -------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy` / `mode`              | `"template"`                            | `"template"` (`CREATE DATABASE ... WITH TEMPLATE`) or `"schema"` (`CREATE SCHEMA` + `options=-csearch_path%3D<schema>`).                                                                                                    |
+| `admin_url_env`                  | `"WTLANE_PG_ADMIN_URL"`                 | Env var name providing admin PostgreSQL URL (falls back to `url_env`).                                                                                                                                                      |
+| `url_env`                        | `"DATABASE_URL"`                        | Env var name for app URL and automatic output binding.                                                                                                                                                                      |
+| `prefix`                         | `"wtlane_"`                             | Managed DB/schema prefix (must start with `wtlane_`).                                                                                                                                                                       |
+| `template` / `template_db`       | Derived from `url_env` or `"template1"` | Template database name for `template` strategy.                                                                                                                                                                             |
+| `maintenance_db`                 | `"postgres"` / `"template1"`            | Maintenance database used for `CREATE`/`DROP DATABASE`.                                                                                                                                                                     |
+| `terminate_template_connections` | `false`                                 | Allow terminating active connections on the template DB on PG error `55006`.                                                                                                                                                |
+| `migrate_cmd`                    | —                                       | Optional shell command executed inside the worktree with isolated DB env (`url_env` / `PGDATABASE` / `PGOPTIONS`, never primary) on initial creation (`created = true`) and `--reset-state`; skipped on idempotent re-`up`. |
+| `seed_cmd`                       | —                                       | Optional shell command executed immediately after `migrate_cmd` succeeds with isolated DB env on initial creation and `--reset-state`; skipped if `migrate_cmd` fails or on idempotent re-`up`.                             |
+| `host` / `port`                  | From URL                                | Optional host/port override.                                                                                                                                                                                                |
 
 ### `driver = "sqlite"`
 
-| Field               | Default                                                                                                                         | Description                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `strategy` / `mode` | `"copy"`                                                                                                                        | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.                                                                  |
-| `source`            | —                                                                                                                               | Relative path to source DB inside primary worktree (required for `"copy"`).                                                              |
-| `target`            | Required in `repo` mode; optional in `sidecar`/`zero-config` (`state-dir`) mode (`<workspaceArtifactDir>/sqlite/<name>.sqlite`) | Relative target DB path (placed inside worktree in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<id>/` in `sidecar`/`zero-config` mode). |
-| `url_env`           | —                                                                                                                               | Optional env var name auto-bound to `file:<targetPath>`.                                                                                 |
+| Field               | Default                                                                                                                         | Description                                                                                                                                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy` / `mode` | `"copy"`                                                                                                                        | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.                                                                                                                                                                       |
+| `source`            | —                                                                                                                               | Relative path to source DB inside primary worktree (required for `"copy"`).                                                                                                                                                                   |
+| `target`            | Required in `repo` mode; optional in `sidecar`/`zero-config` (`state-dir`) mode (`<workspaceArtifactDir>/sqlite/<name>.sqlite`) | Relative target DB path (placed inside worktree in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<id>/` in `sidecar`/`zero-config` mode).                                                                                                      |
+| `url_env`           | —                                                                                                                               | Optional env var name auto-bound to `file:<targetPath>`.                                                                                                                                                                                      |
+| `migrate_cmd`       | —                                                                                                                               | Optional shell command executed inside the worktree with isolated SQLite env (`url_env`, `WTLANE_SQLITE_PATH`, `WTLANE_SQLITE_URL`, never primary) on initial creation (`created = true`) and `--reset-state`; skipped on idempotent re-`up`. |
 
 ### `driver = "redis"`
 
-| Field               | Default                     | Description                                                                    |
-| ------------------- | --------------------------- | ------------------------------------------------------------------------------ |
-| `strategy` / `mode` | `"db_index"`                | Exclusive logical DB index allocation (`db_index` / `db-index`).               |
-| `url_env`           | `"REDIS_URL"`               | App Redis URL env var name and automatic output binding.                       |
-| `admin_url_env`     | —                           | Optional admin Redis URL env var name.                                         |
-| `db_range`          | `[1, 15]`                   | Inclusive `[min, max]` logical DB range (DB 0 is always reserved for primary). |
-| `host` / `port`     | From URL / `127.0.0.1:6379` | Optional host/port override.                                                   |
+| Field               | Default                     | Description                                                                                                                                                                     |
+| ------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy` / `mode` | `"db-index"`                | Exclusive logical DB index allocation (`"db-index"` / `"db_index"` is currently implemented; `"key-prefix"` and `"instance"` are reserved and return `DRIVER_NOT_IMPLEMENTED`). |
+| `url_env`           | `"REDIS_URL"`               | App Redis URL env var name and automatic output binding.                                                                                                                        |
+| `admin_url_env`     | —                           | Optional admin Redis URL env var name.                                                                                                                                          |
+| `db_range`          | `[1, 15]`                   | Inclusive `[min, max]` logical DB range (DB 0 is always reserved for primary).                                                                                                  |
+| `host` / `port`     | From URL / `127.0.0.1:6379` | Optional host/port override.                                                                                                                                                    |
 
 ### `driver = "docker-compose"`
 
@@ -210,12 +215,12 @@ Each `[state.<name>]` block selects a `driver`:
 
 ## `[proxy]` & `[routes.<name>]`
 
-| Field                     | Default       | Description                                                                                |
-| ------------------------- | ------------- | ------------------------------------------------------------------------------------------ |
-| `proxy.mode`              | `"auto"`      | `"auto"` (prefer `portless`, fallback to built-in), `"portless"`, `"builtin"`, or `"off"`. |
-| `proxy.port`              | `1355`        | Proxy listen port on `127.0.0.1`.                                                          |
-| `proxy.domain`            | `"localhost"` | Base routing domain.                                                                       |
-| `routes.<name>.subdomain` | Required      | Subdomain template (e.g. `"{{worktree.slug}}"` or `"api-{{worktree.slug}}"`).              |
-| `routes.<name>.port_ref`  | Required      | Service name defined under `[ports.services]`.                                             |
-| `routes.<name>.path`      | `"/"`         | Optional route path prefix (must start with `"/"`).                                        |
-| `routes.<name>.websocket` | `true`        | Enable WebSocket / HMR upgrade forwarding.                                                 |
+| Field                     | Default       | Description                                                                                                                                                                                                                                                                                             |
+| ------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proxy.mode`              | `"auto"`      | `"auto"` (prefer `portless`, fallback to built-in HTTP `:1355`), `"portless"`, `"builtin"`, or `"off"`. Built-in `:1355` serves local HTTP with live Control Tower traffic telemetry; `portless` provides portless HTTPS (Control Tower live traffic stream is currently unavailable under `portless`). |
+| `proxy.port`              | `1355`        | Proxy listen port on `127.0.0.1`.                                                                                                                                                                                                                                                                       |
+| `proxy.domain`            | `"localhost"` | Base routing domain.                                                                                                                                                                                                                                                                                    |
+| `routes.<name>.subdomain` | Required      | Subdomain template (e.g. `"{{worktree.slug}}"` or `"api-{{worktree.slug}}"`).                                                                                                                                                                                                                           |
+| `routes.<name>.port_ref`  | Required      | Service name defined under `[ports.services]`.                                                                                                                                                                                                                                                          |
+| `routes.<name>.path`      | `"/"`         | Optional route path prefix (must start with `"/"`).                                                                                                                                                                                                                                                     |
+| `routes.<name>.websocket` | `true`        | Enable WebSocket / HMR upgrade forwarding.                                                                                                                                                                                                                                                              |

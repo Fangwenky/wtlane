@@ -1,8 +1,19 @@
-import { readFile, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { DEFAULT_PROXY_PORT, WTLANE_CONFIG_VERSION, WTLANE_DB_PREFIX } from "./constants.js";
-import { parseDotenv, resolvePathInsideRoot } from "./env-renderer.js";
+import {
+  DEFAULT_PROXY_PORT,
+  ENV_VAR_NAME_PATTERN,
+  WTLANE_CONFIG_VERSION,
+  WTLANE_DB_PREFIX,
+} from "./constants.js";
+import {
+  hasManagedFileHeader,
+  MANAGED_BLOCK_END,
+  MANAGED_BLOCK_START,
+  parseDotenv,
+  resolvePathInsideRoot,
+} from "./env-renderer.js";
 import { ConfigValidationError, extractZodIssues, formatZodError } from "./errors.js";
 import { type GlobalConfig, getDefaultGlobalConfig } from "./global-schema.js";
 import { type WtlaneConfig, wtlaneConfigSchema } from "./schema.js";
@@ -14,10 +25,61 @@ const COMPOSE_CANDIDATES = [
   "compose.yaml",
 ] as const;
 
+const POSTGRES_KEY_PRIORITY = [
+  "DATABASE_URL",
+  "POSTGRES_URL",
+  "POSTGRESQL_URL",
+  "PG_URL",
+  "DB_URL",
+] as const;
+
+const REDIS_KEY_PRIORITY = ["REDIS_URL", "CACHE_URL", "UPSTASH_REDIS_URL", "KV_URL"] as const;
+
+const SQLITE_KEY_PRIORITY = ["DATABASE_URL", "SQLITE_URL", "SQLITE_PATH", "DB_PATH"] as const;
+
+const SQLITE_COMMON_PATHS = [
+  "prisma/dev.db",
+  "dev.db",
+  "app.db",
+  "data.db",
+  "db.sqlite",
+  "db.sqlite3",
+  "data/dev.db",
+  "data/app.db",
+  "storage/database.sqlite",
+] as const;
+
 const JS_BACKEND_DEP_PATTERN = /^(?:express|fastify|hono|koa|@nestjs\/core)$/;
 const JS_BACKEND_SCRIPT_PATTERN = /api|server|backend/i;
 const PY_BACKEND_DEP_PATTERN =
   /\b(?:fastapi|uvicorn|flask|django|starlette|litestar|aiohttp|gunicorn)\b/i;
+
+export interface DetectedPostgresSignal {
+  readonly urlEnv: string;
+}
+
+export interface DetectedSqliteSignal {
+  readonly source: string;
+  readonly urlEnv?: string;
+}
+
+export interface DetectedRedisSignal {
+  readonly urlEnv: string;
+}
+
+export interface DetectedStateSignals {
+  readonly postgres: DetectedPostgresSignal | null;
+  readonly sqlite: DetectedSqliteSignal | null;
+  readonly redis: DetectedRedisSignal | null;
+}
+
+export interface AutoIsolatedStateSummary {
+  readonly stateName: string;
+  readonly driver: "postgres" | "sqlite" | "redis";
+  readonly strategy: string;
+  readonly urlEnv?: string;
+  readonly source?: string;
+}
 
 export interface ProjectDetectionResult {
   readonly projectName: string;
@@ -25,15 +87,19 @@ export interface ProjectDetectionResult {
   readonly hasPyprojectToml: boolean;
   readonly hasEnvExample: boolean;
   readonly hasEnvFile: boolean;
+  readonly hasEnvLocal: boolean;
   readonly composeFile: string | null;
   readonly detectedServices: readonly string[];
   readonly hasApiService: boolean;
   readonly knownEnvKeys: ReadonlySet<string>;
+  /** Sanitized state driver signals (env var NAMES & relative file paths only; never credentials). */
+  readonly detectedState: DetectedStateSignals;
 }
 
 export interface RenderInitTomlOptions {
   readonly global?: boolean;
   readonly globalConfig?: GlobalConfig;
+  readonly autoIsolate?: boolean;
 }
 
 export function sanitizeProjectIdentifier(raw: string): string {
@@ -82,6 +148,270 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function stripManagedBlock(content: string): string {
+  const startIdx = content.indexOf(MANAGED_BLOCK_START);
+  const endIdx = content.indexOf(MANAGED_BLOCK_END);
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+    return content;
+  }
+  const afterEnd = endIdx + MANAGED_BLOCK_END.length;
+  return `${content.slice(0, startIdx)}\n${content.slice(afterEnd)}`;
+}
+
+function safeDecodeUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function extractSqliteCandidatePath(key: string, rawValue: string): string | null {
+  const value = rawValue.trim();
+  if (value.length === 0) {
+    return null;
+  }
+  const lower = value.toLowerCase();
+  if (lower === ":memory:" || lower.includes(":memory:") || /[?&]mode=memory(?:&|$)/i.test(value)) {
+    return null;
+  }
+
+  const sqliteScheme = /^sqlite3?:\/\/(.*)$/i.exec(value);
+  if (sqliteScheme) {
+    const withoutQuery = (sqliteScheme[1] ?? "").split("?")[0]?.split("#")[0]?.trim() ?? "";
+    if (!withoutQuery || withoutQuery === ":memory:") {
+      return null;
+    }
+    return safeDecodeUri(withoutQuery.replace(/^localhost(?=\/)/i, ""));
+  }
+
+  if (/^file:/i.test(value)) {
+    const withoutQuery = value.slice(5).split("?")[0]?.split("#")[0]?.trim() ?? "";
+    if (!withoutQuery || withoutQuery === ":memory:") {
+      return null;
+    }
+    const decodedCheck = safeDecodeUri(withoutQuery);
+    const looksLikeDbKey = /(?:db|database|sqlite)/i.test(key);
+    const looksLikeDbFile = /\.(?:db|sqlite|sqlite3)$/i.test(decodedCheck);
+    if (!looksLikeDbKey && !looksLikeDbFile) {
+      return null;
+    }
+    let extracted = withoutQuery;
+    if (/^\/\/localhost(?=\/)/i.test(extracted)) {
+      extracted = extracted.replace(/^\/\/localhost(?=\/)/i, "");
+    } else if (extracted.startsWith("///")) {
+      extracted = extracted.slice(2);
+    } else if (extracted.startsWith("//")) {
+      extracted = extracted.slice(1);
+    }
+    return safeDecodeUri(extracted);
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+    return null;
+  }
+  const withoutQuery = value.split("?")[0]?.trim() ?? "";
+  if (/\.(?:db|sqlite|sqlite3)$/i.test(withoutQuery)) {
+    return withoutQuery;
+  }
+  return null;
+}
+
+async function normalizeSqliteRelativeSource(
+  rootDir: string,
+  rawPath: string,
+): Promise<string | null> {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || trimmed.includes("\0")) {
+    return null;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return null;
+    }
+  }
+
+  let candidateRel: string;
+  if (path.isAbsolute(trimmed)) {
+    try {
+      const realRoot = await realpath(path.resolve(rootDir));
+      const rel = path.relative(realRoot, path.resolve(trimmed));
+      if (
+        rel === "" ||
+        rel === "." ||
+        rel === ".." ||
+        rel.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(rel)
+      ) {
+        return null;
+      }
+      candidateRel = rel;
+    } catch {
+      return null;
+    }
+  } else {
+    candidateRel = trimmed.replace(/\\/g, "/").replace(/^\.\//, "");
+  }
+
+  try {
+    const safeResolved = await resolvePathInsideRoot(rootDir, candidateRel);
+    const realRoot = await realpath(path.resolve(rootDir));
+    const finalRel = path.relative(realRoot, safeResolved).split(path.sep).join("/");
+    return finalRel.length > 0 && finalRel !== "." ? finalRel : null;
+  } catch {
+    return null;
+  }
+}
+
+function pickByPriority(candidates: readonly string[], priority: readonly string[]): string | null {
+  if (candidates.length === 0) {
+    return null;
+  }
+  for (const preferred of priority) {
+    if (candidates.includes(preferred)) {
+      return preferred;
+    }
+  }
+  return [...candidates].sort((a, b) => a.localeCompare(b))[0] ?? null;
+}
+
+async function detectSqliteFileInProject(rootDir: string): Promise<string | null> {
+  for (const candidate of SQLITE_COMMON_PATHS) {
+    if (await fileExistsInsideRoot(rootDir, candidate)) {
+      return candidate;
+    }
+  }
+  try {
+    const entries = await readdir(rootDir, { withFileTypes: true });
+    const dbFiles = entries
+      .filter((entry) => entry.isFile() && /\.(?:db|sqlite|sqlite3)$/i.test(entry.name))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+    for (const fileName of dbFiles) {
+      if (await fileExistsInsideRoot(rootDir, fileName)) {
+        return fileName;
+      }
+    }
+  } catch {
+    // Ignore unreadable root dir.
+  }
+  return null;
+}
+
+async function detectStateSignals(
+  rootDir: string,
+  envValues: Readonly<Record<string, string>>,
+  knownEnvKeys: ReadonlySet<string>,
+): Promise<DetectedStateSignals> {
+  const pgKeys: string[] = [];
+  const redisKeys: string[] = [];
+  const sqliteByKey = new Map<string, string>();
+
+  for (const [key, rawValue] of Object.entries(envValues)) {
+    if (key.startsWith("WTLANE_") || !ENV_VAR_NAME_PATTERN.test(key)) {
+      continue;
+    }
+    const trimmed = rawValue.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    if (/^postgres(?:ql)?:\/\//i.test(trimmed)) {
+      pgKeys.push(key);
+      continue;
+    }
+    if (/^rediss?:\/\//i.test(trimmed)) {
+      redisKeys.push(key);
+      continue;
+    }
+    const rawSqlitePath = extractSqliteCandidatePath(key, trimmed);
+    if (rawSqlitePath) {
+      const normalizedRel = await normalizeSqliteRelativeSource(rootDir, rawSqlitePath);
+      if (normalizedRel) {
+        sqliteByKey.set(key, normalizedRel);
+      }
+    }
+  }
+
+  const bestPgKey = pickByPriority(pgKeys, POSTGRES_KEY_PRIORITY);
+  const postgres: DetectedPostgresSignal | null = bestPgKey ? { urlEnv: bestPgKey } : null;
+
+  const bestRedisKey = pickByPriority(redisKeys, REDIS_KEY_PRIORITY);
+  const redis: DetectedRedisSignal | null = bestRedisKey ? { urlEnv: bestRedisKey } : null;
+
+  let sqlite: DetectedSqliteSignal | null = null;
+  const bestSqliteKey = pickByPriority(Array.from(sqliteByKey.keys()), SQLITE_KEY_PRIORITY);
+  if (bestSqliteKey) {
+    const source = sqliteByKey.get(bestSqliteKey);
+    if (source) {
+      sqlite = { source, urlEnv: bestSqliteKey };
+    }
+  } else {
+    const projectSqliteFile = await detectSqliteFileInProject(rootDir);
+    if (projectSqliteFile) {
+      const defaultEnvKey =
+        !postgres && knownEnvKeys.has("DATABASE_URL") ? "DATABASE_URL" : undefined;
+      sqlite = defaultEnvKey
+        ? { source: projectSqliteFile, urlEnv: defaultEnvKey }
+        : { source: projectSqliteFile };
+    }
+  }
+
+  return { postgres, sqlite, redis };
+}
+
+/**
+ * Computes the exact list of sanitized `[state.*]` blocks that `--auto-isolate`
+ * will materialize for a given `ProjectDetectionResult`, resolving priorities
+ * and deduplication when multiple database signals exist.
+ */
+export function describeAutoIsolatedStates(
+  detection: ProjectDetectionResult,
+): AutoIsolatedStateSummary[] {
+  const summaries: AutoIsolatedStateSummary[] = [];
+  const { postgres, sqlite, redis } = detection.detectedState;
+
+  if (postgres) {
+    summaries.push({
+      stateName: "db",
+      driver: "postgres",
+      strategy: "schema",
+      urlEnv: postgres.urlEnv,
+    });
+  }
+
+  if (sqlite) {
+    if (!postgres) {
+      summaries.push({
+        stateName: "db",
+        driver: "sqlite",
+        strategy: "copy",
+        source: sqlite.source,
+        ...(sqlite.urlEnv ? { urlEnv: sqlite.urlEnv } : {}),
+      });
+    } else if (sqlite.urlEnv && sqlite.urlEnv !== postgres.urlEnv) {
+      summaries.push({
+        stateName: "local",
+        driver: "sqlite",
+        strategy: "copy",
+        source: sqlite.source,
+        urlEnv: sqlite.urlEnv,
+      });
+    }
+  }
+
+  if (redis) {
+    summaries.push({
+      stateName: "cache",
+      driver: "redis",
+      strategy: "db-index",
+      urlEnv: redis.urlEnv,
+    });
+  }
+
+  return summaries;
+}
+
 function collectStringsRecursive(value: unknown, out: string[]): void {
   if (typeof value === "string") {
     out.push(value);
@@ -112,10 +442,14 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
   let hasPyprojectToml = false;
   let hasEnvExample = false;
   let hasEnvFile = false;
+  let hasEnvLocal = false;
   let hasJsApiSignal = false;
   let hasPyBackendSignal = false;
 
   const knownEnvKeys = new Set<string>();
+  // In-memory only: used strictly to classify DB/Redis URL schemes into env var NAMES.
+  // Secret values are NEVER returned in ProjectDetectionResult or written to TOML.
+  const mergedEnvValues: Record<string, string> = {};
 
   // 1. package.json
   const pkgRaw = await readSafeTextInsideRoot(rootDir, "package.json");
@@ -187,22 +521,41 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
     }
   }
 
-  // 3. .env.example and .env (read-only key detection)
+  // 3. .env.example, .env, and .env.local (read-only key & state-driver scheme detection)
   const envExampleRaw = await readSafeTextInsideRoot(rootDir, ".env.example");
   if (envExampleRaw !== null) {
     hasEnvExample = true;
-    for (const key of Object.keys(parseDotenv(envExampleRaw))) {
+    const parsed = parseDotenv(envExampleRaw);
+    for (const [key, value] of Object.entries(parsed)) {
       knownEnvKeys.add(key);
+      mergedEnvValues[key] = value;
     }
   }
 
   const envRaw = await readSafeTextInsideRoot(rootDir, ".env");
   if (envRaw !== null) {
     hasEnvFile = true;
-    for (const key of Object.keys(parseDotenv(envRaw))) {
+    const parsed = parseDotenv(envRaw);
+    for (const [key, value] of Object.entries(parsed)) {
       knownEnvKeys.add(key);
+      mergedEnvValues[key] = value;
     }
   }
+
+  const envLocalRaw = await readSafeTextInsideRoot(rootDir, ".env.local");
+  if (envLocalRaw !== null && !hasManagedFileHeader(envLocalRaw)) {
+    const parsed = parseDotenv(stripManagedBlock(envLocalRaw));
+    const entries = Object.entries(parsed);
+    if (entries.length > 0) {
+      hasEnvLocal = true;
+      for (const [key, value] of entries) {
+        knownEnvKeys.add(key);
+        mergedEnvValues[key] = value;
+      }
+    }
+  }
+
+  const detectedState = await detectStateSignals(rootDir, mergedEnvValues, knownEnvKeys);
 
   // 4. Docker Compose file detection
   let composeFile: string | null = null;
@@ -233,10 +586,12 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
     hasPyprojectToml,
     hasEnvExample,
     hasEnvFile,
+    hasEnvLocal,
     composeFile,
     detectedServices,
     hasApiService,
     knownEnvKeys,
+    detectedState,
   };
 }
 
@@ -391,11 +746,12 @@ export function renderInitConfigToml(
   options: RenderInitTomlOptions = {},
 ): string {
   const isGlobal = Boolean(options.global);
+  const autoIsolate = Boolean(options.autoIsolate);
   const globalConfig = options.globalConfig ?? getDefaultGlobalConfig();
   const prefixSegment = sanitizePrefixSegment(detection.projectName);
 
-  const poolStart = isGlobal ? globalConfig.ports.pool[0] : 40000;
-  const poolEnd = isGlobal ? globalConfig.ports.pool[1] : 59999;
+  const poolStart = globalConfig.ports.pool[0];
+  const poolEnd = globalConfig.ports.pool[1];
   const slotSize = isGlobal
     ? globalConfig.ports.slot_size
     : options.globalConfig
@@ -411,6 +767,8 @@ export function renderInitConfigToml(
   const proxyMode = isGlobal ? globalConfig.proxy.mode : "auto";
   const proxyPort = isGlobal ? globalConfig.proxy.port : DEFAULT_PROXY_PORT;
   const proxyDomain = isGlobal ? globalConfig.proxy.domain : "localhost";
+
+  const baseFiles = detection.hasEnvLocal ? '[".env", ".env.local"]' : '[".env"]';
 
   const lines: string[] = [
     isGlobal
@@ -436,7 +794,7 @@ export function renderInitConfigToml(
   lines.push(
     "",
     "[env]",
-    'base_files = [".env"]',
+    `base_files = ${baseFiles}`,
     isGlobal ? 'output_mode = "none"' : 'output_mode = "file"',
   );
   if (!isGlobal) {
@@ -448,24 +806,62 @@ export function renderInitConfigToml(
     lines.push(`${key} = ${tomlString(value)}`);
   }
 
-  if (isGlobal) {
+  const autoIsolatedStates = autoIsolate ? describeAutoIsolatedStates(detection) : [];
+
+  if (autoIsolate && autoIsolatedStates.length > 0) {
+    lines.push(
+      "",
+      isGlobal
+        ? "# Auto-isolated state drivers stored outside this git repository under $WTLANE_STATE_DIR (credentials are referenced by env var name only, never written in plaintext):"
+        : "# Auto-isolated state drivers (credentials are referenced by env var name only, never written in plaintext):",
+    );
+    for (const item of autoIsolatedStates) {
+      lines.push("", `[state.${item.stateName}]`);
+      if (item.driver === "postgres") {
+        lines.push(
+          'driver = "postgres"',
+          'strategy = "schema"',
+          `prefix = ${tomlString(`${WTLANE_DB_PREFIX}${prefixSegment}`)}`,
+          `url_env = ${tomlString(item.urlEnv ?? "DATABASE_URL")}`,
+        );
+      } else if (item.driver === "sqlite") {
+        lines.push(
+          'driver = "sqlite"',
+          'strategy = "copy"',
+          `source = ${tomlString(item.source ?? "dev.db")}`,
+        );
+        if (!isGlobal) {
+          lines.push(`target = ${tomlString(`.wtlane/${item.stateName}.sqlite`)}`);
+        }
+        if (item.urlEnv) {
+          lines.push(`url_env = ${tomlString(item.urlEnv)}`);
+        }
+      } else if (item.driver === "redis") {
+        lines.push(
+          'driver = "redis"',
+          'mode = "db-index"',
+          `url_env = ${tomlString(item.urlEnv ?? "REDIS_URL")}`,
+        );
+      }
+    }
+  } else if (isGlobal) {
     lines.push(
       "",
       "# Optional isolated state drivers (stored outside this git repository under $WTLANE_STATE_DIR):",
       "# [state.db]",
       '# driver = "postgres"',
-      '# strategy = "template"',
+      '# strategy = "schema"',
       `# prefix = ${tomlString(`${WTLANE_DB_PREFIX}${prefixSegment}`)}`,
       '# url_env = "DATABASE_URL"',
       "",
       "# [state.cache]",
       '# driver = "redis"',
-      '# strategy = "db_index"',
+      '# mode = "db-index"',
       '# url_env = "REDIS_URL"',
       "",
       "# [state.local]",
       '# driver = "sqlite"',
-      '# mode = "copy"',
+      '# strategy = "copy"',
       '# source = "prisma/dev.db"',
       '# url_env = "DATABASE_URL"',
     );

@@ -1554,6 +1554,12 @@ port_ref = "cache"
       await runGit(["add", "docker-compose.yml", "wtlane.toml"]);
       await runGit(["commit", "-m", "init"]);
 
+      const wtDir = path.join(root, "wt-rollback");
+      await runGit(["worktree", "add", "-b", "feat/rollback", wtDir]);
+      // Plant an unmanaged `.env.wtlane` in the linked worktree so env delivery fails AFTER compose provision succeeds.
+      await rm(path.join(repoDir, ".env.wtlane"), { force: true });
+      await writeFile(path.join(wtDir, ".env.wtlane"), "# manually edited\nFOO=bar\n", "utf8");
+
       const dockerCalls: Array<readonly string[]> = [];
       const mockRunner: ComposeCommandRunner = async (_cmd, args) => {
         dockerCalls.push(args);
@@ -1567,7 +1573,7 @@ port_ref = "cache"
       });
 
       await expect(
-        runUp({ worktreePath: repoDir, registry: { stateDir }, driverRegistry }),
+        runUp({ worktreePath: wtDir, registry: { stateDir }, driverRegistry }),
       ).rejects.toThrow(UnmanagedEnvFileError);
 
       // Brand-new compose project must have been torn down on rollback, and registry stays clean.
@@ -1577,16 +1583,16 @@ port_ref = "cache"
       expect(Object.keys(regAfterFail.workspaces)).toHaveLength(0);
 
       // Now remove the unmanaged file so initial `up` succeeds.
-      await rm(path.join(repoDir, ".env.wtlane"), { force: true });
+      await rm(path.join(wtDir, ".env.wtlane"), { force: true });
       dockerCalls.length = 0;
-      await runUp({ worktreePath: repoDir, registry: { stateDir }, driverRegistry });
+      await runUp({ worktreePath: wtDir, registry: { stateDir }, driverRegistry });
       expect(Object.keys((await readRegistry({ stateDir })).workspaces)).toHaveLength(1);
 
       // Overwrite `.env.wtlane` with an unmanaged file and re-run `up`: failure must NOT tear down the pre-existing compose project.
-      await writeFile(path.join(repoDir, ".env.wtlane"), "# user takeover\nFOO=baz\n", "utf8");
+      await writeFile(path.join(wtDir, ".env.wtlane"), "# user takeover\nFOO=baz\n", "utf8");
       dockerCalls.length = 0;
       await expect(
-        runUp({ worktreePath: repoDir, registry: { stateDir }, driverRegistry }),
+        runUp({ worktreePath: wtDir, registry: { stateDir }, driverRegistry }),
       ).rejects.toThrow(UnmanagedEnvFileError);
       expect(dockerCalls.some((args) => args.includes("down"))).toBe(false);
     });

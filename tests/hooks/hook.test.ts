@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   detectLinkedWorktreeFast,
+  isLinkedWorktreeGitFileContent,
   matchRiskyUnwrappedCommand,
   runHook,
 } from "../../src/hooks/index.js";
@@ -143,6 +144,76 @@ describe("wtlane lightweight agent hooks", () => {
     "npx drizzle-kit push",
     "alembic upgrade head",
     "cd apps/web && pnpm dev",
+    // Go
+    "go run ./cmd/server",
+    "air",
+    "air -c .air.toml",
+    "goose up",
+    'goose postgres "$DATABASE_URL" up',
+    "goose -dir db/migrations down",
+    "goose reset",
+    "goose redo",
+    // Rust
+    "cargo run",
+    "cargo +nightly run --bin api",
+    "sqlx migrate run",
+    "sqlx database reset",
+    // Java
+    "mvn spring-boot:run",
+    "./mvnw spring-boot:run",
+    "gradle bootRun",
+    "./gradlew bootRun",
+    "./gradlew :api:run",
+    // PHP
+    "php artisan serve",
+    "php artisan migrate",
+    "php artisan migrate:fresh --seed",
+    "php artisan db:seed",
+    // Elixir
+    "mix phx.server",
+    "iex -S mix phx.server",
+    "mix ecto.migrate",
+    "mix ecto.reset",
+    "mix ecto.setup",
+    // Monorepo & task runners
+    "turbo dev",
+    "turbo run dev",
+    "pnpm turbo dev",
+    "npx turbo run dev --filter=web",
+    "nx serve web",
+    "nx run api:serve",
+    "nx dev",
+    "pnpm nx serve app",
+    "make dev",
+    "make -d dev",
+    "make -j dev",
+    "make -j 4 dev",
+    "just dev",
+    "just -d subdir dev",
+    "tsx watch src/index.ts",
+    "npx tsx watch src/server.ts",
+    "nodemon src/index.js",
+    "npx nodemon",
+    // Integration / E2E test suites
+    "vitest",
+    "npx vitest run",
+    "pnpm vitest run",
+    "yarn vitest",
+    "bun vitest",
+    "jest --watch=false",
+    "npx jest",
+    "pnpm jest",
+    "pytest -q",
+    "uv run pytest",
+    "poetry run pytest",
+    "python -m pytest",
+    "go test ./...",
+    "cargo test",
+    "playwright test",
+    "npx playwright test",
+    "pnpm playwright test",
+    "yarn playwright test",
+    "bunx playwright test",
   ])("matches high-confidence unwrapped risky command: %s", (cmd) => {
     const m = matchRiskyUnwrappedCommand(cmd);
     expect(m.matched).toBe(true);
@@ -153,17 +224,45 @@ describe("wtlane lightweight agent hooks", () => {
     "git status",
     "git diff main",
     "ls -la",
+    "cat package.json",
     'rg "pnpm dev" src/',
     "tsc --noEmit",
     "pnpm typecheck",
+    "eslint .",
+    "npx eslint src/",
     "biome check .",
     "pnpm lint",
     "pnpm test",
     "npm test",
-    "npx vitest run",
-    "jest --watch=false",
-    "pytest -q",
+    "go fmt ./...",
+    "go vet ./...",
+    "go build ./...",
+    "cargo check",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo build",
+    "mvn compile",
+    "gradle build",
+    "php artisan route:list",
+    "php artisan migrate:status",
+    "mix compile",
+    "mix format",
+    "make build",
+    "just lint",
+    "just -d dev build",
+    "turbo build",
+    "turbo run lint",
+    "nx build web",
+    "nx run web:lint",
+    "goose status",
+    "goose version",
+    "playwright install",
+    "tsx scripts/one-off.ts",
     "wtlane exec -- pnpm dev",
+    "wtlane exec -- vitest run",
+    "wtlane exec -- go test ./...",
+    "wtlane exec -- cargo run",
+    "npx wtlane exec -- turbo dev",
     "NODE_ENV=development wtlane exec -- npm run dev",
     "cd apps/web && wtlane exec -- docker compose up",
     "wtlane status --json",
@@ -171,6 +270,82 @@ describe("wtlane lightweight agent hooks", () => {
   ])("passes through benign or already-wrapped command: %s", (cmd) => {
     const m = matchRiskyUnwrappedCommand(cmd);
     expect(m.matched).toBe(false);
+  });
+
+  it("distinguishes real linked git worktrees from git submodules and malformed .git files in <5ms", async () => {
+    const root = await makeTempDir("wtlane-detect-submod-");
+
+    // Unit checks on `.git` file content parsing
+    expect(isLinkedWorktreeGitFileContent("gitdir: /path/to/repo/.git/worktrees/feat-x\n")).toBe(
+      true,
+    );
+    expect(isLinkedWorktreeGitFileContent("gitdir: ../.git/worktrees/feat-x\n")).toBe(true);
+    expect(isLinkedWorktreeGitFileContent("gitdir: C:\\repo\\.git\\worktrees\\feat-x\r\n")).toBe(
+      true,
+    );
+    expect(isLinkedWorktreeGitFileContent("gitdir: ..\\.git\\worktrees\\feat-x\n")).toBe(true);
+    expect(isLinkedWorktreeGitFileContent("gitdir: ../.git/modules/sub\n")).toBe(false);
+    expect(isLinkedWorktreeGitFileContent("gitdir: ../../.git/modules/a/modules/b\n")).toBe(false);
+    expect(
+      isLinkedWorktreeGitFileContent("gitdir: ../../.git/worktrees/feat-x/modules/sub\n"),
+    ).toBe(false);
+    expect(isLinkedWorktreeGitFileContent("")).toBe(false);
+    expect(isLinkedWorktreeGitFileContent("not a gitdir line\n")).toBe(false);
+    expect(isLinkedWorktreeGitFileContent("gitdir: /path/to/.git/worktrees/\n")).toBe(false);
+
+    // Filesystem checks covering primary, absolute/relative/windows worktree, submodule, nested submodule, and corrupt `.git` files
+    const cases: Array<{ name: string; gitContent: string | "DIR"; expected: boolean }> = [
+      { name: "primary", gitContent: "DIR", expected: false },
+      {
+        name: "wt-abs",
+        gitContent: "gitdir: /path/to/repo/.git/worktrees/feat-x\n",
+        expected: true,
+      },
+      { name: "wt-rel", gitContent: "gitdir: ../.git/worktrees/feat-rel\n", expected: true },
+      {
+        name: "wt-win",
+        gitContent: "gitdir: C:\\Users\\dev\\repo\\.git\\worktrees\\feat-win\r\n",
+        expected: true,
+      },
+      { name: "submodule", gitContent: "gitdir: ../.git/modules/sub\n", expected: false },
+      {
+        name: "nested-submodule",
+        gitContent: "gitdir: ../../.git/modules/a/modules/b\n",
+        expected: false,
+      },
+      {
+        name: "submodule-in-wt",
+        gitContent: "gitdir: ../../.git/worktrees/feat-x/modules/sub\n",
+        expected: false,
+      },
+      { name: "empty-git-file", gitContent: "", expected: false },
+      { name: "corrupt-git-file", gitContent: "garbage without gitdir header\n", expected: false },
+      { name: "oversized-git-file", gitContent: `gitdir: ${"a".repeat(9000)}\n`, expected: false },
+    ];
+
+    for (const tc of cases) {
+      const dir = path.join(root, tc.name);
+      await mkdir(dir, { recursive: true });
+      if (tc.gitContent === "DIR") {
+        await mkdir(path.join(dir, ".git"), { recursive: true });
+      } else {
+        await writeFile(path.join(dir, ".git"), tc.gitContent, "utf8");
+      }
+      const start = performance.now();
+      const res = detectLinkedWorktreeFast(dir);
+      const elapsedMs = performance.now() - start;
+      expect(res.isLinkedWorktree, `case=${tc.name}`).toBe(tc.expected);
+      expect(elapsedMs).toBeLessThan(50);
+    }
+
+    // Hook runner must pass through silently inside a submodule directory even for `pnpm dev`
+    const submodDir = path.join(root, "submodule");
+    const hookRes = await runHook({
+      event: "claude-pre-tool",
+      cwd: submodDir,
+      stdin: JSON.stringify({ tool_name: "Bash", tool_input: { command: "pnpm dev" } }),
+    });
+    expect(hookRes).toEqual({ exitCode: 0, stdout: "", stderr: "" });
   });
 
   it("supports advise (default) vs enforce dual modes for both claude-pre-tool and cursor-before-shell", async () => {

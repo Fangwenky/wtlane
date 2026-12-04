@@ -1,6 +1,7 @@
 import type { ArtifactStorage, StateDriverKind } from "../config/constants.js";
 import type { StateDriverConfig } from "../config/schema.js";
 import type { Registry, ResourceMetadata } from "../core/registry-schema.js";
+import type { LifecycleCommandExecution } from "./lifecycle-cmd.js";
 
 export interface PostgresResourceMeta extends ResourceMetadata {
   readonly kind: "postgres";
@@ -80,6 +81,8 @@ export interface DriverProvisionResult<TMeta extends ResourceMetadata = Resource
   readonly created: boolean;
   /** Optional sanitized diagnostic warnings. */
   readonly warnings?: readonly string[];
+  /** Optional record of lifecycle commands (`migrate_cmd`, `seed_cmd`) executed during provisioning. */
+  readonly lifecycleCommands?: readonly LifecycleCommandExecution[];
 }
 
 export interface DriverHealthStatus {

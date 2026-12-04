@@ -9,10 +9,11 @@
 <h1>wtlane</h1>
 
 **Git for humans, wtlane for Agents.**<br />
-_Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, high velocity, zero collisions._
+_Ports, isolated Postgres/Redis/SQLite, Docker Compose &amp; Primary-DB Fuse for parallel Claude Code, Cursor, Codex &amp; other AI coding agents._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
+![Platforms: macOS · Linux · WSL2](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20WSL2-4B5563)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 ![0 Native Addons](https://img.shields.io/badge/native%20addons-0-06B6D4)
 
@@ -24,11 +25,14 @@ _Multi-agent dev environment for the AI-Native era — one repo, N parallel agen
 
 ## Set It Up in One Prompt
 
-Using Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, or Windsurf? Copy this prompt once to install `wtlane` globally across all coding agents on your machine:
+Using Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, or Windsurf on **macOS, Linux, or WSL2**? Paste this once into your agent:
 
 ```text
-Install wtlane globally via `npm i -g wtlane` (requires Node >= 22.12; see https://github.com/Fangwenky/wtlane if needed), run `wtlane setup` once to configure the global wtlane Skill, multi-repo MCP server, and non-blocking `advise` hooks for every coding agent detected on this machine without overwriting existing configs (pass `--no-hooks` if you prefer skipping hooks), verify with `wtlane setup --status`, explicitly remind me to start a new session or restart my agent/editor so the config takes effect, and briefly explain how all existing and future Git worktrees here now work with zero config and zero repo pollution (and when to run `wtlane init --global` for isolated Postgres/Redis/Docker Compose).
+Install wtlane globally (`npm i -g wtlane`, requires Node >= 22.12), run `wtlane setup`, and verify with `wtlane setup --status`.
+Remind me to start a new session or restart my agent/editor so the global Skill, MCP server, and Hooks take effect.
 ```
+
+> **What `wtlane setup` configures:** Installs the global Skill + multi-repo MCP server for all 7 detected agents without overwriting existing configs, and enables non-blocking `advise` hooks by default for Hook-capable agents (**Claude Code & Cursor**; the other 5 agents work via Skill + MCP). Pass `--no-hooks` to skip hooks. Native Windows support is on the roadmap (use WSL2 on Windows today).
 
 <p align="center">
   <picture>
@@ -51,7 +55,7 @@ Install wtlane globally via `npm i -g wtlane` (requires Node >= 22.12; see https
 | `localhost:3000` and `localhost:3001` share cookies → switching tabs logs you out of both apps.                            | Clean per-worktree `*.localhost` subdomains (`feat-billing.localhost`, `fix-auth.localhost`) with separate origins and WebSocket/HMR support.             |
 | Next week you `rm -rf` old branch folders → zombie Postgres DBs, dirty Redis keys, and orphaned Docker containers pile up. | One command (`wtlane gc`) sweeps orphaned databases, containers, volumes, and routes back to zero—while respecting `git worktree lock`.                   |
 
-Works **Zero-Config** out of the box—no `wtlane.toml` required in your repo—while also supporting optional repo-level `wtlane.toml` or zero-pollution global sidecar configs (`wtlane init --global`) when you need isolated Postgres, Redis, SQLite, or Docker Compose.
+Works **Zero-Config** out of the box—no `wtlane.toml` required in your repo. If a linked worktree `.env` points to your primary database or Redis, run **`wtlane init --global --auto-isolate`** once to generate a zero-pollution global sidecar config with active Postgres, SQLite, or Redis isolation blocks (referencing env var names only, never plaintext secrets)—or check in an optional team-shared `wtlane.toml`.
 
 ## Where `wtlane` Fits
 
@@ -74,17 +78,17 @@ Works **Zero-Config** out of the box—no `wtlane.toml` required in your repo—
    Never edits a single line of your repository's `docker-compose.yml`. Generates `.wtlane/docker-compose.override.yml` using Compose v2.20+ `!override` to replace hardcoded host ports and inject isolated project names plus `com.wtlane.managed` tracking labels—keeping `git status` completely clean.
 
 3. **4 Built-in State Drivers, 0 Native Addons**
-   - **PostgreSQL**: instant `CREATE DATABASE ... WITH TEMPLATE` clones (or isolated schemas) and PG 13+ `DROP DATABASE ... WITH (FORCE)` teardown.
-   - **SQLite**: WAL-safe online snapshots (`VACUUM INTO`) with strict worktree path containment.
-   - **Redis**: cross-repo exclusive `db_index` leases (DB 0 stays reserved for primary) and single-DB `FLUSHDB` teardown—never `FLUSHALL`.
+   - **PostgreSQL**: instant `CREATE DATABASE ... WITH TEMPLATE` clones (or isolated schemas), optional `migrate_cmd`/`seed_cmd` hooks on creation/reset, and PG 13+ `DROP DATABASE ... WITH (FORCE)` teardown.
+   - **SQLite**: WAL-safe online snapshots (`VACUUM INTO`), optional `migrate_cmd`, and strict worktree path containment.
+   - **Redis**: cross-repo exclusive `db-index` leases (DB 0 stays reserved for primary; `key-prefix`/`instance` are reserved/unimplemented) and single-DB `FLUSHDB` teardown—never `FLUSHALL`.
    - **Docker Compose**: static safety scanner + `!override` port remapping + labeled teardown guardrails.
-   - **100% pure JS/TS on Node.js 22+**—zero native addons, goodbye `node-gyp`.
+   - **100% pure JS/TS on Node.js 22+ (macOS / Linux / WSL2)**—zero native addons, goodbye `node-gyp`.
 
-4. **`portless`-First, Zero-Config Fallback**
-   In `mode = "auto"`, `wtlane` detects and reuses an already-running `portless` HTTPS proxy automatically. No `portless` installed? It seamlessly falls back to a built-in pure-Node `:1355` HTTP/1.1 + WebSocket (HMR) reverse proxy with automatic IPv4 → IPv6 `[::1]` upstream fallback.
+4. **`portless`-First, Zero-Config Built-in HTTP Fallback**
+   In `mode = "auto"`, `wtlane` detects and reuses an already-running `portless` proxy for portless HTTPS (note: live proxy traffic streaming in Control Tower is currently shown as unavailable under `portless`). No `portless` installed? It seamlessly runs its built-in pure-Node `:1355` local **HTTP/1.1 + WebSocket (HMR)** reverse proxy with live Control Tower traffic telemetry and automatic IPv4 → IPv6 `[::1]` upstream fallback.
 
 5. **Obsessive Orphan GC & One-Command Diagnostics**
-   Deleted a worktree with `rm -rf`? `wtlane gc` tracks down and removes orphaned databases, containers, volumes, and proxy routes while strictly honoring `git worktree lock`. Run `wtlane doctor --fix` to audit `.gitignore` safety, hardcoded ports, Compose hazards, and dual-stack loopback health in one pass.
+   Deleted a worktree with `rm -rf`? `wtlane gc` tracks down and removes orphaned databases, containers, volumes, and proxy routes while strictly honoring `git worktree lock`. Run `wtlane doctor --fix` to auto-fix `.gitignore` entries and get actionable remediation steps for hardcoded ports, Compose hazards, state drivers, proxy, and dual-stack loopback health.
 
 6. **Built for AI Coding Agents from Day One**
    Every lifecycle command speaks consistent `--json`, and `wtlane mcp` runs a strictly read-only MCP stdio server that auto-redacts `PGPASSWORD`, secret webhook/credential URLs, libpq `password=...` strings, and API tokens—so agents read exact lane ports and URLs instead of guessing `localhost:3000`.
@@ -97,11 +101,11 @@ Works **Zero-Config** out of the box—no `wtlane.toml` required in your repo—
 ### 1. Install & Connect Your Coding Agents Once
 
 ```sh
-# Install globally (Node >= 22.12; optional: npm i -g portless for HTTPS, otherwise built-in :1355 runs automatically)
+# Install globally (Node >= 22.12 on macOS/Linux/WSL2; optional: npm i -g portless for HTTPS, otherwise built-in :1355 HTTP runs automatically)
 npm i -g wtlane
 
-# Auto-detect Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, and Windsurf,
-# installing the global Skill, multi-repo MCP server, and non-blocking `advise` hooks
+# Auto-detect Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, and Windsurf:
+# installs global Skill + multi-repo MCP for all 7, and non-blocking `advise` hooks for Claude Code & Cursor
 wtlane setup
 ```
 
@@ -126,7 +130,7 @@ wtlane ui
 wtlane top
 ```
 
-Need isolated Postgres, Redis, SQLite, or Docker Compose? Run `wtlane init --global` for a zero-pollution global sidecar config (leaves `git status` untouched), or `wtlane init --with-wt` + `wtlane doctor --fix` for a team-shared `wtlane.toml` and Worktrunk hooks.
+Need isolated Postgres, Redis, SQLite, or Docker Compose? Run **`wtlane init --global --auto-isolate`** to auto-generate a zero-pollution global sidecar config from your `.env` (leaves `git status` untouched, never writes plaintext secrets), or `wtlane init --auto-isolate --with-wt` + `wtlane doctor --fix` for a team-shared `wtlane.toml` and Worktrunk hooks.
 
 Want to try it right now with zero setup? Check out [`examples/fullstack-demo/`](./examples/fullstack-demo/).
 
@@ -134,7 +138,7 @@ Want to try it right now with zero setup? Check out [`examples/fullstack-demo/`]
 
 ```text
   Worktree A (feat/billing)             Worktree B (fix/auth)
-  slot 0 · ports 40000..40009           slot 1 · ports 40010..40019
+  slot 0 · ports 14000..14009           slot 1 · ports 14010..14019
                \                                     /
                 v                                   v
   +---------------------------------------------------------------+
@@ -156,7 +160,7 @@ Want to try it right now with zero setup? Check out [`examples/fullstack-demo/`]
 
 ## Optional Declarative `wtlane.toml`
 
-`wtlane` runs **Zero-Config** out of the box. When you want custom service topology or isolated Postgres, Redis, SQLite, or Docker Compose state, configure either a zero-pollution global sidecar (`wtlane init --global`) or a repo-level `wtlane.toml`—every field is strictly validated against the `version = 1` schema ([full reference](./docs/configuration.md)):
+`wtlane` runs **Zero-Config** out of the box. When you want custom service topology or isolated Postgres, Redis, SQLite, or Docker Compose state, configure either a zero-pollution global sidecar (`wtlane init --global --auto-isolate`) or a repo-level `wtlane.toml`—every field is strictly validated against the `version = 1` schema ([full reference](./docs/configuration.md)):
 
 ```toml
 version = 1
@@ -165,7 +169,7 @@ version = 1
 name = "acme-app"
 
 [ports]
-pool = [40000, 59999]
+pool = [14000, 19999]
 slot_size = 10
 
 [ports.services]
@@ -176,7 +180,7 @@ redis = 2
 [env]
 base_files = [".env"]
 output_mode = "file"
-target = ".env.wtlane"
+target = ".env.local"
 protect_main_db = true
 
 [env.vars]
@@ -215,24 +219,24 @@ port_ref = "api"
 
 ## CLI Cheat Sheet
 
-| Command                                                                                                                                    | Description                                                                                                              |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--no-hooks] [--dry-run] [--status] [--uninstall] [--json]`                   | Detect installed coding agents and configure global Skill, MCP server, and default `advise` hooks (`--no-hooks` to skip) |
-| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | Generate `wtlane.toml` (or zero-pollution sidecar config with `--global`) and optional `wt` hooks                        |
-| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | Inspect effective resolved configuration, source layer, and artifact storage mode                                        |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | Create or remove a git worktree with automatic `wtlane up` / `wtlane down` lifecycle                                     |
-| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Provision ports, state drivers, proxy routes, and isolated env                                                           |
-| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | Tear down isolated state, unregister routes, release ports, and clean env                                                |
-| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | Inspect workspaces, ports, state resources, proxy backend, and `.localhost` URLs                                         |
-| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | Open the zero-dependency live terminal dashboard for active lanes, port probes, and proxy traffic                        |
-| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | Launch or stop the built-in multi-lane Web Control Tower (`http://wtlane.localhost:1355`)                                |
-| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emit isolated env vars (`eval "$(wtlane env)"`)                                                                          |
-| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Run any command with isolated env injected in-memory                                                                     |
-| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | Manage the local HTTP/WS reverse proxy (`portless` or built-in `:1355`)                                                  |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | Reclaim orphaned DBs, Compose stacks, ports, and routes from deleted worktrees                                           |
-| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | Audit `.gitignore`, Compose safety, hardcoded ports, drivers, proxy, and loopback health                                 |
-| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | Start the global multi-repo JSON-RPC 2.0 MCP stdio server (opt-in `--allow-up` for ensure)                               |
-| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Run lightweight deterministic hooks for Claude Code and Cursor (`advise` default / `enforce`)                            |
+| Command                                                                                                                                    | Description                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--no-hooks] [--dry-run] [--status] [--uninstall] [--json]`                   | Detect installed agents and configure global Skill + MCP (7 agents) and default `advise` hooks (Claude Code & Cursor; `--no-hooks` to skip) |
+| `wtlane init [--global] [--auto-isolate] [--with-wt] [--force] [--json]`                                                                   | Generate `wtlane.toml` (or zero-pollution sidecar with `--global`), auto-detecting active `[state.*]` drivers with `--auto-isolate`         |
+| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | Inspect effective resolved configuration, source layer, and artifact storage mode                                                           |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | Create or remove a git worktree with automatic `wtlane up` / `wtlane down` lifecycle                                                        |
+| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Provision ports, state drivers, proxy routes, and isolated env                                                                              |
+| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | Tear down isolated state, unregister routes, release ports, and clean env                                                                   |
+| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | Inspect workspaces, ports, state resources, proxy backend, and `.localhost` URLs                                                            |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | Open the zero-dependency live terminal dashboard for active lanes, port probes, and proxy traffic                                           |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | Launch or stop the built-in multi-lane Web Control Tower (`http://wtlane.localhost:1355`)                                                   |
+| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emit isolated env vars (`eval "$(wtlane env)"`)                                                                                             |
+| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Run any command with isolated env injected in-memory                                                                                        |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | Manage the local HTTP/WS reverse proxy (`portless` or built-in `:1355`)                                                                     |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | Reclaim orphaned DBs, Compose stacks, ports, and routes from deleted worktrees                                                              |
+| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | Audit `.gitignore`, Compose safety, hardcoded ports, drivers, proxy, and loopback (`--fix` auto-fixes `.gitignore` entries)                 |
+| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | Start the global multi-repo JSON-RPC 2.0 MCP stdio server (opt-in `--allow-up` for ensure)                                                  |
+| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Run lightweight deterministic hooks for Claude Code and Cursor (`advise` default / `enforce`)                                               |
 
 ## MCP Integration (Claude Code / Codex / Antigravity)
 
@@ -286,7 +290,7 @@ args = ["mcp"]
 
 ## Local Development
 
-Requires **Node.js 22.12+** and **pnpm**:
+Requires **Node.js 22.12+** and **pnpm** on **macOS, Linux, or WSL2** _(native Windows is on the roadmap)_:
 
 ```sh
 pnpm install

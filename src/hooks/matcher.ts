@@ -1,4 +1,4 @@
-export type RiskyCommandCategory = "dev-server" | "db-migration" | "docker-compose";
+export type RiskyCommandCategory = "dev-server" | "db-migration" | "docker-compose" | "test-suite";
 
 export interface HookCommandMatch {
   readonly matched: boolean;
@@ -200,6 +200,54 @@ const MIGRATION_SCRIPT_NAMES = new Set([
   "prisma:migrate",
 ]);
 
+const UNWRAPPABLE_JS_BINARIES = new Set([
+  "prisma",
+  "drizzle-kit",
+  "next",
+  "vite",
+  "nuxt",
+  "astro",
+  "remix",
+  "svelte-kit",
+  "webpack",
+  "webpack-dev-server",
+  "turbo",
+  "nx",
+  "tsx",
+  "nodemon",
+  "vitest",
+  "jest",
+  "playwright",
+]);
+
+const GOOSE_MUTATING_SUBCOMMANDS = new Set([
+  "up",
+  "up-by-one",
+  "up-to",
+  "down",
+  "down-to",
+  "reset",
+  "redo",
+  "fix",
+]);
+
+const GOOSE_VALUE_FLAGS = new Set(["-dir", "-table", "-env", "-certfile", "-ssl-cert", "-ssl-key"]);
+
+const ELIXIR_ECTO_MUTATING_SUBCOMMANDS = new Set([
+  "ecto.migrate",
+  "ecto.reset",
+  "ecto.setup",
+  "ecto.create",
+  "ecto.drop",
+  "ecto.rollback",
+]);
+
+const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-v", "-V", "--version"]);
+
+function isHelpOrVersionOnly(args: readonly string[]): boolean {
+  return args.length > 0 && args.every((arg) => HELP_OR_VERSION_FLAGS.has(arg));
+}
+
 function isPackageManagerWrapper(tokens: readonly string[]): {
   isRunner: boolean;
   subtokens: string[];
@@ -217,14 +265,39 @@ function isPackageManagerWrapper(tokens: readonly string[]): {
     return { isRunner: true, subtokens: tokens.slice(i) };
   }
 
-  if (first === "pnpm" && (tokens[1] === "exec" || tokens[1] === "dlx")) {
-    return { isRunner: true, subtokens: tokens.slice(2) };
+  if (
+    (first === "pnpm" && (tokens[1] === "exec" || tokens[1] === "dlx")) ||
+    (first === "npm" && tokens[1] === "exec") ||
+    (first === "yarn" && (tokens[1] === "exec" || tokens[1] === "dlx")) ||
+    (first === "bun" && tokens[1] === "x")
+  ) {
+    let i = 2;
+    while (i < tokens.length && (tokens[i] ?? "").startsWith("-")) {
+      if (tokens[i] === "--") {
+        i += 1;
+        break;
+      }
+      i += 1;
+    }
+    return { isRunner: true, subtokens: tokens.slice(i) };
   }
 
   if (first === "uv" && tokens[1] === "run") {
     let i = 2;
     while (i < tokens.length && (tokens[i] ?? "").startsWith("-")) {
+      const flag = tokens[i] ?? "";
       i += 1;
+      if (
+        (flag === "--with" ||
+          flag === "--python" ||
+          flag === "-p" ||
+          flag === "--directory" ||
+          flag === "--project" ||
+          flag === "--package") &&
+        i < tokens.length
+      ) {
+        i += 1;
+      }
     }
     return { isRunner: true, subtokens: tokens.slice(i) };
   }
@@ -232,7 +305,7 @@ function isPackageManagerWrapper(tokens: readonly string[]): {
   if ((first === "poetry" || first === "pipenv" || first === "bundle") && tokens[1] === "exec") {
     return { isRunner: true, subtokens: tokens.slice(2) };
   }
-  if (first === "poetry" && tokens[1] === "run") {
+  if ((first === "poetry" || first === "pipenv") && tokens[1] === "run") {
     return { isRunner: true, subtokens: tokens.slice(2) };
   }
 
@@ -355,15 +428,12 @@ function classifyExecutableTokens(
     const cmd = (rawTokens[i] ?? "").toLowerCase();
     const next = (rawTokens[i + 1] ?? "").toLowerCase();
 
-    // Handle `pnpm prisma migrate ...` / `pnpm drizzle-kit ...`
-    if (
-      cmd === "prisma" ||
-      cmd === "drizzle-kit" ||
-      cmd === "next" ||
-      cmd === "vite" ||
-      cmd === "nuxt" ||
-      cmd === "astro"
-    ) {
+    if (cmd === "wtlane") {
+      return null;
+    }
+
+    // Handle direct CLI invocations such as `pnpm prisma migrate ...`, `pnpm turbo dev`, `pnpm vitest`
+    if (UNWRAPPABLE_JS_BINARIES.has(cmd)) {
       return classifyExecutableTokens(rawTokens.slice(i));
     }
 
@@ -517,13 +587,388 @@ function classifyExecutableTokens(
     };
   }
 
+  // 6. Go (`go run`, `go test`, `air`, `goose`)
+  if (firstBase === "go") {
+    const sub = (rawTokens[1] ?? "").toLowerCase();
+    if (sub === "run") {
+      return {
+        category: "dev-server",
+        reason: 'Unwrapped "go run" command in linked worktree',
+      };
+    }
+    if (sub === "test") {
+      return {
+        category: "test-suite",
+        reason: 'Unwrapped "go test" suite in linked worktree',
+      };
+    }
+    return null;
+  }
+  if (firstBase === "air") {
+    if (isHelpOrVersionOnly(rawTokens.slice(1))) {
+      return null;
+    }
+    return {
+      category: "dev-server",
+      reason: 'Unwrapped "air" live-reload server in linked worktree',
+    };
+  }
+  if (firstBase === "goose") {
+    const positionals: string[] = [];
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (HELP_OR_VERSION_FLAGS.has(tok)) {
+        return null;
+      }
+      if (GOOSE_VALUE_FLAGS.has(tok)) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      positionals.push(tok.toLowerCase());
+    }
+    const directSub = positionals[0] ?? "";
+    const dsnSub = positionals.length >= 3 ? (positionals[2] ?? "") : "";
+    const matchedSub = GOOSE_MUTATING_SUBCOMMANDS.has(directSub)
+      ? directSub
+      : GOOSE_MUTATING_SUBCOMMANDS.has(dsnSub)
+        ? dsnSub
+        : null;
+    if (matchedSub) {
+      return {
+        category: "db-migration",
+        reason: `Unwrapped "goose ${matchedSub}" migration command in linked worktree`,
+      };
+    }
+    return null;
+  }
+
+  // 7. Rust (`cargo run`, `cargo test`, `sqlx migrate`, `sqlx database`)
+  if (firstBase === "cargo") {
+    let idx = 1;
+    if ((rawTokens[idx] ?? "").startsWith("+")) {
+      idx += 1;
+    }
+    const sub = (rawTokens[idx] ?? "").toLowerCase();
+    if (sub === "run") {
+      return {
+        category: "dev-server",
+        reason: 'Unwrapped "cargo run" command in linked worktree',
+      };
+    }
+    if (sub === "test") {
+      return {
+        category: "test-suite",
+        reason: 'Unwrapped "cargo test" suite in linked worktree',
+      };
+    }
+    return null;
+  }
+  if (firstBase === "sqlx") {
+    let idx = 1;
+    while (idx < rawTokens.length) {
+      const tok = rawTokens[idx] ?? "";
+      if (HELP_OR_VERSION_FLAGS.has(tok)) {
+        return null;
+      }
+      if (tok === "-D" || tok === "--database-url") {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const sub = (rawTokens[idx] ?? "").toLowerCase();
+    const sub2 = (rawTokens[idx + 1] ?? "").toLowerCase();
+    if ((sub === "migrate" && sub2 !== "add") || sub === "database") {
+      return {
+        category: "db-migration",
+        reason: `Unwrapped "sqlx ${sub}" command in linked worktree`,
+      };
+    }
+    return null;
+  }
+
+  // 8. Java (`mvn`/`mvnw spring-boot:run`, `gradle`/`gradlew bootRun|run`)
+  if (firstBase === "mvn" || firstBase === "mvnw" || firstBase === "mvnw.cmd") {
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = (rawTokens[i] ?? "").toLowerCase();
+      if (tok === "spring-boot:run") {
+        return {
+          category: "dev-server",
+          reason: `Unwrapped "${firstBase} spring-boot:run" server in linked worktree`,
+        };
+      }
+    }
+    return null;
+  }
+  if (firstBase === "gradle" || firstBase === "gradlew" || firstBase === "gradlew.bat") {
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      const lower = tok.toLowerCase();
+      if (
+        lower === "bootrun" ||
+        lower === "run" ||
+        lower.endsWith(":bootrun") ||
+        lower.endsWith(":run")
+      ) {
+        return {
+          category: "dev-server",
+          reason: `Unwrapped "${firstBase} ${tok}" server in linked worktree`,
+        };
+      }
+    }
+    return null;
+  }
+
+  // 9. PHP (`php artisan serve|migrate|db:seed|test`)
+  if (firstBase === "php") {
+    let idx = 1;
+    while (idx < rawTokens.length) {
+      const tok = rawTokens[idx] ?? "";
+      if (tok === "-d" || tok === "-c") {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (baseCommandName(rawTokens[idx] ?? "") === "artisan") {
+      const sub = (rawTokens[idx + 1] ?? "").toLowerCase();
+      if (sub === "serve") {
+        return {
+          category: "dev-server",
+          reason: 'Unwrapped "php artisan serve" server in linked worktree',
+        };
+      }
+      if (
+        sub === "migrate" ||
+        (sub.startsWith("migrate:") && sub !== "migrate:status") ||
+        sub === "db:seed" ||
+        sub === "db:wipe"
+      ) {
+        return {
+          category: "db-migration",
+          reason: `Unwrapped "php artisan ${sub}" command in linked worktree`,
+        };
+      }
+      if (sub === "test") {
+        return {
+          category: "test-suite",
+          reason: 'Unwrapped "php artisan test" suite in linked worktree',
+        };
+      }
+    }
+    return null;
+  }
+
+  // 10. Elixir (`mix phx.server`, `mix ecto.*`, `mix test`, `iex -S mix phx.server`)
+  if (firstBase === "iex") {
+    const sIdx = rawTokens.indexOf("-S");
+    if (sIdx >= 1 && sIdx + 1 < rawTokens.length) {
+      return classifyExecutableTokens(rawTokens.slice(sIdx + 1));
+    }
+    return null;
+  }
+  if (firstBase === "mix") {
+    const sub = (rawTokens[1] ?? "").toLowerCase();
+    if (sub === "phx.server") {
+      return {
+        category: "dev-server",
+        reason: 'Unwrapped "mix phx.server" server in linked worktree',
+      };
+    }
+    if (ELIXIR_ECTO_MUTATING_SUBCOMMANDS.has(sub)) {
+      return {
+        category: "db-migration",
+        reason: `Unwrapped "mix ${sub}" command in linked worktree`,
+      };
+    }
+    if (sub === "test") {
+      return {
+        category: "test-suite",
+        reason: 'Unwrapped "mix test" suite in linked worktree',
+      };
+    }
+    return null;
+  }
+
+  // 11. Monorepo & task runners (`turbo dev`, `nx serve|dev`, `make dev`, `just dev`, `tsx watch`, `nodemon`)
+  if (firstBase === "turbo") {
+    const positionals: string[] = [];
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (tok === "--") {
+        break;
+      }
+      if (
+        tok === "--filter" ||
+        tok === "-F" ||
+        tok === "--cwd" ||
+        tok === "--concurrency" ||
+        tok === "--env-mode"
+      ) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      positionals.push(tok.toLowerCase());
+    }
+    const tasks = positionals[0] === "run" ? positionals.slice(1) : positionals;
+    const matchedTask = tasks.find((task) => DEV_SCRIPT_NAMES.has(task));
+    if (matchedTask) {
+      return {
+        category: "dev-server",
+        reason: `Unwrapped "turbo ${positionals[0] === "run" ? `run ${matchedTask}` : matchedTask}" command in linked worktree`,
+      };
+    }
+    return null;
+  }
+  if (firstBase === "nx") {
+    let idx = 1;
+    while (idx < rawTokens.length && (rawTokens[idx] ?? "").startsWith("-")) {
+      idx += 1;
+    }
+    const sub = (rawTokens[idx] ?? "").toLowerCase();
+    if (DEV_SCRIPT_NAMES.has(sub)) {
+      return {
+        category: "dev-server",
+        reason: `Unwrapped "nx ${sub}" server in linked worktree`,
+      };
+    }
+    if (sub === "run") {
+      const targetSpec = (rawTokens[idx + 1] ?? "").toLowerCase();
+      const targetName = targetSpec.split(":")[1] ?? "";
+      if (DEV_SCRIPT_NAMES.has(targetName)) {
+        return {
+          category: "dev-server",
+          reason: `Unwrapped "nx run ${rawTokens[idx + 1]}" server in linked worktree`,
+        };
+      }
+    }
+    if (sub === "run-many") {
+      for (let i = idx + 1; i < rawTokens.length; i += 1) {
+        const tok = rawTokens[i] ?? "";
+        if (tok === "-t" || tok === "--target" || tok === "--targets") {
+          const val = (rawTokens[i + 1] ?? "").toLowerCase();
+          if (val.split(",").some((t) => DEV_SCRIPT_NAMES.has(t))) {
+            return {
+              category: "dev-server",
+              reason: `Unwrapped "nx run-many" dev target in linked worktree`,
+            };
+          }
+          i += 1;
+        } else if (tok.startsWith("--target=") || tok.startsWith("--targets=")) {
+          const val = tok.slice(tok.indexOf("=") + 1).toLowerCase();
+          if (val.split(",").some((t) => DEV_SCRIPT_NAMES.has(t))) {
+            return {
+              category: "dev-server",
+              reason: `Unwrapped "nx run-many" dev target in linked worktree`,
+            };
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (firstBase === "make" || firstBase === "gmake" || firstBase === "just") {
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (tok === "--") {
+        break;
+      }
+      if (
+        tok === "-f" ||
+        tok === "-C" ||
+        tok === "--justfile" ||
+        (firstBase === "just" && tok === "-d")
+      ) {
+        i += 1;
+        continue;
+      }
+      if ((firstBase === "make" || firstBase === "gmake") && tok === "-j") {
+        if (/^\d+$/.test(rawTokens[i + 1] ?? "")) {
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.startsWith("-") || ENV_ASSIGNMENT_PATTERN.test(tok)) {
+        continue;
+      }
+      const lower = tok.toLowerCase();
+      if (DEV_SCRIPT_NAMES.has(lower)) {
+        return {
+          category: "dev-server",
+          reason: `Unwrapped "${firstBase} ${lower}" command in linked worktree`,
+        };
+      }
+    }
+    return null;
+  }
+  if (firstBase === "tsx" && (rawTokens[1] ?? "").toLowerCase() === "watch") {
+    return {
+      category: "dev-server",
+      reason: 'Unwrapped "tsx watch" dev watcher in linked worktree',
+    };
+  }
+  if (firstBase === "nodemon") {
+    if (isHelpOrVersionOnly(rawTokens.slice(1))) {
+      return null;
+    }
+    return {
+      category: "dev-server",
+      reason: 'Unwrapped "nodemon" dev server in linked worktree',
+    };
+  }
+
+  // 12. Common integration / E2E test runners (`vitest`, `jest`, `pytest`, `playwright test`)
+  if (firstBase === "vitest" || firstBase === "jest" || firstBase === "pytest") {
+    if (isHelpOrVersionOnly(rawTokens.slice(1))) {
+      return null;
+    }
+    return {
+      category: "test-suite",
+      reason: `Unwrapped "${firstBase}" test suite in linked worktree`,
+    };
+  }
+  if (firstBase === "playwright") {
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      if (tok.toLowerCase() === "test") {
+        return {
+          category: "test-suite",
+          reason: 'Unwrapped "playwright test" suite in linked worktree',
+        };
+      }
+      break;
+    }
+    return null;
+  }
+
   return null;
 }
 
 /**
- * Matches high-confidence unwrapped dev server, DB migration, or Docker Compose
- * commands. Benign commands (`git`, `ls`, `rg`, `tsc`, `biome`, unit tests) and
- * commands already wrapped with `wtlane exec` pass through immediately.
+ * Matches high-confidence unwrapped dev server, DB migration, Docker Compose,
+ * and integration/E2E test commands. Benign static/read-only commands (`git`,
+ * `ls`, `rg`, `tsc`, `eslint`, `biome`, `go fmt/vet`, `cargo check/clippy/fmt`)
+ * and commands already wrapped with `wtlane exec` pass through immediately.
  */
 export function matchRiskyUnwrappedCommand(command: string): HookCommandMatch {
   const trimmed = command.trim();

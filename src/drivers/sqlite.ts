@@ -18,6 +18,11 @@ import {
   XdgPathSecurityError,
 } from "../utils/xdg.js";
 import { DriverError, formatSanitizedError } from "./errors.js";
+import {
+  executeDriverLifecycleCommand,
+  type LifecycleCommandExecution,
+  type LifecycleCommandRunner,
+} from "./lifecycle-cmd.js";
 import type {
   DriverContext,
   DriverHealthStatus,
@@ -36,6 +41,8 @@ export interface SqliteDriverOptions {
   readonly nodeSqliteBackup?: SqliteBackupFn | null;
   /** Override Tier 2 (`sqlite3` CLI `.backup`) for testing fallback behavior. */
   readonly cliBackup?: SqliteBackupFn | null;
+  /** Override lifecycle command execution (`migrate_cmd`) for unit testing. */
+  readonly commandRunner?: LifecycleCommandRunner;
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -381,15 +388,43 @@ function buildSqliteTemplateVars(targetPath: string): Record<string, string> {
   };
 }
 
+async function resolvePrimarySqlitePath(
+  name: string,
+  config: SqliteStateConfig,
+  ctx: DriverContext,
+): Promise<string> {
+  if (config.source && config.source.trim().length > 0) {
+    return resolveSafeSqlitePath(ctx.primaryWorktreePath, config.source, "source", name);
+  }
+  if (config.target && config.target.trim().length > 0) {
+    return resolveSafeSqlitePath(ctx.primaryWorktreePath, config.target, "target", name);
+  }
+  return path.join(ctx.primaryWorktreePath, `${name}.sqlite`);
+}
+
+function buildPrimarySqliteTemplateVars(
+  primaryPath: string,
+  config: SqliteStateConfig,
+  ctx: DriverContext,
+): Record<string, string> {
+  const existingUrl = config.url_env ? ctx.baseVars[config.url_env]?.trim() : undefined;
+  return {
+    path: primaryPath,
+    url: existingUrl && existingUrl.length > 0 ? existingUrl : `file:${primaryPath}`,
+  };
+}
+
 export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResourceMeta> {
   readonly kind = "sqlite" as const;
   private readonly nodeSqliteBackup: SqliteBackupFn | null;
   private readonly cliBackup: SqliteBackupFn | null;
+  private readonly commandRunner?: LifecycleCommandRunner;
 
   constructor(options: SqliteDriverOptions = {}) {
     this.nodeSqliteBackup =
       options.nodeSqliteBackup === undefined ? backupWithNodeSqlite : options.nodeSqliteBackup;
     this.cliBackup = options.cliBackup === undefined ? backupWithSqliteCli : options.cliBackup;
+    this.commandRunner = options.commandRunner;
   }
 
   validateConfig(name: string, config: SqliteStateConfig): void {
@@ -420,6 +455,19 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     this.validateConfig(name, config);
 
     const strategy = resolveSqliteStrategy(config);
+    if (ctx.isPrimary) {
+      const primaryPath = await resolvePrimarySqlitePath(name, config, ctx);
+      return {
+        meta: {
+          kind: "sqlite",
+          path: primaryPath,
+          strategy,
+        },
+        templateVars: buildPrimarySqliteTemplateVars(primaryPath, config, ctx),
+        created: false,
+      };
+    }
+
     const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
     let verifiedStateDirRoot: string | undefined;
     if (useStateDir && ctx.workspaceArtifactDir) {
@@ -584,12 +632,58 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       path: verifiedTargetPath,
       strategy,
     };
+    const templateVars = buildSqliteTemplateVars(verifiedTargetPath);
+    let lifecycleCommands: LifecycleCommandExecution[] | undefined;
+
+    if (config.migrate_cmd) {
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        ...ctx.hostEnv,
+        ...ctx.baseVars,
+        ...(ctx.portEnvVars ?? {}),
+        WTLANE_SQLITE_PATH: verifiedTargetPath,
+        WTLANE_SQLITE_URL: templateVars.url,
+      };
+      if (config.url_env) {
+        isolatedEnv[config.url_env] = templateVars.url;
+      } else if (
+        typeof isolatedEnv.DATABASE_URL === "string" &&
+        /^(?:file:|sqlite3?:\/\/)|(?:\.(?:db|sqlite|sqlite3)(?:\?.*)?$)/i.test(
+          isolatedEnv.DATABASE_URL.trim(),
+        )
+      ) {
+        isolatedEnv.DATABASE_URL = templateVars.url;
+      }
+
+      try {
+        const execRecord = await executeDriverLifecycleCommand({
+          driver: "sqlite",
+          stateName: name,
+          step: "migrate_cmd",
+          command: config.migrate_cmd,
+          cwd: ctx.worktreePath,
+          env: isolatedEnv,
+          errorCode: "SQLITE_LIFECYCLE_CMD_FAILED",
+          runner: this.commandRunner,
+        });
+        lifecycleCommands = [execRecord];
+      } catch (error) {
+        // Best-effort rollback of the freshly created isolated SQLite file (+WAL/SHM)
+        // through teardown guardrails so failed migrations never leak orphans or
+        // cause subsequent retries to skip migrate_cmd.
+        await this.teardown(name, config, meta, {
+          ...effectiveCtx,
+          existingMeta: meta,
+        }).catch(() => {});
+        throw error;
+      }
+    }
 
     return {
       meta,
-      templateVars: buildSqliteTemplateVars(verifiedTargetPath),
+      templateVars,
       created: true,
       ...(warnings.length > 0 ? { warnings } : {}),
+      ...(lifecycleCommands && lifecycleCommands.length > 0 ? { lifecycleCommands } : {}),
     };
   }
 
@@ -648,6 +742,10 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     meta: SqliteResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverTeardownResult | undefined> {
+    if (ctx.isPrimary) {
+      return undefined;
+    }
+
     const registryMeta =
       ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
 
@@ -678,6 +776,9 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     meta: SqliteResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<SqliteResourceMeta>> {
+    if (ctx.isPrimary) {
+      return this.provision(name, config, ctx);
+    }
     await this.teardown(name, config, meta, ctx);
     return this.provision(name, config, ctx);
   }
@@ -704,6 +805,10 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     ctx: DriverContext,
   ): Promise<Record<string, string>> {
     this.validateConfig(name, config);
+    if (ctx.isPrimary) {
+      const primaryPath = await resolvePrimarySqlitePath(name, config, ctx);
+      return buildPrimarySqliteTemplateVars(primaryPath, config, ctx);
+    }
     const targetPath = meta?.path ?? (await resolveSqliteTargetPath(name, config, ctx));
     return buildSqliteTemplateVars(targetPath);
   }
