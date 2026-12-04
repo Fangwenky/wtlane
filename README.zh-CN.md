@@ -30,6 +30,16 @@ _AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并�
 请直接运行 `npm i -g wtlane` 全局安装 wtlane（需 Node >= 22.12，如需参考可查阅 https://github.com/Fangwenky/wtlane），然后执行一次 `wtlane setup` 为本机已探测到的所有 AI Coding Agent 自动接入全局 Skill、多仓库 MCP Server 与非阻断 `advise` Hooks（不覆盖现有配置；若偏好不装 Hooks 可加 `--no-hooks`），再用 `wtlane setup --status` 验证状态，并明确提醒我新开会话或重启 Agent/编辑器使配置生效，同时简述之后本机所有新老 Git 仓库开 worktree 如何零配置、零仓库污染自动生效，以及需要隔离 Postgres/Redis/Docker Compose 时何时运行 `wtlane init --global`。
 ```
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/control-tower-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/control-tower-light.png" />
+    <img src="./assets/control-tower-light.png" alt="wtlane 控制塔界面 — 实时并行 worktree 车道、端口探活健康状态、可点击的 .localhost 路由与实时代理流量流" width="100%" />
+  </picture>
+</p>
+
+<p align="center"><em>内置本地 Web 控制塔（<code>wtlane ui</code>）与终端实时看板（<code>wtlane top</code>）——零外部依赖、零配置即开即用。</em></p>
+
 ## 为什么需要 `wtlane`？
 
 同时开几个分支、让多个 AI Coding Agent 并行干活很爽——但 `git worktree` 只隔离了代码文件，你的本地栈很快就会自己打架。真正会撞车的端口、数据库、Docker 容器和 Cookie/域名，`wtlane` 来隔离。
@@ -41,7 +51,7 @@ _AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并�
 | `localhost:3000` 和 `localhost:3001` 共享 Cookie → 切个标签页两边反复互相踢登。                         | 每个 worktree 独享 `*.localhost` 子域（`feat-billing.localhost`、`fix-auth.localhost`），天然隔离 Origin，自带 WebSocket / HMR 透传。 |
 | 一周后顺手 `rm -rf` 删了旧分支目录 → 宿主机里堆满僵尸 Postgres 库、Redis 脏键和孤儿 Docker 容器。       | 一条 `wtlane gc` 把僵尸库、容器、卷和路由清回零，同时严格尊重 `git worktree lock`。                                                   |
 
-一份声明式 `wtlane.toml` + `wtlane exec -- pnpm dev`，每个 worktree 各走各的独立车道（Lane），再不串道。
+支持 **Zero-Config 零配置开箱即用**——无需在仓库里提交 `wtlane.toml` 污染代码库；需要隔离 Postgres、Redis、SQLite 或 Docker Compose 时，也支持可选的仓库级 `wtlane.toml` 或零污染全局侧挂配置（`wtlane init --global`）。
 
 ## `wtlane` 在你的工具链里站哪一层？
 
@@ -84,36 +94,39 @@ _AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并�
 
 ## 30 秒上手
 
-### Worktrunk + `wtlane` + `portless` 组合拳
+### 1. 安装并一次性全局接入 Coding Agent
 
 ```sh
-# 1. 安装 wtlane（可选：npm i -g portless 启用 HTTPS；不装则自动启用内置 :1355 代理）
+# 全局安装（需 Node >= 22.12；可选 npm i -g portless 启用 HTTPS，不装则自动启用内置 :1355 代理）
 npm i -g wtlane
 
-# 2. 生成 wtlane.toml 并打印 Worktrunk 钩子片段
-wtlane init --with-wt
-
-# 3. 把这两行钩子加进仓库的 .config/wt.toml：
-#    [hooks]
-#    post-create = "wtlane up"
-#    pre-remove  = "wtlane down"
-
-# 4. 一键体检并自动补齐 .gitignore 保护
-wtlane doctor --fix
-
-# 5. 新开并行 worktree —— 端口、状态库、环境变量和 .localhost 子域全部就位
-wt switch --create feat/billing
-wtlane exec -- pnpm dev
+# 自动探测 Claude Code / Codex / Cursor / Gemini CLI / Antigravity / OpenCode / Windsurf，
+# 一键安装全局 Skill、多仓库 MCP 与默认非阻断 `advise` Hooks
+wtlane setup
 ```
 
-### 原生 `git worktree` 同样顺手
+### 2. 零配置创建并行 Agent 车道
 
 ```sh
-git worktree add ../my-app-billing -b feat/billing
-cd ../my-app-billing
-wtlane up
-wtlane exec -- pnpm dev
+# 无需 wtlane.toml，直接创建 worktree 并自动分配端口、环境变量与 *.localhost 路由
+wtlane wt add ../feat-auth -b feat-auth
+wtlane exec --worktree ../feat-auth -- pnpm dev
+
+# 也可无缝配合 Worktrunk（`wt`）：
+# wt switch --create feat-auth && wtlane up && wtlane exec -- pnpm dev
 ```
+
+### 3. 打开实时可视化控制塔或终端看板
+
+```sh
+# 打开本地 Web 控制塔（实时查看所有并行车道、端口探活绿灯、一键直达 *.localhost 路由、脱敏代理流量流与 Doctor 诊断）
+wtlane ui
+
+# 或在终端实时总览全机所有仓库车道
+wtlane top
+```
+
+需要隔离 Postgres、Redis、SQLite 或 Docker Compose？运行 `wtlane init --global` 生成零污染全局侧挂配置（`git status` 保持彻底干净），或运行 `wtlane init --with-wt` + `wtlane doctor --fix` 生成团队共享的仓库级 `wtlane.toml` 与 Worktrunk 钩子。
 
 想零成本直接跑一把？看开箱即用的 [`examples/fullstack-demo/`](./examples/fullstack-demo/)。
 
@@ -141,9 +154,9 @@ wtlane exec -- pnpm dev
                                         fix-auth.localhost
 ```
 
-## 声明式 `wtlane.toml` 示例
+## 可选声明式 `wtlane.toml` 示例
 
-所有字段均由 `version = 1` Schema 严格校验（[完整配置参考](./docs/configuration.md)）：
+`wtlane` 默认 **Zero-Config 零配置开箱即用**；当需要自定义服务拓扑或隔离 Postgres、Redis、SQLite、Docker Compose 时，可使用零污染全局侧挂配置（`wtlane init --global`）或仓库级 `wtlane.toml`，所有字段均由 `version = 1` Schema 严格校验（[完整配置参考](./docs/configuration.md)）：
 
 ```toml
 version = 1

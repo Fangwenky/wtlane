@@ -12,7 +12,7 @@ const CONTROL_TOWER_CSS =
   `--gb:rgba(16,185,129,.12);--wb:rgba(245,158,11,.14);--rb:rgba(239,68,68,.12);--ab:rgba(249,115,22,.12);--sh:0 1px 2px rgba(24,24,27,.04);--ov:rgba(9,9,11,.42);color-scheme:light}` +
   `@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--b:#09090B;--c:#18181B;--l:#27272A;--i:#F4F4F5;--m:#A1A1AA;--s:#27272A;--sh:0 1px 2px rgba(0,0,0,.35);--ov:rgba(0,0,0,.64);color-scheme:dark}}` +
   `:root[data-theme="dark"]{--b:#09090B;--c:#18181B;--l:#27272A;--i:#F4F4F5;--m:#A1A1AA;--s:#27272A;--sh:0 1px 2px rgba(0,0,0,.35);--ov:rgba(0,0,0,.64);color-scheme:dark}` +
-  `*{box-sizing:border-box}html,body{margin:0;background:var(--b);color:var(--i);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}` +
+  `*{box-sizing:border-box}[hidden]{display:none!important}html,body{margin:0;background:var(--b);color:var(--i);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}` +
   `button,select,input{font:inherit;color:inherit}.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}` +
   `.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mut{color:var(--m)}` +
   `.sh,.kpi,.rg,.card,.blk,.emp,.cl,.drw,.mdl,.db,.box,.tr{display:flex;flex-direction:column}` +
@@ -49,7 +49,7 @@ const CONTROL_TOWER_CSS =
   `.emp{padding:36px 24px;text-align:center;align-items:center;gap:12px}.et{font-size:17px;font-weight:700;margin:0}.ed{font-size:13.5px;color:var(--m);max-width:460px;margin:0}` +
   `.cl{gap:8px;width:100%;max-width:460px;text-align:left}.cx{background:var(--b);border-radius:8px;padding:10px 14px;font-size:12.5px;overflow-x:auto;white-space:nowrap}` +
   `.nt{padding:18px 20px;font-size:13px;color:var(--m);line-height:1.55}` +
-  `.bk{position:fixed;inset:0;z-index:40;background:var(--ov);display:flex;align-items:center;justify-content:center;padding:16px}.bk[hidden]{display:none}.dww{justify-content:flex-end;padding:0}` +
+  `.bk{position:fixed;inset:0;z-index:40;background:var(--ov);display:flex;align-items:center;justify-content:center;padding:16px}.dww{justify-content:flex-end;padding:0}` +
   `.drw,.mdl{background:var(--c);border:1px solid var(--l)}.drw{width:min(520px,100vw);height:100vh;border-width:0 0 0 1px;box-shadow:-8px 0 24px rgba(0,0,0,.16)}` +
   `.mdl{width:min(480px,100%);max-height:86vh;border-radius:12px;box-shadow:0 16px 40px rgba(0,0,0,.22)}.dh{padding:15px 18px;border-bottom:1px solid var(--l)}.dt{font-size:15.5px;font-weight:700;margin:0}` +
   `.db{padding:16px 18px;overflow-y:auto;gap:12px;flex:1}.df{padding:13px 18px;border-top:1px solid var(--l);display:flex;justify-content:flex-end;gap:8px}` +
@@ -98,6 +98,9 @@ setTh(getSv());if(mq&&mq.addEventListener)mq.addEventListener("change",()=>{cons
 void refresh(false);connectSse();
 })();`;
 
+const CONTROL_TOWER_FAVICON =
+  "data:image/svg+xml,%3Csvg%20xmlns='http%3A%2F%2Fwww.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%20fill='none'%3E%3Crect%20width='32'%20height='32'%20rx='7'%20fill='%2318181B'/%3E%3Cpath%20d='M4%2016h24M6%2022h4q1.5%200%202.5-1.5l7-9q1-1.5%202.5-1.5h4'%20stroke='%23F4F4F5'%20stroke-width='2.2'%20stroke-linecap='round'/%3E%3Ccircle%20cx='6'%20cy='22'%20r='2.6'%20fill='%23F97316'/%3E%3Ccircle%20cx='26'%20cy='10'%20r='2.6'%20fill='%23F97316'/%3E%3C/svg%3E";
+
 /**
  * Renders the self-contained, zero-dependency Swiss Minimalist wtlane Control Tower
  * single-page web application with per-request CSP nonce and embedded CSRF meta tag.
@@ -108,7 +111,8 @@ export function renderControlTowerPage(csrfToken: string, nonce: string): string
 
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-    `<meta name="wtlane-csrf" content="${safeCsrf}"><title>wtlane Control Tower</title><style>${CONTROL_TOWER_CSS}</style></head><body>` +
+    `<meta name="wtlane-csrf" content="${safeCsrf}"><title>wtlane Control Tower</title>` +
+    `<link rel="icon" type="image/svg+xml" href="${CONTROL_TOWER_FAVICON}"><style>${CONTROL_TOWER_CSS}</style></head><body>` +
     `<header class="top"><div class="row">` +
     `<svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 84" width="32" height="21" fill="none" role="img" aria-label="wtlane logo">` +
     `<line x1="17" y1="42" x2="111" y2="42" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>` +

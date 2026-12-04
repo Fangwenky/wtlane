@@ -30,6 +30,16 @@ Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를
 `npm i -g wtlane`으로 wtlane을 전역 설치하고(Node >= 22.12 필요, 참고가 필요하면 https://github.com/Fangwenky/wtlane 확인), `wtlane setup`을 한 번 실행해 이 머신에서 감지된 모든 코딩 에이전트에 기존 설정을 덮어쓰지 않고 전역 Skill, 멀티 저장소 MCP 서버, 비차단 `advise` Hooks를 한 번에 연동해 주세요(Hooks를 원치 않으면 `--no-hooks` 추가). 이어서 `wtlane setup --status`로 상태를 검증하고, 설정이 반영되도록 새 세션을 열거나 에이전트/에디터를 재시작하라고 꼭 안내한 뒤, 앞으로 이 머신의 모든 기존·신규 Git 저장소 worktree가 무설정·저장소 무오염으로 자동 동작하는 방식과 Postgres/Redis/Docker Compose 격리가 필요할 때 `wtlane init --global`을 실행하는 시점을 간단히 요약해 주세요.
 ```
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/control-tower-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/control-tower-light.png" />
+    <img src="./assets/control-tower-light.png" alt="wtlane 컨트롤 타워 UI — 병렬 worktree 레인, 실시간 포트 헬스 프로브, 클릭 가능한 .localhost 라우트 및 실시간 프록시 트래픽" width="100%" />
+  </picture>
+</p>
+
+<p align="center"><em>내장 로컬 Web 컨트롤 타워(<code>wtlane ui</code>) &amp; 실시간 터미널 대시보드(<code>wtlane top</code>) — 외부 의존성 제로, 무설정으로 바로 시작하세요.</em></p>
+
 ## 왜 `wtlane`인가요?
 
 브랜치 여러 개와 AI 코딩 에이전트를 병렬로 돌리는 건 멋져 보입니다—하지만 `git worktree`는 코드 파일만 격리할 뿐, 로컬 런타임끼리는 정면충돌합니다. 매번 부딪히는 포트, 데이터베이스, Docker 컨테이너, 쿠키/도메인까지 격리하는 것이 바로 `wtlane`입니다.
@@ -41,7 +51,7 @@ Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를
 | `localhost:3000`과 `localhost:3001`이 쿠키를 공유 → 탭만 바꿔도 양쪽에서 번갈아 로그아웃됨.                             | worktree별 독립 `*.localhost` 서브도메인(`feat-billing.localhost`, `fix-auth.localhost`)으로 Origin 분리 및 WebSocket/HMR 지원. |
 | 일주일 뒤 옛 worktree 폴더를 `rm -rf`로 삭제 → 좀비 Postgres DB, 더러운 Redis 키, 고아 Docker 컨테이너가 호스트에 쌓임. | `wtlane gc` 한 번으로 고아 DB·컨테이너·볼륨·라우트를 깔끔하게 정리 (`git worktree lock`은 철저히 존중).                         |
 
-선언적 `wtlane.toml` 하나와 `wtlane exec -- pnpm dev`만으로, 모든 worktree가 서로 침범하지 않는 독립 차선(Lane)에서 달립니다.
+**Zero-Config(무설정)**으로 바로 동작하므로 저장소에 `wtlane.toml`을 커밋해 오염시킬 필요가 없습니다. Postgres·Redis·SQLite·Docker Compose 격리가 필요할 때는 선택적 저장소 `wtlane.toml`이나 저장소 무오염 전역 사이드카 설정(`wtlane init --global`)도 지원합니다.
 
 ## 스택에서 `wtlane`의 자리
 
@@ -84,36 +94,39 @@ Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를
 
 ## 30초 빠른 시작
 
-### Worktrunk + `wtlane` + `portless`
+### 1. 설치 및 코딩 에이전트 원타임 전역 연동
 
 ```sh
-# 1. wtlane 설치 (선택: HTTPS가 필요하면 npm i -g portless. 없으면 내장 :1355 자동 실행)
+# 전역 설치 (Node >= 22.12; 선택: HTTPS가 필요하면 npm i -g portless, 없으면 내장 :1355 자동 실행)
 npm i -g wtlane
 
-# 2. wtlane.toml 생성 및 Worktrunk 훅 스니펫 출력
-wtlane init --with-wt
-
-# 3. 저장소의 .config/wt.toml에 아래 2줄 추가:
-#    [hooks]
-#    post-create = "wtlane up"
-#    pre-remove  = "wtlane down"
-
-# 4. 로컬 환경 진단 및 생성 파일 .gitignore 자동 보호
-wtlane doctor --fix
-
-# 5. 병렬 worktree 생성 — 포트, 상태, 환경 변수, .localhost URL 즉시 준비 완료
-wt switch --create feat/billing
-wtlane exec -- pnpm dev
+# Claude Code / Codex / Cursor / Gemini CLI / Antigravity / OpenCode / Windsurf 자동 감지 후
+# 전역 Skill, 멀티 저장소 MCP 서버, 기본 비차단 `advise` Hooks를 한 번에 설정
+wtlane setup
 ```
 
-### 기본 `git worktree`로 바로 쓰기
+### 2. 무설정(Zero-Config)으로 병렬 에이전트 레인 생성
 
 ```sh
-git worktree add ../my-app-billing -b feat/billing
-cd ../my-app-billing
-wtlane up
-wtlane exec -- pnpm dev
+# wtlane.toml 없이도 worktree 생성과 동시에 포트·환경 변수·*.localhost 라우트를 자동 준비
+wtlane wt add ../feat-auth -b feat-auth
+wtlane exec --worktree ../feat-auth -- pnpm dev
+
+# Worktrunk(`wt`)와도 바로 함께 사용 가능:
+# wt switch --create feat-auth && wtlane up && wtlane exec -- pnpm dev
 ```
+
+### 3. 실시간 Web 컨트롤 타워 또는 터미널 대시보드 열기
+
+```sh
+# 로컬 Web 컨트롤 타워 실행 (모든 병렬 레인, 포트 헬스 그린 라이트, 원클릭 *.localhost 라우트, 마스킹된 프록시 트래픽, Doctor 진단)
+wtlane ui
+
+# 또는 터미널에서 모든 저장소의 레인을 실시간 모니터링
+wtlane top
+```
+
+Postgres·Redis·SQLite·Docker Compose 격리가 필요하면 저장소를 전혀 건드리지 않는 전역 사이드카 설정(`wtlane init --global`)을 만들거나, 팀 공유용 `wtlane.toml` 및 Worktrunk 훅을 위해 `wtlane init --with-wt` + `wtlane doctor --fix`를 실행하세요.
 
 외부 의존성 없이 바로 체험해 보려면 [`examples/fullstack-demo/`](./examples/fullstack-demo/)를 확인하세요.
 
@@ -141,9 +154,9 @@ wtlane exec -- pnpm dev
                                         fix-auth.localhost
 ```
 
-## 선언적 `wtlane.toml` 예시
+## 선택적 선언적 `wtlane.toml` 예시
 
-모든 필드는 `version = 1` 스키마로 엄격하게 검증됩니다 ([전체 설정 레퍼런스](./docs/configuration.md)):
+`wtlane`은 기본 **Zero-Config(무설정)**으로 바로 동작합니다. 커스텀 서비스 토폴로지나 Postgres·Redis·SQLite·Docker Compose 격리가 필요할 때는 저장소 무오염 전역 사이드카 설정(`wtlane init --global`) 또는 저장소 내 `wtlane.toml`을 구성할 수 있으며, 모든 필드는 `version = 1` 스키마로 엄격하게 검증됩니다 ([전체 설정 레퍼런스](./docs/configuration.md)):
 
 ```toml
 version = 1

@@ -30,6 +30,16 @@ Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf �
 `npm i -g wtlane` で wtlane をグローバルインストールし（Node >= 22.12 が必要。詳細は必要に応じて https://github.com/Fangwenky/wtlane を参照）、`wtlane setup` を 1 回実行してこのマシンで検出されたすべてのコーディングエージェントへ既存設定を上書きせずにグローバル Skill・マルチリポジトリ MCP サーバー・非ブロッキングな `advise` Hooks を一括登録してください（Hooks を外したい場合は `--no-hooks` を付与）。続けて `wtlane setup --status` で動作を検証し、設定反映のために新しいセッションを開くかエージェント／エディタを再起動するよう必ず案内したうえで、今後の既存・新規すべての Git worktree がゼロ設定・リポジトリ無汚染で自動動作する仕組みと、Postgres/Redis/Docker Compose を隔離したいときに `wtlane init --global` を使うタイミングを簡潔にまとめてください。
 ```
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/control-tower-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/control-tower-light.png" />
+    <img src="./assets/control-tower-light.png" alt="wtlane コントロールタワー UI — 並列 worktree レーン、ポート死活監視、クリック可能な .localhost ルート、リアルタイムのプロキシトラフィック" width="100%" />
+  </picture>
+</p>
+
+<p align="center"><em>内蔵ローカル Web コントロールタワー（<code>wtlane ui</code>）＆ ライブターミナルダッシュボード（<code>wtlane top</code>）——外部依存ゼロ、ゼロ設定ですぐに使えます。</em></p>
+
 ## なぜ `wtlane` なのか？
 
 複数ブランチや AI コーディングエージェントを並列で走らせるのは最高です——ただし `git worktree` が隔離するのはコードファイルだけで、ローカル環境どうしは正面衝突します。毎回ぶつかるポート、データベース、Docker コンテナ、Cookie/ドメインを隔離するのが `wtlane` です。
@@ -41,7 +51,7 @@ Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf �
 | `localhost:3000` と `localhost:3001` が Cookie を共有 → タブを切り替えるたびに両側から強制ログアウト。            | worktree ごとの独立 `*.localhost` サブドメイン（`feat-billing.localhost`、`fix-auth.localhost`）でオリジン分離＆WebSocket/HMR 対応。 |
 | 1 週間後に古い worktree を `rm -rf` → ゾンビ Postgres DB、汚れた Redis キー、孤児 Docker コンテナがマシンに蓄積。 | `wtlane gc` 一発で孤児 DB・コンテナ・ボリューム・ルートをゼロに掃除（`git worktree lock` も厳格に尊重）。                            |
 
-宣言的な `wtlane.toml` 1 枚と `wtlane exec -- pnpm dev` だけで、各 worktree が互いの車線を侵さない独立レーン（Lane）で走ります。
+**Zero-Config（ゼロ設定）**でそのまま使え、リポジトリに `wtlane.toml` をコミットして汚す必要はありません。Postgres・Redis・SQLite・Docker Compose の隔離が必要なときは、任意のリポジトリ内 `wtlane.toml` またはリポジトリ無汚染のグローバルサイドカー設定（`wtlane init --global`）にも対応します。
 
 ## スタックの中での `wtlane` の立ち位置
 
@@ -84,36 +94,39 @@ Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf �
 
 ## 30 秒クイックスタート
 
-### Worktrunk + `wtlane` + `portless`
+### 1. インストール＆コーディングエージェントを 1 回だけグローバル連携
 
 ```sh
-# 1. wtlane をインストール（HTTPS が欲しければ npm i -g portless。未導入でも内蔵 :1355 が自動で起動）
+# グローバルインストール（Node >= 22.12。HTTPS が欲しければ任意で npm i -g portless、未導入でも内蔵 :1355 が自動稼働）
 npm i -g wtlane
 
-# 2. wtlane.toml を生成し、Worktrunk 用フックを出力
-wtlane init --with-wt
-
-# 3. 以下の 2 行をリポジトリの .config/wt.toml に追加:
-#    [hooks]
-#    post-create = "wtlane up"
-#    pre-remove  = "wtlane down"
-
-# 4. ローカル環境を診断し、生成ファイルを .gitignore に自動保護
-wtlane doctor --fix
-
-# 5. 並列 worktree を作成 — ポート・状態・環境変数・.localhost URL が即座に準備完了
-wt switch --create feat/billing
-wtlane exec -- pnpm dev
+# Claude Code / Codex / Cursor / Gemini CLI / Antigravity / OpenCode / Windsurf を自動検出し、
+# グローバル Skill・マルチリポジトリ MCP・既定の非ブロッキング `advise` Hooks を一括登録
+wtlane setup
 ```
 
-### 標準の `git worktree` でもそのまま
+### 2. ゼロ設定で並列エージェントレーンを作成
 
 ```sh
-git worktree add ../my-app-billing -b feat/billing
-cd ../my-app-billing
-wtlane up
-wtlane exec -- pnpm dev
+# wtlane.toml 不要で worktree を作成し、ポート・環境変数・*.localhost ルートを自動準備
+wtlane wt add ../feat-auth -b feat-auth
+wtlane exec --worktree ../feat-auth -- pnpm dev
+
+# Worktrunk（`wt`）との併用もそのまま：
+# wt switch --create feat-auth && wtlane up && wtlane exec -- pnpm dev
 ```
+
+### 3. コントロールタワーまたはターミナルダッシュボードで全レーンをリアルタイム監視
+
+```sh
+# ローカル Web コントロールタワーを起動（並列レーン一覧・ポート死活グリーンライト・*.localhost ルート直結・マスク済みプロキシトラフィック・Doctor 診断）
+wtlane ui
+
+# ターミナル上で全リポジトリのレーンをライブ監視
+wtlane top
+```
+
+Postgres・Redis・SQLite・Docker Compose の隔離が必要になったら、リポジトリを一切汚さないグローバルサイドカー設定 `wtlane init --global`、またはチーム共有の `wtlane init --with-wt` ＋ `wtlane doctor --fix` を実行してください。
 
 依存ゼロですぐ試したい方は [`examples/fullstack-demo/`](./examples/fullstack-demo/) をどうぞ。
 
@@ -141,9 +154,9 @@ wtlane exec -- pnpm dev
                                         fix-auth.localhost
 ```
 
-## 宣言的 `wtlane.toml` の例
+## 任意の宣言的 `wtlane.toml` の例
 
-全フィールドが `version = 1` スキーマで厳格に検証されます（[設定リファレンス](./docs/configuration.md)）：
+`wtlane` は既定で **Zero-Config（ゼロ設定）**のまま動作します。カスタム構成や Postgres・Redis・SQLite・Docker Compose の隔離を行いたい場合は、無汚染グローバルサイドカー設定（`wtlane init --global`）またはリポジトリ内 `wtlane.toml` を利用できます。全フィールドが `version = 1` スキーマで厳格に検証されます（[設定リファレンス](./docs/configuration.md)）：
 
 ```toml
 version = 1

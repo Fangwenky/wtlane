@@ -30,6 +30,16 @@ _Entorno colaborativo multi-agente para la era AI-Native: un repositorio, N agen
 Instala wtlane globalmente con `npm i -g wtlane` (requiere Node >= 22.12; consulta https://github.com/Fangwenky/wtlane si necesitas referencia), ejecuta `wtlane setup` una vez para configurar el Skill global, el servidor MCP multi-repositorio y los hooks no bloqueantes en modo `advise` en todos los agentes de programación detectados en esta máquina sin sobrescribir configuraciones existentes (añade `--no-hooks` si prefieres omitir los hooks), verifícalo con `wtlane setup --status`, recuérdame explícitamente abrir una nueva sesión o reiniciar el agente/editor para que los cambios surtan efecto y resume brevemente cómo todos los worktrees de repositorios Git actuales y futuros funcionan aquí sin configuración ni contaminación del repo (y cuándo ejecutar `wtlane init --global` para aislar Postgres, Redis o Docker Compose).
 ```
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/control-tower-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/control-tower-light.png" />
+    <img src="./assets/control-tower-light.png" alt="Interfaz de Torre de Control de wtlane — carriles worktree en paralelo en vivo, sondas de salud de puertos, rutas .localhost clicables y tráfico de proxy en tiempo real" width="100%" />
+  </picture>
+</p>
+
+<p align="center"><em>Torre de Control Web local integrada (<code>wtlane ui</code>) y panel en vivo de terminal (<code>wtlane top</code>): cero dependencias externas y listo para usar sin configuración.</em></p>
+
 ## ¿Por qué `wtlane`?
 
 Trabajar con varias ramas o agentes de programación en paralelo suena genial—pero `git worktree` solo aísla los archivos de código, y tu entorno local pronto choca consigo mismo. `wtlane` aísla lo que de verdad se rompe: puertos, bases de datos, contenedores Docker y cookies/dominios.
@@ -41,7 +51,7 @@ Trabajar con varias ramas o agentes de programación en paralelo suena genial—
 | `localhost:3000` y `localhost:3001` comparten cookies → cambiar de pestaña te cierra la sesión en ambas apps.                               | Subdominios limpios `*.localhost` por worktree (`feat-billing.localhost`, `fix-auth.localhost`) con orígenes aislados y soporte WebSocket/HMR.                                               |
 | A la semana borras viejas carpetas con `rm -rf` → se acumulan bases Postgres zombi, claves sucias de Redis y contenedores Docker huérfanos. | Un solo `wtlane gc` barre bases de datos, contenedores, volúmenes y rutas huérfanas hasta dejarlo en cero—respetando siempre `git worktree lock`.                                            |
 
-Un solo `wtlane.toml` declarativo + `wtlane exec -- pnpm dev`, y cada worktree se queda en su propio carril (Lane).
+Funciona con **Zero-Config** nada más instalarlo—sin necesidad de añadir un `wtlane.toml` a tu repositorio—y también admite un `wtlane.toml` opcional en el repo o configuración sidecar global sin contaminación (`wtlane init --global`) cuando necesites aislar Postgres, Redis, SQLite o Docker Compose.
 
 ## Dónde encaja `wtlane` en tu stack
 
@@ -84,36 +94,39 @@ Un solo `wtlane.toml` declarativo + `wtlane exec -- pnpm dev`, y cada worktree s
 
 ## Inicio rápido en 30 segundos
 
-### Worktrunk + `wtlane` + `portless`
+### 1. Instala y conecta tus agentes de programación una sola vez
 
 ```sh
-# 1. Instala wtlane (opcional: npm i -g portless para HTTPS; si no, el proxy :1355 arranca solo)
+# Instalación global (Node >= 22.12; opcional: npm i -g portless para HTTPS, si no el proxy :1355 arranca solo)
 npm i -g wtlane
 
-# 2. Genera wtlane.toml e imprime los hooks de Worktrunk
-wtlane init --with-wt
-
-# 3. Añade estas dos líneas a .config/wt.toml en tu repo:
-#    [hooks]
-#    post-create = "wtlane up"
-#    pre-remove  = "wtlane down"
-
-# 4. Audita el entorno local y protege los archivos generados en .gitignore
-wtlane doctor --fix
-
-# 5. Crea un worktree en paralelo — puertos, estado, env y URLs .localhost listos al instante
-wt switch --create feat/billing
-wtlane exec -- pnpm dev
+# Detecta automáticamente Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode y Windsurf,
+# instalando el Skill global, el servidor MCP multi-repositorio y los hooks no bloqueantes `advise`
+wtlane setup
 ```
 
-### Con `git worktree` estándar
+### 2. Crea un carril paralelo para agentes con Zero-Config
 
 ```sh
-git worktree add ../my-app-billing -b feat/billing
-cd ../my-app-billing
-wtlane up
-wtlane exec -- pnpm dev
+# Crea un worktree y aprovisiona puertos, env y rutas *.localhost automáticamente — sin wtlane.toml
+wtlane wt add ../feat-auth -b feat-auth
+wtlane exec --worktree ../feat-auth -- pnpm dev
+
+# O combínalo con Worktrunk (`wt`):
+# wt switch --create feat-auth && wtlane up && wtlane exec -- pnpm dev
 ```
+
+### 3. Supervisa todos los carriles en vivo (`wtlane ui` / `wtlane top`)
+
+```sh
+# Abre la Torre de Control Web local (carriles en paralelo, sondas de salud de puertos, rutas *.localhost clicables, tráfico de proxy saneado y diagnóstico Doctor)
+wtlane ui
+
+# O supervisa todos los repositorios directamente desde tu terminal
+wtlane top
+```
+
+¿Necesitas aislar Postgres, Redis, SQLite o Docker Compose? Ejecuta `wtlane init --global` para una configuración sidecar global sin contaminación (`git status` intacto), o `wtlane init --with-wt` + `wtlane doctor --fix` para un `wtlane.toml` compartido en el repo y hooks de Worktrunk.
 
 ¿Quieres probarlo ya mismo sin instalar nada extra? Mira [`examples/fullstack-demo/`](./examples/fullstack-demo/).
 
@@ -141,9 +154,9 @@ wtlane exec -- pnpm dev
                                         fix-auth.localhost
 ```
 
-## Ejemplo de `wtlane.toml`
+## Ejemplo opcional de `wtlane.toml` declarativo
 
-Cada campo se valida estrictamente contra el esquema `version = 1` ([referencia completa](./docs/configuration.md)):
+`wtlane` funciona con **Zero-Config** desde el primer instante. Si necesitas una topología de servicios personalizada o aislar Postgres, Redis, SQLite o Docker Compose, puedes usar una configuración sidecar global sin contaminación (`wtlane init --global`) o un `wtlane.toml` en el repositorio; cada campo se valida estrictamente contra el esquema `version = 1` ([referencia completa](./docs/configuration.md)):
 
 ```toml
 version = 1
