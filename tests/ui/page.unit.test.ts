@@ -93,6 +93,31 @@ describe("Control Tower SPA page renderer", () => {
     }
   });
 
+  it("enforces [hidden] display:none!important so inline-flex badges like 0-orphan GC badge stay hidden", () => {
+    const html = renderControlTowerPage(sampleCsrf, sampleNonce);
+    expect(html).toContain("[hidden]{display:none!important}");
+    expect(html).toContain('<span id="gcb" class="cb m" hidden>0</span>');
+  });
+
+  it("embeds an inline data:image/svg+xml dual-node favicon in <head> to prevent /favicon.ico 404", () => {
+    const html = renderControlTowerPage(sampleCsrf, sampleNonce);
+    const headMatch = html.match(/<head>([\s\S]*?)<\/head>/i);
+    expect(headMatch).not.toBeNull();
+    const head = headMatch?.[1] ?? "";
+
+    const iconMatch = head.match(
+      /<link\s+rel="icon"\s+type="image\/svg\+xml"\s+href="(data:image\/svg\+xml,[^"]+)">/i,
+    );
+    expect(iconMatch).not.toBeNull();
+
+    const decodedSvg = decodeURIComponent(
+      (iconMatch?.[1] ?? "").replace("data:image/svg+xml,", ""),
+    );
+    expect(decodedSvg).toContain("<svg ");
+    expect(decodedSvg).toContain("fill='#F97316'");
+    expect((decodedSvg.match(/<circle\b/g) ?? []).length).toBe(2);
+  });
+
   it("HTML-escapes attribute values for csrfToken and nonce defense-in-depth", () => {
     const html = renderControlTowerPage('tok"en<script>', "non\"ce'&<>");
     expect(html).toContain('content="tok&quot;en&lt;script&gt;"');

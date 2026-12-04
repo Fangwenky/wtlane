@@ -30,6 +30,16 @@ Using Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, or Windsurf
 Install wtlane globally via `npm i -g wtlane` (requires Node >= 22.12; see https://github.com/Fangwenky/wtlane if needed), run `wtlane setup` once to configure the global wtlane Skill, multi-repo MCP server, and non-blocking `advise` hooks for every coding agent detected on this machine without overwriting existing configs (pass `--no-hooks` if you prefer skipping hooks), verify with `wtlane setup --status`, explicitly remind me to start a new session or restart my agent/editor so the config takes effect, and briefly explain how all existing and future Git worktrees here now work with zero config and zero repo pollution (and when to run `wtlane init --global` for isolated Postgres/Redis/Docker Compose).
 ```
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/control-tower-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/control-tower-light.png" />
+    <img src="./assets/control-tower-light.png" alt="wtlane Control Tower UI — live parallel worktree lanes, port health probes, clickable .localhost routes, and real-time proxy traffic" width="100%" />
+  </picture>
+</p>
+
+<p align="center"><em>Built-in local Control Tower (<code>wtlane ui</code>) &amp; live terminal dashboard (<code>wtlane top</code>) — zero external dependencies, zero-config ready out of the box.</em></p>
+
 ## Why `wtlane`?
 
 `git worktree` isolates your code, not your runtime—running multiple branches or AI coding agents in parallel sounds great until ports, databases, Docker containers, and cookies collide. `wtlane` isolates everything that actually breaks.
@@ -41,7 +51,7 @@ Install wtlane globally via `npm i -g wtlane` (requires Node >= 22.12; see https
 | `localhost:3000` and `localhost:3001` share cookies → switching tabs logs you out of both apps.                            | Clean per-worktree `*.localhost` subdomains (`feat-billing.localhost`, `fix-auth.localhost`) with separate origins and WebSocket/HMR support.             |
 | Next week you `rm -rf` old branch folders → zombie Postgres DBs, dirty Redis keys, and orphaned Docker containers pile up. | One command (`wtlane gc`) sweeps orphaned databases, containers, volumes, and routes back to zero—while respecting `git worktree lock`.                   |
 
-One declarative `wtlane.toml` + `wtlane exec -- pnpm dev`, and every worktree stays in its own lane.
+Works **Zero-Config** out of the box—no `wtlane.toml` required in your repo—while also supporting optional repo-level `wtlane.toml` or zero-pollution global sidecar configs (`wtlane init --global`) when you need isolated Postgres, Redis, SQLite, or Docker Compose.
 
 ## Where `wtlane` Fits
 
@@ -84,36 +94,39 @@ One declarative `wtlane.toml` + `wtlane exec -- pnpm dev`, and every worktree st
 
 ## 30-Second Quickstart
 
-### Worktrunk + `wtlane` + `portless`
+### 1. Install & Connect Your Coding Agents Once
 
 ```sh
-# 1. Install wtlane (optional: npm i -g portless for HTTPS; otherwise built-in :1355 runs automatically)
+# Install globally (Node >= 22.12; optional: npm i -g portless for HTTPS, otherwise built-in :1355 runs automatically)
 npm i -g wtlane
 
-# 2. Scaffold wtlane.toml and print Worktrunk lifecycle hooks
-wtlane init --with-wt
-
-# 3. Add the two hooks to .config/wt.toml:
-#    [hooks]
-#    post-create = "wtlane up"
-#    pre-remove  = "wtlane down"
-
-# 4. Run diagnostics and auto-protect generated files in .gitignore
-wtlane doctor --fix
-
-# 5. Spin up a parallel worktree — ports, state, env, and .localhost URLs are ready
-wt switch --create feat/billing
-wtlane exec -- pnpm dev
+# Auto-detect Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, and Windsurf,
+# installing the global Skill, multi-repo MCP server, and non-blocking `advise` hooks
+wtlane setup
 ```
 
-### Plain `git worktree`
+### 2. Spin Up a Parallel Agent Lane (Zero-Config)
 
 ```sh
-git worktree add ../my-app-billing -b feat/billing
-cd ../my-app-billing
-wtlane up
-wtlane exec -- pnpm dev
+# Create a linked worktree and auto-provision ports, env, and *.localhost routes — no wtlane.toml required
+wtlane wt add ../feat-auth -b feat-auth
+wtlane exec --worktree ../feat-auth -- pnpm dev
+
+# Or pair with Worktrunk (`wt`):
+# wt switch --create feat-auth && wtlane up && wtlane exec -- pnpm dev
 ```
+
+### 3. Monitor Every Lane Live (`wtlane ui` / `wtlane top`)
+
+```sh
+# Open the local Web Control Tower (live port health probes, clickable *.localhost routes, sanitized proxy traffic, Doctor)
+wtlane ui
+
+# Or monitor all repos right in your terminal
+wtlane top
+```
+
+Need isolated Postgres, Redis, SQLite, or Docker Compose? Run `wtlane init --global` for a zero-pollution global sidecar config (leaves `git status` untouched), or `wtlane init --with-wt` + `wtlane doctor --fix` for a team-shared `wtlane.toml` and Worktrunk hooks.
 
 Want to try it right now with zero setup? Check out [`examples/fullstack-demo/`](./examples/fullstack-demo/).
 
@@ -141,9 +154,9 @@ Want to try it right now with zero setup? Check out [`examples/fullstack-demo/`]
                                         fix-auth.localhost
 ```
 
-## Example `wtlane.toml`
+## Optional Declarative `wtlane.toml`
 
-Every field is strictly validated against the `version = 1` schema ([full reference](./docs/configuration.md)):
+`wtlane` runs **Zero-Config** out of the box. When you want custom service topology or isolated Postgres, Redis, SQLite, or Docker Compose state, configure either a zero-pollution global sidecar (`wtlane init --global`) or a repo-level `wtlane.toml`—every field is strictly validated against the `version = 1` schema ([full reference](./docs/configuration.md)):
 
 ```toml
 version = 1
