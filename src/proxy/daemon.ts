@@ -347,10 +347,25 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
 }
 
 /**
- * Parses CLI flags passed to the internal detached proxy daemon process:
- * `--state-dir <path> --port <n> [--token <uuid>]`.
+ * Parses CLI flags passed to the internal detached daemon process:
+ * - Proxy mode (default): `--state-dir <path> --port <n> [--token <uuid>]`
+ * - Standalone UI mode: `--mode ui --state-dir <path> --port <n> [ui options]`
  */
 export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> {
+  let mode = "proxy";
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--mode" && argv[i + 1]) {
+      mode = argv[i + 1] ?? "proxy";
+      break;
+    }
+  }
+
+  if (mode === "ui") {
+    const { runUiDaemonCli } = await import("../ui/server.js");
+    await runUiDaemonCli(argv);
+    return;
+  }
+
   let stateDir = "";
   let portStr = "";
   let token: string | undefined;

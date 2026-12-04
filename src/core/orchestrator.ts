@@ -747,7 +747,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         });
     }
 
-    const warnings = [...driverWarnings, ...fuse.warnings];
+    const warnings = [...driverWarnings, ...rendered.warnings, ...fuse.warnings];
 
     return {
       worktree,
@@ -1404,7 +1404,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
     slot,
     ports,
     rendered,
-    warnings: fuse.warnings,
+    warnings: [...rendered.warnings, ...fuse.warnings],
     registered: isActive,
   };
 }

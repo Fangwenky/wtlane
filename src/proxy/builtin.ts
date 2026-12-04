@@ -336,12 +336,12 @@ export async function resolve(specifier, context, nextResolve) {
 register("data:text/javascript," + encodeURIComponent(hookSource));
 `;
 
-interface DaemonSpawnSpec {
+export interface DaemonSpawnSpec {
   readonly command: string;
   readonly args: readonly string[];
 }
 
-async function resolveDaemonSpawnSpec(
+export async function resolveDaemonSpawnSpec(
   daemonArgs: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<DaemonSpawnSpec> {

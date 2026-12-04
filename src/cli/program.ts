@@ -6,6 +6,7 @@ import {
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
+  DEFAULT_UI_PORT,
 } from "../config/constants.js";
 import {
   ENV_SHELL_FORMATS,
@@ -26,6 +27,7 @@ import {
   runStatus,
   runUp,
 } from "../core/orchestrator.js";
+import { isPortAvailable } from "../core/ports.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
 import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
@@ -38,7 +40,14 @@ import {
   runSetupUninstall,
   type SetupCliRunner,
 } from "../setup/index.js";
-import { resolveGlobalConfigPath } from "../utils/xdg.js";
+import {
+  ensureControlTowerRunning,
+  type OpenBrowserResult,
+  openBrowserSafely,
+  startStandaloneUiServer,
+  stopStandaloneUiServer,
+} from "../ui/index.js";
+import { resolveGlobalConfigPath, resolveStateDir } from "../utils/xdg.js";
 import {
   CliError,
   classifyCliError,
@@ -122,6 +131,11 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     description:
       "Live terminal control tower for active worktree lanes, port health, and proxy traffic",
   },
+  {
+    name: "ui",
+    description:
+      "Launch or stop the local web Control Tower dashboard (builtin proxy, portless alias, or standalone loopback)",
+  },
 ] as const;
 
 export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
@@ -137,6 +151,7 @@ export interface CreateProgramOptions {
   isTTY?: boolean;
   setupCliRunner?: SetupCliRunner;
   hookStdin?: string;
+  openBrowserFn?: (url: string) => Promise<OpenBrowserResult>;
 }
 
 function toWorkspaceInfo(worktree: WorktreeInfo | null, slug?: string): JsonWorkspaceInfo | null {
@@ -1732,6 +1747,192 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           setExitCode(EXIT_OK);
         } catch (error) {
           handleCommandError("top", asJson, error);
+        }
+      },
+    );
+
+  // 16. ui
+  program
+    .command("ui")
+    .description(getSubcommandDescription("ui"))
+    .option("--port <n>", "Run standalone Control Tower on an explicit loopback port (1-65535)")
+    .option("--no-open", "Print the Control Tower URL without opening a browser")
+    .option(
+      "--foreground",
+      "Run Control Tower in the foreground until interrupted (SIGINT/SIGTERM)",
+    )
+    .option(
+      "--stop",
+      "Stop a running standalone/portless Control Tower daemon without stopping the built-in proxy",
+    )
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: {
+        port?: string;
+        open?: boolean;
+        foreground?: boolean;
+        stop?: boolean;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        const shouldOpen = cmdOpts.open !== false;
+        const isForeground = Boolean(cmdOpts.foreground);
+        const isStop = Boolean(cmdOpts.stop);
+
+        try {
+          if (isStop && isForeground) {
+            throw new CliError("INVALID_ARGUMENT", "--stop cannot be combined with --foreground.");
+          }
+          if (isStop && cmdOpts.port !== undefined) {
+            throw new CliError("INVALID_ARGUMENT", "--stop cannot be combined with --port.");
+          }
+
+          if (isStop) {
+            const stopResult = await stopStandaloneUiServer({
+              cwd: baseCwd,
+              env: baseEnv,
+              ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+            });
+            emitWarnings(stopResult.warnings);
+
+            if (asJson) {
+              const envelope = createSuccessEnvelope("ui", null, stopResult, stopResult.warnings);
+              writeStdout(formatJsonEnvelope(envelope));
+            } else if (stopResult.stopped) {
+              const aliasNote = stopResult.removed_alias
+                ? `, removed portless alias "${stopResult.removed_alias}"`
+                : "";
+              writeStdout(
+                `Stopped wtlane Control Tower UI server (PID ${stopResult.pid}, port ${stopResult.port}${aliasNote})\n`,
+              );
+            } else if (stopResult.builtin_proxy_preserved) {
+              writeStdout(
+                'No standalone Control Tower UI server is running (built-in proxy daemon serving worktree routes was left running; run "wtlane proxy stop" to stop it).\n',
+              );
+            } else {
+              writeStdout("No standalone Control Tower UI server is running.\n");
+            }
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          const explicitPort =
+            cmdOpts.port !== undefined
+              ? parsePositiveIntOption(cmdOpts.port, "--port", 65535)
+              : undefined;
+
+          const openUrl = async (url: string): Promise<boolean> => {
+            if (!shouldOpen) {
+              return false;
+            }
+            const res = options.openBrowserFn
+              ? await options.openBrowserFn(url)
+              : await openBrowserSafely(url, { env: baseEnv });
+            return res.opened;
+          };
+
+          if (isForeground) {
+            const effectiveStateDir = resolveStateDir({
+              stateDir: options.stateDir,
+              env: baseEnv,
+              homeDir: options.homeDir,
+            });
+            let targetPort: number;
+            if (explicitPort !== undefined) {
+              const available = await isPortAvailable(explicitPort);
+              if (!available) {
+                throw new CliError(
+                  "UI_PORT_IN_USE",
+                  `Port ${explicitPort} on 127.0.0.1 is already in use by another process.`,
+                  { details: { port: explicitPort } },
+                );
+              }
+              targetPort = explicitPort;
+            } else {
+              targetPort = (await isPortAvailable(DEFAULT_UI_PORT)) ? DEFAULT_UI_PORT : 0;
+            }
+
+            const running = await startStandaloneUiServer({
+              stateDir: effectiveStateDir,
+              port: targetPort,
+              cwd: baseCwd,
+              env: baseEnv,
+              homeDir: options.homeDir,
+              hostingMode: "standalone",
+              registerSignalHandlers: false,
+            });
+
+            const opened = await openUrl(running.url);
+            if (asJson) {
+              const envelope = createSuccessEnvelope("ui", null, {
+                url: running.url,
+                host: "127.0.0.1",
+                port: running.port,
+                hosting_mode: "standalone",
+                opened,
+                pid: running.pid,
+              });
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              writeStdout(
+                `wtlane Control Tower running in foreground at ${running.url} (PID ${running.pid}${opened ? ", opened in browser" : ""}). Press Ctrl+C to stop.\n`,
+              );
+            }
+
+            await new Promise<void>((resolve) => {
+              const onSignal = (signal: NodeJS.Signals): void => {
+                process.off("SIGINT", onSigInt);
+                process.off("SIGTERM", onSigTerm);
+                void running.shutdown(signal).finally(() => resolve());
+              };
+              const onSigInt = (): void => onSignal("SIGINT");
+              const onSigTerm = (): void => onSignal("SIGTERM");
+              process.on("SIGINT", onSigInt);
+              process.on("SIGTERM", onSigTerm);
+            });
+
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          const started = await ensureControlTowerRunning({
+            cwd: baseCwd,
+            env: baseEnv,
+            ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+            ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+            ...(explicitPort !== undefined ? { port: explicitPort } : {}),
+          });
+
+          const opened = await openUrl(started.url);
+          emitWarnings(started.warnings);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "ui",
+              null,
+              {
+                url: started.url,
+                host: started.host,
+                port: started.port,
+                hosting_mode: started.hosting_mode,
+                opened,
+                pid: started.pid,
+                ...(started.ui_port !== undefined ? { ui_port: started.ui_port } : {}),
+                ...(started.portless_alias ? { portless_alias: started.portless_alias } : {}),
+              },
+              started.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const pidPart = started.pid !== null ? `, PID ${started.pid}` : "";
+            const openedPart = opened ? ", opened in browser" : "";
+            writeStdout(
+              `wtlane Control Tower: ${started.url} (mode: ${started.hosting_mode}${pidPart}${openedPart})\n`,
+            );
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("ui", asJson, error);
         }
       },
     );

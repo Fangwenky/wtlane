@@ -1,5 +1,6 @@
 export {
   BuiltinProxyBackend,
+  type DaemonSpawnSpec,
   getBuiltinProxyTelemetry,
   type ProxyHealthResponse,
   type ProxyReloadResponse,
@@ -13,6 +14,7 @@ export {
   readProxyLogs,
   reloadBuiltinProxyIfRunning,
   requestProxyUds,
+  resolveDaemonSpawnSpec,
 } from "./builtin.js";
 export {
   type ProxyDaemonOptions,
@@ -51,6 +53,7 @@ export {
   buildRouteTableFromRegistry,
   connectUpstreamWithFallback,
   type DiagnosticResponse,
+  type EmbeddedControlTowerHandler,
   escapeHtml,
   normalizeHostHeader,
   type ProxyMemoryRoute,

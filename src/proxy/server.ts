@@ -1,6 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
+import { RESERVED_CONTROL_TOWER_HOSTNAME } from "../config/constants.js";
 import { readRegistry } from "../core/registry.js";
 import type { Registry } from "../core/registry-schema.js";
 import { type ProxyTelemetrySnapshot, ProxyTelemetryStore } from "./telemetry.js";
@@ -178,7 +179,13 @@ export function buildRouteTableFromRegistry(registry: Registry): Map<string, Pro
         continue;
       }
       const hostname = normalizeHostHeader(route.host);
-      if (!hostname || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]") {
+      if (
+        !hostname ||
+        hostname === "127.0.0.1" ||
+        hostname === "::1" ||
+        hostname === "[::1]" ||
+        hostname === RESERVED_CONTROL_TOWER_HOSTNAME
+      ) {
         continue;
       }
       const memRoute: ProxyMemoryRoute = {
@@ -561,6 +568,11 @@ function writeDiagnosticResponse(res: ServerResponse, diagnostic: DiagnosticResp
   res.end(bodyBuf);
 }
 
+export interface EmbeddedControlTowerHandler {
+  handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  dispose(): Promise<void>;
+}
+
 export interface BuiltinProxyServerOptions {
   readonly stateDir: string;
   readonly port: number;
@@ -568,6 +580,9 @@ export interface BuiltinProxyServerOptions {
   readonly log?: (message: string) => void;
   readonly telemetry?: ProxyTelemetryStore;
   readonly startedAt?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly enableControlTower?: boolean;
+  readonly controlTowerHandler?: EmbeddedControlTowerHandler;
 }
 
 export class BuiltinProxyServer {
@@ -576,6 +591,11 @@ export class BuiltinProxyServer {
   private readonly connectTimeoutMs: number;
   private readonly log: (message: string) => void;
   private readonly telemetry: ProxyTelemetryStore;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly startedAtMs: number;
+  private readonly enableControlTower: boolean;
+  private controlTowerHandler: EmbeddedControlTowerHandler | null;
+  private controlTowerHandlerInit: Promise<EmbeddedControlTowerHandler | null> | null = null;
   private readonly server: http.Server;
   private routesByHost = new Map<string, ProxyMemoryRoute[]>();
   private readonly activeUpgradeSockets = new Set<net.Socket>();
@@ -587,6 +607,11 @@ export class BuiltinProxyServer {
     this.actualPort = options.port;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
     this.log = options.log ?? (() => {});
+    this.env = options.env ?? process.env;
+    const parsedStartedAt = options.startedAt ? Date.parse(options.startedAt) : Number.NaN;
+    this.startedAtMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : Date.now();
+    this.enableControlTower = options.enableControlTower !== false;
+    this.controlTowerHandler = options.controlTowerHandler ?? null;
     this.telemetry =
       options.telemetry ??
       new ProxyTelemetryStore(options.startedAt ? { startedAt: options.startedAt } : {});
@@ -597,6 +622,42 @@ export class BuiltinProxyServer {
     this.server.on("upgrade", (req, socket, head) => {
       void this.handleUpgrade(req, socket as net.Socket, head);
     });
+  }
+
+  getControlTowerHandler(): EmbeddedControlTowerHandler | null {
+    return this.controlTowerHandler;
+  }
+
+  private async resolveControlTowerHandler(): Promise<EmbeddedControlTowerHandler | null> {
+    if (!this.enableControlTower) {
+      return null;
+    }
+    if (this.controlTowerHandler) {
+      return this.controlTowerHandler;
+    }
+    if (!this.controlTowerHandlerInit) {
+      this.controlTowerHandlerInit = import("../ui/handler.js")
+        .then(({ createControlTowerHandler }) => {
+          const handler = createControlTowerHandler({
+            stateDir: this.stateDir,
+            env: this.env,
+            getAllowedPorts: () => [this.actualPort],
+            telemetryStore: this.telemetry,
+            embeddedProxy: {
+              backend: "builtin",
+              getPort: () => this.actualPort,
+              getUptimeMs: () => Math.max(0, Date.now() - this.startedAtMs),
+            },
+          });
+          this.controlTowerHandler = handler;
+          return handler;
+        })
+        .catch(() => {
+          this.controlTowerHandlerInit = null;
+          return null;
+        });
+    }
+    return this.controlTowerHandlerInit;
   }
 
   get listeningPort(): number {
@@ -662,6 +723,9 @@ export class BuiltinProxyServer {
   }
 
   async closeGracefully(drainTimeoutMs = 3_000): Promise<void> {
+    if (this.controlTowerHandler) {
+      await this.controlTowerHandler.dispose().catch(() => {});
+    }
     await new Promise<void>((resolve) => {
       let settled = false;
       const finish = (): void => {
@@ -692,8 +756,8 @@ export class BuiltinProxyServer {
 
   private lookupRoute(req: IncomingMessage): { hostname: string; route: ProxyMemoryRoute | null } {
     const hostname = normalizeHostHeader(req.headers.host);
-    if (!hostname) {
-      return { hostname: "", route: null };
+    if (!hostname || hostname === RESERVED_CONTROL_TOWER_HOSTNAME) {
+      return { hostname, route: null };
     }
     const candidates = this.routesByHost.get(hostname);
     if (!candidates || candidates.length === 0) {
@@ -730,6 +794,15 @@ export class BuiltinProxyServer {
     res.on("error", () => {
       destroyUpstream();
     });
+
+    const normalizedHost = normalizeHostHeader(req.headers.host);
+    if (normalizedHost === RESERVED_CONTROL_TOWER_HOSTNAME && this.enableControlTower) {
+      const ctHandler = await this.resolveControlTowerHandler();
+      if (ctHandler) {
+        await ctHandler.handleRequest(req, res);
+        return;
+      }
+    }
 
     const startedAt = performance.now();
     const rawHost =
@@ -906,6 +979,21 @@ export class BuiltinProxyServer {
     clientSocket.on("error", () => {
       clientSocket.destroy();
     });
+
+    const normalizedHost = normalizeHostHeader(req.headers.host);
+    if (normalizedHost === RESERVED_CONTROL_TOWER_HOSTNAME) {
+      if (!clientSocket.destroyed) {
+        clientSocket.write(
+          "HTTP/1.1 403 Forbidden\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Connection: close\r\n" +
+            "\r\n" +
+            "WebSocket upgrade is not supported on wtlane.localhost\n",
+        );
+        clientSocket.destroy();
+      }
+      return;
+    }
 
     const startedAt = performance.now();
     const { hostname, route } = this.lookupRoute(req);

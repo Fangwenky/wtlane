@@ -23,6 +23,9 @@ export const PROXY_SOCK_FILENAME = "proxy.sock" as const;
 export const PROXY_LOG_FILENAME = "proxy.log" as const;
 export const PROXY_LOCK_FILENAME = "proxy.lock" as const;
 export const PROXY_META_FILENAME = "proxy-meta.json" as const;
+export const UI_PID_FILENAME = "ui.pid" as const;
+export const UI_LOCK_FILENAME = "ui.lock" as const;
+export const UI_LOG_FILENAME = "ui.log" as const;
 
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -284,6 +287,18 @@ export function resolveProxyLockPath(options: StatePathOptions = {}): string {
 
 export function resolveProxyMetaPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), PROXY_META_FILENAME);
+}
+
+export function resolveUiPidPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), UI_PID_FILENAME);
+}
+
+export function resolveUiLockPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), UI_LOCK_FILENAME);
+}
+
+export function resolveUiLogPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), UI_LOG_FILENAME);
 }
 
 export function resolveSetupManifestPath(options: StatePathOptions = {}): string {
