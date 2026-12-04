@@ -13,8 +13,21 @@ Get parallel git worktrees running with isolated ports, databases, Docker Compos
 
 ## 1. Install `wtlane`
 
+From npm (requires **Node.js >= 22.12.0**):
+
 ```sh
 npm i -g wtlane
+wtlane --version
+```
+
+Or install from GitHub source (requires **Node.js >= 22.12.0** and **pnpm**, e.g. before an npm release or to track `main`):
+
+```sh
+git clone https://github.com/Fangwenky/wtlane.git
+cd wtlane
+pnpm install
+pnpm build
+npm link
 wtlane --version
 ```
 
@@ -112,3 +125,8 @@ If you deleted a worktree directory manually (`rm -rf`), reclaim all orphaned da
 wtlane gc --dry-run
 wtlane gc
 ```
+
+## Further Reading
+
+- [Configuration Reference (`wtlane.toml` v1)](./configuration.md)
+- [Integrations Guide (Worktrunk, `portless`, Docker Compose, and `wtlane mcp`)](./integrations.md)

@@ -21,6 +21,14 @@ _`git worktree`는 코드만 격리합니다. 매일 터지는 포트·DB·컨�
 
 ---
 
+## 프롬프트 한 줄로 AI 에이전트 자동 설정
+
+Claude Code, Codex, Cursor, Windsurf 또는 Antigravity를 쓰고 계신가요? 오른쪽 위 복사 버튼을 눌러 아래 프롬프트를 그대로 붙여 넣으면 설치부터 설정까지 자동으로 끝납니다:
+
+```text
+https://github.com/Fangwenky/wtlane 의 docs/quickstart.md 와 docs/configuration.md 를 읽고 wtlane 을 설치한 뒤, 이 저장소의 dev 스크립트, 포트, .env, Docker Compose 및 Postgres/Redis/SQLite 서비스를 분석해 주세요. 기존 docker-compose.yml 을 수정하거나 메인 DB 데이터를 건드리지 말고 이 저장소에 맞춘 wtlane.toml 생성과 .gitignore 업데이트(필요 시 wtlane mcp 설정 포함)를 진행한 다음, `wtlane doctor` 로 검증하고 여기서 여러 worktree 를 병렬로 실행·관리하는 방법을 요약해 주세요.
+```
+
 ## 왜 `wtlane`인가요?
 
 브랜치 여러 개와 AI 코딩 에이전트를 병렬로 돌리는 건 멋져 보입니다—로컬 런타임끼리 정면충돌하기 전까지는요.

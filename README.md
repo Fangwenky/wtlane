@@ -21,6 +21,14 @@ _Git worktrees isolate your code. `wtlane` isolates everything that actually bre
 
 ---
 
+## Set It Up in One Prompt
+
+Using Claude Code, Codex, Cursor, Windsurf, or Antigravity? Copy this prompt and let your coding agent install and configure `wtlane` for your repo automatically:
+
+```text
+Read https://github.com/Fangwenky/wtlane (docs/quickstart.md and docs/configuration.md), install wtlane, inspect this repo's dev scripts, ports, .env, Docker Compose, and Postgres/Redis/SQLite services, generate a tailored wtlane.toml and update .gitignore (without modifying existing docker-compose.yml or touching primary database data, and optionally configure wtlane mcp), then verify with `wtlane doctor` and summarize how to run and manage parallel worktrees here.
+```
+
 ## Why `wtlane`?
 
 Running multiple branches or AI coding agents in parallel sounds great—until your local stack collides with itself.

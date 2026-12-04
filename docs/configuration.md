@@ -64,7 +64,7 @@ websocket = true
 
 | Field             | Type                                   | Default          | Description                                                                                                                        |
 | ----------------- | -------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `pool`            | `[int, int]`                           | `[40000, 59999]` | Inclusive TCP port range for deterministic slot allocation.                                                                        |
+| `pool`            | `[int, int]`                           | `[14000, 19999]` | Inclusive TCP port range for deterministic slot allocation (`wtlane init` scaffolds `[40000, 59999]`).                             |
 | `slot_size`       | `int` (`1..1000`)                      | `10`             | Number of consecutive ports reserved per worktree slot.                                                                            |
 | `services.<name>` | `int` or `{ offset, env?, protocol? }` | `{}`             | Port offset (`0 .. slot_size - 1`). Optional `env` auto-exports the allocated port; `protocol` is `"http"`, `"https"`, or `"tcp"`. |
 

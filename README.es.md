@@ -21,6 +21,14 @@ _`git worktree` aísla tu código. `wtlane` aísla todo lo que de verdad se romp
 
 ---
 
+## Configúralo en un solo prompt
+
+¿Usas Claude Code, Codex, Cursor, Windsurf o Antigravity? Copia este prompt con el botón superior derecho y deja que tu agente instale y configure `wtlane` automáticamente:
+
+```text
+Lee https://github.com/Fangwenky/wtlane (docs/quickstart.md y docs/configuration.md), instala wtlane, inspecciona los scripts de dev, puertos, .env, Docker Compose y servicios de Postgres/Redis/SQLite de este repositorio, genera un wtlane.toml a medida y actualiza .gitignore (sin modificar el docker-compose.yml existente ni tocar los datos de la base de datos principal, y configurando opcionalmente wtlane mcp), luego verifica con `wtlane doctor` y resúmeme cómo ejecutar y gestionar varios worktree en paralelo aquí.
+```
+
 ## ¿Por qué `wtlane`?
 
 Trabajar con varias ramas o agentes de programación en paralelo suena genial—hasta que tu entorno local choca consigo mismo.
