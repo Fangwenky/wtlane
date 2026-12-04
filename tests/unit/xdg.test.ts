@@ -30,7 +30,11 @@ import {
   resolveRepoSidecarConfigPath,
   resolveSetupManifestPath,
   resolveStateDir,
+  resolveUiLockPath,
+  resolveUiPidPath,
   resolveWorkspaceArtifactDir,
+  UI_LOCK_FILENAME,
+  UI_PID_FILENAME,
   XdgPathSecurityError,
 } from "../../src/utils/index.js";
 
@@ -104,10 +108,12 @@ describe("XDG state & config directory resolution", () => {
     expect(fromEmpty).toBe(path.resolve(fakeHome, ".local", "state", "wtlane"));
   });
 
-  it("resolves registry.json and registry.lock inside the state directory", () => {
+  it("resolves registry.json, registry.lock, ui.pid, and ui.lock inside the state directory", () => {
     const stateDir = path.resolve("/tmp/wtlane-custom-state");
     expect(resolveRegistryPath({ stateDir })).toBe(path.join(stateDir, REGISTRY_FILENAME));
     expect(resolveRegistryLockPath({ stateDir })).toBe(path.join(stateDir, REGISTRY_LOCK_FILENAME));
+    expect(resolveUiPidPath({ stateDir })).toBe(path.join(stateDir, UI_PID_FILENAME));
+    expect(resolveUiLockPath({ stateDir })).toBe(path.join(stateDir, UI_LOCK_FILENAME));
   });
 
   it("resolves config dir with strict precedence ($WTLANE_CONFIG_DIR > $XDG_CONFIG_HOME/wtlane > ~/.config/wtlane)", () => {

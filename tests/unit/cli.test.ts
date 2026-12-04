@@ -66,7 +66,7 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 15 expected subcommands with none left unimplemented", () => {
+  it("registers all 16 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -85,6 +85,7 @@ describe("wtlane CLI skeleton", () => {
       "hook",
       "wt",
       "top",
+      "ui",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });
@@ -143,6 +144,13 @@ describe("wtlane CLI skeleton", () => {
     expect(topHelpRes.stdout).toContain("--once");
     expect(topHelpRes.stdout).toContain("--repo");
     expect(topHelpRes.stdout).toContain("--json");
+    const uiHelpRes = await runCliBinary(cliBundlePath, ["ui", "--help"]);
+    expect(uiHelpRes.code).toBe(0);
+    expect(uiHelpRes.stdout).toContain("--port");
+    expect(uiHelpRes.stdout).toContain("--no-open");
+    expect(uiHelpRes.stdout).toContain("--foreground");
+    expect(uiHelpRes.stdout).toContain("--stop");
+    expect(uiHelpRes.stdout).toContain("--json");
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {

@@ -25,6 +25,10 @@ export const DEFAULT_PROXY_MODE = "auto" as const;
 export const DEFAULT_PROXY_PORT = 1355;
 export const DEFAULT_PROXY_DOMAIN = "localhost" as const;
 
+export const RESERVED_CONTROL_TOWER_SUBDOMAIN = "wtlane" as const;
+export const RESERVED_CONTROL_TOWER_HOSTNAME = "wtlane.localhost" as const;
+export const DEFAULT_UI_PORT = 13559;
+
 export const STATE_DRIVERS = ["postgres", "sqlite", "redis", "docker-compose"] as const;
 export type StateDriverKind = (typeof STATE_DRIVERS)[number];
 

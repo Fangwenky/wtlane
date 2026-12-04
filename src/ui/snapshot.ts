@@ -32,6 +32,7 @@ import {
   type ProxyManager,
   type ProxyProtocol,
   type ProxyTelemetryRecord,
+  type ProxyTelemetrySnapshot,
   stripAnsiAndControlChars,
 } from "../proxy/index.js";
 import {
@@ -134,6 +135,7 @@ export interface ControlTowerSnapshot {
 export interface ControlTowerSnapshotOptions {
   readonly cwd?: string;
   readonly repoOnly?: boolean;
+  readonly repoCommonDir?: string;
   readonly probePorts?: boolean;
   readonly probeTimeoutMs?: number;
   readonly probeConcurrency?: number;
@@ -142,6 +144,13 @@ export interface ControlTowerSnapshotOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly homeDir?: string;
   readonly proxyManager?: ProxyManager;
+  readonly telemetrySnapshot?: ProxyTelemetrySnapshot | null;
+  readonly proxyStatusOverride?: {
+    readonly backend: ProxyBackendKind;
+    readonly running: boolean;
+    readonly port: number;
+    readonly uptimeMs?: number | null;
+  };
 }
 
 async function pathExists(targetPath: string): Promise<boolean> {
@@ -338,20 +347,32 @@ export async function collectControlTowerSnapshot(
 
   const [registry, proxyStatus] = await Promise.all([
     readRegistry({ stateDir: effectiveStateDir, env: hostEnv }),
-    proxyManager.status(effectiveProxyConfig, proxyCtx),
+    options.proxyStatusOverride
+      ? Promise.resolve({
+          backend: options.proxyStatusOverride.backend,
+          running: options.proxyStatusOverride.running,
+          port: options.proxyStatusOverride.port,
+          uptimeMs: options.proxyStatusOverride.uptimeMs ?? undefined,
+        })
+      : proxyManager.status(effectiveProxyConfig, proxyCtx),
   ]);
 
   const rawTelemetry =
-    proxyStatus.backend === "builtin" && proxyStatus.running
-      ? await proxyManager.builtin.getTelemetry(proxyCtx)
-      : null;
+    options.telemetrySnapshot !== undefined
+      ? options.telemetrySnapshot
+      : proxyStatus.backend === "builtin" && proxyStatus.running
+        ? await proxyManager.builtin.getTelemetry(proxyCtx)
+        : null;
 
   const telemetryAvailable = rawTelemetry !== null;
 
   const allEntries = Object.values(registry.workspaces);
-  const scopedEntries = repoOnly
-    ? allEntries.filter((entry) => entry.repo_common_dir === currentWorktree?.gitCommonDir)
-    : allEntries;
+  const explicitRepoFilter = options.repoCommonDir;
+  const scopedEntries = explicitRepoFilter
+    ? allEntries.filter((entry) => entry.repo_common_dir === explicitRepoFilter)
+    : repoOnly
+      ? allEntries.filter((entry) => entry.repo_common_dir === currentWorktree?.gitCommonDir)
+      : allEntries;
 
   // Cache `git worktree list --porcelain` per repo_common_dir.
   const repoWorktreesCache = new Map<string, readonly GitWorktreeEntry[] | null>();
@@ -652,7 +673,7 @@ export async function collectControlTowerSnapshot(
   let totalRequests60s = 0;
 
   if (rawTelemetry) {
-    if (repoOnly) {
+    if (repoOnly || explicitRepoFilter) {
       const scopedWorkspaceIds = new Set(lanes.map((lane) => lane.workspace_id));
       const scopedSlugs = new Set(lanes.map((lane) => lane.slug));
       recentRequests = rawTelemetry.recent.filter((rec) =>
@@ -673,7 +694,7 @@ export async function collectControlTowerSnapshot(
 
   return {
     collected_at: new Date().toISOString(),
-    scope: repoOnly ? "repo" : "all",
+    scope: repoOnly || explicitRepoFilter ? "repo" : "all",
     current_repo_common_dir: currentWorktree?.gitCommonDir ?? null,
     current_repo_name: currentRepoIdentity?.repoName ?? null,
     summary: {
