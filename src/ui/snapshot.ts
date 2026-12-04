@@ -560,10 +560,13 @@ export async function collectControlTowerSnapshot(
       }
     }
 
-    const requests60s = rawTelemetry
-      ? (rawTelemetry.per_lane_counts_60s[entry.workspace_id] ??
-        rawTelemetry.per_lane_counts_60s[entry.slug] ??
-        0)
+    const countsMap = rawTelemetry?.per_lane_counts_60s;
+    const requests60s = countsMap
+      ? Object.hasOwn(countsMap, entry.workspace_id)
+        ? (countsMap[entry.workspace_id] ?? 0)
+        : Object.hasOwn(countsMap, entry.slug)
+          ? (countsMap[entry.slug] ?? 0)
+          : 0
       : 0;
 
     const lane: ControlTowerLane = {
@@ -652,10 +655,10 @@ export async function collectControlTowerSnapshot(
     if (repoOnly) {
       const scopedWorkspaceIds = new Set(lanes.map((lane) => lane.workspace_id));
       const scopedSlugs = new Set(lanes.map((lane) => lane.slug));
-      recentRequests = rawTelemetry.recent.filter(
-        (rec) =>
-          (rec.workspace_id.length > 0 && scopedWorkspaceIds.has(rec.workspace_id)) ||
-          scopedSlugs.has(rec.slug),
+      recentRequests = rawTelemetry.recent.filter((rec) =>
+        rec.workspace_id.length > 0
+          ? scopedWorkspaceIds.has(rec.workspace_id)
+          : scopedSlugs.has(rec.slug),
       );
       totalRequests60s = scopedRequests60s;
     } else {

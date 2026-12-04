@@ -253,7 +253,12 @@ export async function queryBuiltinProxyTelemetry(
     const perLaneCounts: Record<string, number> = {};
     for (const [k, v] of Object.entries(body.per_lane_counts_60s as Record<string, unknown>)) {
       if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
-        perLaneCounts[k] = v;
+        Object.defineProperty(perLaneCounts, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
 

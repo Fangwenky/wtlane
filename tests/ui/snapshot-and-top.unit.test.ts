@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createProgram, EXIT_ERROR, EXIT_OK } from "../../src/cli/program.js";
 import {
@@ -15,12 +17,19 @@ import {
   type TopStdinLike,
   type TopStdoutLike,
 } from "../../src/cli/top.js";
-import { type Registry, writeRegistry } from "../../src/core/index.js";
+import { computeWorkspaceId, type Registry, writeRegistry } from "../../src/core/index.js";
+import {
+  BuiltinProxyBackend,
+  ProxyManager,
+  type ProxyTelemetrySnapshot,
+} from "../../src/proxy/index.js";
 import {
   buildSanitizedStateSummary,
   type ControlTowerSnapshot,
   collectControlTowerSnapshot,
 } from "../../src/ui/snapshot.js";
+
+const execFileAsync = promisify(execFile);
 
 function makeSampleSnapshot(overrides: Partial<ControlTowerSnapshot> = {}): ControlTowerSnapshot {
   return {
@@ -437,6 +446,59 @@ describe("runTopInteractive", () => {
     expect(chunks[0]).toBe(`${ANSI_ENTER_ALT_SCREEN}${ANSI_HIDE_CURSOR}`);
     expect(chunks[chunks.length - 1]).toBe(`${ANSI_SHOW_CURSOR}${ANSI_LEAVE_ALT_SCREEN}`);
   });
+
+  it("ignores ANSI arrow and function key escape sequences (\\x1b[A, \\x1bOQ, \\x1bOR) while honoring standalone a/r/q", async () => {
+    const stdin = new MockTtyStdin();
+    const stdout = new MockTtyStdout();
+    const chunks: string[] = [];
+    const scopeCalls: boolean[] = [];
+    const base = makeSampleSnapshot();
+    let settled = false;
+
+    const runPromise = runTopInteractive({
+      intervalMs: 60_000,
+      initialRepoOnly: false,
+      color: false,
+      writeStdout: (c) => chunks.push(c),
+      stdin,
+      stdout,
+      registerSignals: false,
+      collectSnapshot: async (repoOnly) => {
+        scopeCalls.push(repoOnly);
+        return { ...base, scope: repoOnly ? "repo" : "all", lanes: [] };
+      },
+    }).finally(() => {
+      settled = true;
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(scopeCalls).toEqual([false]);
+
+    // Arrow Up (\x1b[A), F2 (\x1bOQ), F3 (\x1bOR), modified arrow (\x1b[1;5A), Alt+q (\x1bq)
+    stdin.emit("data", "\x1b[A");
+    stdin.emit("data", "\x1bOQ");
+    stdin.emit("data", "\x1bOR");
+    stdin.emit("data", "\x1b[1;5A");
+    stdin.emit("data", "\x1bq");
+    await new Promise((r) => setTimeout(r, 30));
+
+    // None of the escape sequences should have toggled scope, refreshed, or exited.
+    expect(settled).toBe(false);
+    expect(scopeCalls).toEqual([false]);
+
+    // Standalone hotkeys still work normally.
+    stdin.emit("data", "r");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "a");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "q");
+    await runPromise;
+
+    expect(settled).toBe(true);
+    expect(scopeCalls).toEqual([false, false, true]);
+    expect(stdin.isRaw).toBe(false);
+    expect(chunks[chunks.length - 1]).toBe(`${ANSI_SHOW_CURSOR}${ANSI_LEAVE_ALT_SCREEN}`);
+  });
 });
 
 describe("collectControlTowerSnapshot & wtlane top CLI validation", () => {
@@ -668,5 +730,129 @@ describe("collectControlTowerSnapshot & wtlane top CLI validation", () => {
     });
     expect(snap.lanes).toHaveLength(1);
     expect(snap.lanes[0]?.primary_fuse_protected).toBe(false);
+  });
+
+  it("does not leak recent_requests from another repo sharing the same slug when repoOnly is true", async () => {
+    const tmpRootRaw = await mkdtemp(path.join(os.tmpdir(), "wtlane-top-slug-iso-"));
+    const tmpRoot = await realpath(tmpRootRaw);
+    tmpDirs.push(tmpRoot);
+
+    const stateDir = path.join(tmpRoot, "state");
+    const repoA = path.join(tmpRoot, "repo-a");
+    const repoB = path.join(tmpRoot, "repo-b");
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: repoA });
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: repoB });
+
+    const commonA = await realpath(path.join(repoA, ".git"));
+    const commonB = await realpath(path.join(repoB, ".git"));
+    const wsIdA = computeWorkspaceId(commonA, repoA);
+    const wsIdB = computeWorkspaceId(commonB, repoB);
+
+    const now = "2026-12-04T07:50:00.000Z";
+    const registry: Registry = {
+      version: 1,
+      updated_at: now,
+      workspaces: {
+        [wsIdA]: {
+          workspace_id: wsIdA,
+          repo_common_dir: commonA,
+          worktree_path: repoA,
+          slug: "shared-slug",
+          state: "active",
+          slot: 0,
+          ports: {},
+          resources: {},
+          routes: {},
+          config_source: "zero-config",
+          artifact_storage: "state-dir",
+          updated_at: now,
+        },
+        [wsIdB]: {
+          workspace_id: wsIdB,
+          repo_common_dir: commonB,
+          worktree_path: repoB,
+          slug: "shared-slug",
+          state: "active",
+          slot: 1,
+          ports: {},
+          resources: {},
+          routes: {},
+          config_source: "zero-config",
+          artifact_storage: "state-dir",
+          updated_at: now,
+        },
+      },
+    };
+    await writeRegistry(registry, { stateDir });
+
+    const mockTelemetry: ProxyTelemetrySnapshot = {
+      started_at: now,
+      total_requests_60s: 2,
+      per_lane_counts_60s: {
+        [wsIdA]: 1,
+        [wsIdB]: 1,
+      },
+      recent: [
+        {
+          ts: "2026-12-04T07:50:02.000Z",
+          workspace_id: wsIdB,
+          slug: "shared-slug",
+          service: "web",
+          method: "GET",
+          pathname: "/from-repo-b",
+          status: 200,
+          duration_ms: 4,
+          protocol: "http",
+        },
+        {
+          ts: "2026-12-04T07:50:01.000Z",
+          workspace_id: wsIdA,
+          slug: "shared-slug",
+          service: "web",
+          method: "GET",
+          pathname: "/from-repo-a",
+          status: 200,
+          duration_ms: 3,
+          protocol: "http",
+        },
+      ],
+    };
+
+    class StubBuiltinBackend extends BuiltinProxyBackend {
+      override async status() {
+        return {
+          kind: "builtin" as const,
+          running: true,
+          protocol: "http" as const,
+          port: 1355,
+          activeRoutes: 2,
+          uptimeMs: 1000,
+        };
+      }
+      override async getTelemetry() {
+        return mockTelemetry;
+      }
+    }
+
+    const proxyManager = new ProxyManager({ builtin: new StubBuiltinBackend() });
+
+    const snap = await collectControlTowerSnapshot({
+      cwd: repoA,
+      repoOnly: true,
+      probePorts: false,
+      stateDir,
+      env: { PATH: process.env.PATH ?? "" },
+      proxyManager,
+    });
+
+    expect(snap.lanes).toHaveLength(1);
+    expect(snap.lanes[0]?.workspace_id).toBe(wsIdA);
+    expect(snap.recent_requests).toHaveLength(1);
+    expect(snap.recent_requests[0]?.workspace_id).toBe(wsIdA);
+    expect(snap.recent_requests[0]?.pathname).toBe("/from-repo-a");
+    expect(snap.summary.total_requests_60s).toBe(1);
   });
 });

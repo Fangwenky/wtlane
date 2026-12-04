@@ -379,14 +379,24 @@ export class ProxyTelemetryStore {
   getCounts60s(now?: number): ProxyTelemetryCounts60s {
     const nowMs = now ?? this.clock();
     this.pruneRollingWindow(nowMs);
-    const perLane: Record<string, number> = {};
+    const counts = new Map<string, number>();
     let total = 0;
 
     for (const ev of this.rollingEvents) {
       if (ev.tsMs <= nowMs) {
-        perLane[ev.laneKey] = (perLane[ev.laneKey] ?? 0) + 1;
+        counts.set(ev.laneKey, (counts.get(ev.laneKey) ?? 0) + 1);
         total += 1;
       }
+    }
+
+    const perLane: Record<string, number> = {};
+    for (const [laneKey, count] of counts.entries()) {
+      Object.defineProperty(perLane, laneKey, {
+        value: count,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
 
     return {

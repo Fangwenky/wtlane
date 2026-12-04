@@ -686,7 +686,55 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
       return;
     }
     const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    for (const ch of text) {
+    let i = 0;
+    while (i < text.length) {
+      const code = text.charCodeAt(i);
+      // Skip ANSI / terminal escape sequences (CSI arrows like `\x1b[A`, SS3 function
+      // keys like `\x1bOQ`/`\x1bOR`, OSC sequences, and Alt-prefixed chords) so their
+      // trailing bytes are never misinterpreted as `a`/`q`/`r` hotkeys.
+      if (code === 0x1b) {
+        const next = text.charCodeAt(i + 1);
+        if (next === 0x5b) {
+          // CSI: ESC [ ... final byte 0x40..0x7e
+          i += 2;
+          while (i < text.length) {
+            const c = text.charCodeAt(i);
+            i += 1;
+            if (c >= 0x40 && c <= 0x7e) {
+              break;
+            }
+          }
+          continue;
+        }
+        if (next === 0x4f) {
+          // SS3: ESC O <single final byte> (e.g. F1-F4: \x1bOP..\x1bOS)
+          i += i + 2 < text.length ? 3 : text.length - i;
+          continue;
+        }
+        if (next === 0x5d) {
+          // OSC: ESC ] ... terminated by BEL (0x07) or ST (ESC \)
+          i += 2;
+          while (i < text.length) {
+            const c = text.charCodeAt(i);
+            if (c === 0x07) {
+              i += 1;
+              break;
+            }
+            if (c === 0x1b && text.charCodeAt(i + 1) === 0x5c) {
+              i += 2;
+              break;
+            }
+            i += 1;
+          }
+          continue;
+        }
+        // Any other ESC-prefixed chord (e.g. Alt+a/q/r) or bare ESC
+        i += i + 1 < text.length ? 2 : 1;
+        continue;
+      }
+
+      const ch = text[i];
+      i += 1;
       if (ch === "q" || ch === "Q" || ch === "\x03") {
         requestStop();
         return;

@@ -264,4 +264,32 @@ describe("ProxyTelemetryStore", () => {
     expect(received).toHaveLength(1);
     expect(store.getRecent()).toHaveLength(2);
   });
+
+  it("handles prototype property names (toString, constructor, __proto__) safely in getCounts60s", () => {
+    const now = 200_000;
+    const store = new ProxyTelemetryStore({ now: () => now });
+
+    for (const specialKey of ["toString", "constructor", "__proto__"]) {
+      store.record({
+        workspace_id: "",
+        slug: specialKey,
+        service: "web",
+        method: "GET",
+        rawUrl: `/${specialKey}`,
+        status: 200,
+        duration_ms: 1,
+        protocol: "http",
+      });
+    }
+
+    const counts = store.getCounts60s(now);
+    expect(counts.total_requests_60s).toBe(3);
+    expect(Object.hasOwn(counts.per_lane_counts_60s, "toString")).toBe(true);
+    expect(Object.hasOwn(counts.per_lane_counts_60s, "constructor")).toBe(true);
+    expect(Object.hasOwn(counts.per_lane_counts_60s, "__proto__")).toBe(true);
+    expect(counts.per_lane_counts_60s.toString).toBe(1);
+    expect(counts.per_lane_counts_60s.constructor).toBe(1);
+    expect(Object.getOwnPropertyDescriptor(counts.per_lane_counts_60s, "__proto__")?.value).toBe(1);
+    expect(Object.getPrototypeOf(counts.per_lane_counts_60s)).toBe(Object.prototype);
+  });
 });
