@@ -33,5 +33,13 @@
         "organizeImports": "on"
       }
     }
-  }
+  },
+  "overrides": [
+    {
+      "includes": ["skills/**/*.md"],
+      "formatter": {
+        "enabled": false
+      }
+    }
+  ]
 }
