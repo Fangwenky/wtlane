@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_Multi-lane runtime for the AI-Native era. One repo, N parallel agents, zero collisions._
+**Git for humans, wtlane for Agents.**<br />
+_Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, high velocity, zero collisions._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

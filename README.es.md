@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_Runtime multicarril para la era AI-Native. Un repositorio, N agentes en paralelo, cero colisiones._
+**Git for humans, wtlane for Agents.**<br />
+_Entorno colaborativo multi-agente para la era AI-Native: un repositorio, N agentes en paralelo, alta velocidad y cero colisiones._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

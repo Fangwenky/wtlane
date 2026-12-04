@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_AI Native 时代的多车道运行时——一个仓库，N 个 Agent 并行冲刺，零冲突。_
+**Git for humans, wtlane for Agents.**<br />
+_AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并行开发，高效率，零冲突。_
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

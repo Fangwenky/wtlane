@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_AI Native 시대의 멀티레인 런타임 — 하나의 저장소, N개의 병렬 에이전트, 충돌 제로._
+**Git for humans, wtlane for Agents.**<br />
+_AI Native 시대의 멀티 에이전트 협업 환경 — 하나의 저장소, N개의 에이전트가 빠르고 충돌 없이 병렬 개발합니다._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

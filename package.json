@@ -1,7 +1,7 @@
 {
   "name": "wtlane",
   "version": "0.2.0",
-  "description": "Multi-lane runtime for the AI-Native era. One repo, N parallel agents, zero collisions.",
+  "description": "Git for humans, wtlane for Agents. Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, zero collisions.",
   "type": "module",
   "license": "MIT",
   "keywords": [
