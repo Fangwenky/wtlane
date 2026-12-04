@@ -1,4 +1,4 @@
-import type { StateDriverKind } from "../config/constants.js";
+import type { ArtifactStorage, StateDriverKind } from "../config/constants.js";
 import type { StateDriverConfig } from "../config/schema.js";
 import type { Registry, ResourceMetadata } from "../core/registry-schema.js";
 
@@ -65,6 +65,10 @@ export interface DriverContext {
   readonly reservedMeta?: ResourceMetadata;
   /** Allows terminating active connections on a PG template DB on error 55006. */
   readonly forceTerminate?: boolean;
+  /** Where managed runtime artifacts are stored (`"worktree"` for repo configs, `"state-dir"` for sidecar/zero-config). */
+  readonly artifactStorage?: ArtifactStorage;
+  /** Per-workspace artifact directory under `$WTLANE_STATE_DIR/workspaces/<workspaceId>` when `artifactStorage === "state-dir"`. */
+  readonly workspaceArtifactDir?: string;
 }
 
 export interface DriverProvisionResult<TMeta extends ResourceMetadata = ResourceMetadata> {

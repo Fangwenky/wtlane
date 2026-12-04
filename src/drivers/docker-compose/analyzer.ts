@@ -1,6 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { isMap, isNode, parseDocument } from "yaml";
-import { EnvPathSecurityError, resolvePathInsideRoot } from "../../config/env-renderer.js";
+import type { ArtifactStorage } from "../../config/constants.js";
+import {
+  EnvPathSecurityError,
+  resolvePathInsideAllowedRoots,
+  resolvePathInsideRoot,
+} from "../../config/env-renderer.js";
 import type { DockerComposeStateConfig } from "../../config/schema.js";
 import { DriverError, formatSanitizedError } from "../errors.js";
 
@@ -41,6 +46,8 @@ export interface AnalyzeComposeFilesInput {
   readonly worktreePath: string;
   readonly stateName: string;
   readonly config: DockerComposeStateConfig;
+  readonly artifactStorage?: ArtifactStorage;
+  readonly workspaceArtifactDir?: string;
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -70,6 +77,55 @@ export function assertSafeComposePathChars(
         { stateName },
       );
     }
+  }
+}
+
+const SAFE_STATE_FILENAME_SEGMENT = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+export function buildStateDirComposeOverrideFilename(stateName: string): string {
+  if (
+    !stateName ||
+    stateName.includes("/") ||
+    stateName.includes("\\") ||
+    stateName.includes("..") ||
+    !SAFE_STATE_FILENAME_SEGMENT.test(stateName)
+  ) {
+    throw new DriverError(
+      "COMPOSE_PATH_SECURITY",
+      "docker-compose",
+      `Invalid Docker Compose state name ${JSON.stringify(stateName)} for state-dir override filename`,
+      { stateName },
+    );
+  }
+  return `docker-compose.${stateName}.override.yml`;
+}
+
+/**
+ * Resolves a Compose path strictly inside one of the whitelisted `allowedRoots`
+ * (e.g. `[worktreePath]` or `[worktreePath, workspaceArtifactDir]`), rejecting
+ * control characters, `..` traversal, and symlink escapes outside the whitelist.
+ */
+export async function resolveSafeComposePathInAllowedRoots(
+  allowedRoots: readonly string[],
+  targetPath: string,
+  label: string,
+  stateName?: string,
+): Promise<string> {
+  assertSafeComposePathChars(targetPath, label, stateName);
+  try {
+    const resolved = await resolvePathInsideAllowedRoots(allowedRoots, targetPath);
+    assertSafeComposePathChars(resolved, label, stateName);
+    return resolved;
+  } catch (error) {
+    if (error instanceof EnvPathSecurityError) {
+      throw new DriverError(
+        "COMPOSE_PATH_SECURITY",
+        "docker-compose",
+        `Docker Compose ${label} "${targetPath}"${stateName ? ` for state "${stateName}"` : ""} failed security check: ${error.message}`,
+        { stateName, cause: error },
+      );
+    }
+    throw error;
   }
 }
 
@@ -321,15 +377,24 @@ interface MergedVolumeState {
 export async function analyzeComposeFiles(
   input: AnalyzeComposeFilesInput,
 ): Promise<ComposeAnalysisResult> {
-  const { worktreePath, stateName, config } = input;
+  const { worktreePath, stateName, config, artifactStorage, workspaceArtifactDir } = input;
 
-  // Always validate override_file path security up front alongside compose_files.
-  const resolvedOverrideFile = await resolveSafeComposePath(
+  // Always validate configured override_file path security up front alongside compose_files.
+  const worktreeOverridePath = await resolveSafeComposePath(
     worktreePath,
     config.override_file,
     "override_file",
     stateName,
   );
+  const resolvedOverrideFile =
+    artifactStorage === "state-dir" && workspaceArtifactDir
+      ? await resolveSafeComposePathInAllowedRoots(
+          [workspaceArtifactDir, worktreePath],
+          buildStateDirComposeOverrideFilename(stateName),
+          "override_file",
+          stateName,
+        )
+      : worktreeOverridePath;
 
   const resolvedComposeFiles: string[] = [];
   for (const relFile of config.compose_files) {

@@ -1,9 +1,14 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, copyFile, mkdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { EnvPathSecurityError, resolvePathInsideRoot } from "../config/env-renderer.js";
+import type { ArtifactStorage } from "../config/constants.js";
+import {
+  EnvPathSecurityError,
+  resolvePathInsideAllowedRoots,
+  resolvePathInsideRoot,
+} from "../config/env-renderer.js";
 import type { SqliteStateConfig } from "../config/schema.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { canonicalizePath } from "../core/worktree.js";
@@ -62,6 +67,81 @@ export function assertSafeSqlitePathChars(value: string, label = "path", stateNa
       );
     }
   }
+}
+
+const SAFE_SQLITE_STATE_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+export function buildStateDirSqliteRelPath(stateName: string): string {
+  if (
+    !stateName ||
+    stateName.includes("/") ||
+    stateName.includes("\\") ||
+    stateName.includes("..") ||
+    !SAFE_SQLITE_STATE_NAME_PATTERN.test(stateName)
+  ) {
+    throw new DriverError(
+      "SQLITE_PATH_SECURITY",
+      "sqlite",
+      `Invalid SQLite state name ${JSON.stringify(stateName)} for state-dir artifact path`,
+      { stateName },
+    );
+  }
+  return path.join("sqlite", `${stateName}.sqlite`);
+}
+
+async function resolveSafeSqlitePathInAllowedRoots(
+  allowedRoots: readonly string[],
+  targetPath: string,
+  label: string,
+  stateName: string,
+): Promise<string> {
+  assertSafeSqlitePathChars(targetPath, label, stateName);
+  try {
+    const resolved = await resolvePathInsideAllowedRoots(allowedRoots, targetPath);
+    assertSafeSqlitePathChars(resolved, label, stateName);
+    return resolved;
+  } catch (error) {
+    if (error instanceof EnvPathSecurityError) {
+      throw new DriverError(
+        "SQLITE_PATH_SECURITY",
+        "sqlite",
+        `SQLite ${label} path "${targetPath}" for state "${stateName}" failed security check: ${error.message}`,
+        { stateName, cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
+async function resolveSqliteTargetPath(
+  name: string,
+  config: SqliteStateConfig,
+  ctx: DriverContext,
+): Promise<string> {
+  const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
+  if (useStateDir && ctx.workspaceArtifactDir) {
+    const rawTarget =
+      config.target && config.target.trim().length > 0
+        ? config.target
+        : buildStateDirSqliteRelPath(name);
+    return resolveSafeSqlitePathInAllowedRoots(
+      [ctx.workspaceArtifactDir, ctx.worktreePath],
+      rawTarget,
+      "target",
+      name,
+    );
+  }
+
+  if (!config.target || config.target.trim().length === 0) {
+    throw new DriverError(
+      "DRIVER_CONFIG_INVALID",
+      "sqlite",
+      `SQLite state "${name}" requires a non-empty target path`,
+      { stateName: name },
+    );
+  }
+
+  return resolveSafeSqlitePath(ctx.worktreePath, config.target, "target", name);
 }
 
 async function resolveSafeSqlitePath(
@@ -178,7 +258,9 @@ function isInsideRoot(realRoot: string, candidate: string): boolean {
 /**
  * Enforces double guardrails before deleting a SQLite database file:
  * 1. `meta.path` must match the registered `registryMeta.path`.
- * 2. `meta.path` must resolve strictly inside `worktreePath` (rejecting traversal & symlinks).
+ * 2. `meta.path` must resolve strictly inside the allowed roots (`[worktreePath]`
+ *    in worktree mode, or `[worktreePath, workspaceArtifactDir]` in state-dir mode),
+ *    rejecting traversal & symlinks.
  * 3. `meta.path` must never equal the configured `source` database (or reside in `primaryWorktreePath` for linked worktrees).
  */
 export async function assertSqliteTeardownAllowed(params: {
@@ -189,6 +271,8 @@ export async function assertSqliteTeardownAllowed(params: {
   readonly isPrimary: boolean;
   readonly config?: SqliteStateConfig;
   readonly stateName?: string;
+  readonly artifactStorage?: ArtifactStorage;
+  readonly workspaceArtifactDir?: string;
 }): Promise<string> {
   const {
     targetPath,
@@ -198,6 +282,8 @@ export async function assertSqliteTeardownAllowed(params: {
     isPrimary,
     config,
     stateName,
+    artifactStorage,
+    workspaceArtifactDir,
   } = params;
 
   if (!targetPath || targetPath.trim().length === 0) {
@@ -230,54 +316,21 @@ export async function assertSqliteTeardownAllowed(params: {
     );
   }
 
-  let worktreeExists = true;
-  let realWorktree: string;
-  try {
-    realWorktree = await realpath(path.resolve(worktreePath));
-  } catch (error) {
-    if (isErrnoException(error) && error.code === "ENOENT") {
-      worktreeExists = false;
-      realWorktree = await canonicalizePath(worktreePath);
-    } else {
-      throw error;
-    }
-  }
+  const allowedRoots =
+    artifactStorage === "state-dir" && workspaceArtifactDir
+      ? [worktreePath, workspaceArtifactDir]
+      : [worktreePath];
 
-  const relFromWorktree = path.relative(
-    realWorktree,
-    worktreeExists ? targetPath : canonicalTarget,
-  );
-  if (
-    relFromWorktree === "" ||
-    relFromWorktree === "." ||
-    relFromWorktree === ".." ||
-    relFromWorktree.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relFromWorktree)
-  ) {
+  let safeTarget: string;
+  try {
+    safeTarget = await resolvePathInsideAllowedRoots(allowedRoots, targetPath);
+  } catch (error) {
     throw new DriverError(
       "DRIVER_GUARDRAIL_BLOCKED",
       "sqlite",
-      `Refusing to delete SQLite database "${targetPath}": path is outside worktree "${realWorktree}"`,
-      { stateName },
+      `Refusing to delete SQLite database "${targetPath}": ${formatSanitizedError(error)}`,
+      { stateName, cause: error },
     );
-  }
-
-  // Re-verify through resolvePathInsideRoot when the worktree exists to catch
-  // any intermediate or leaf symlink escapes.
-  let safeTarget: string;
-  if (worktreeExists) {
-    try {
-      safeTarget = await resolvePathInsideRoot(realWorktree, relFromWorktree);
-    } catch (error) {
-      throw new DriverError(
-        "DRIVER_GUARDRAIL_BLOCKED",
-        "sqlite",
-        `Refusing to delete SQLite database "${targetPath}": ${formatSanitizedError(error)}`,
-        { stateName, cause: error },
-      );
-    }
-  } else {
-    safeTarget = canonicalTarget;
   }
 
   if (!isPrimary) {
@@ -336,7 +389,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
 
   validateConfig(name: string, config: SqliteStateConfig): void {
     const strategy = resolveSqliteStrategy(config);
-    if (!config.target || config.target.trim().length === 0) {
+    if (config.target !== undefined && config.target.trim().length === 0) {
       throw new DriverError(
         "DRIVER_CONFIG_INVALID",
         "sqlite",
@@ -362,7 +415,14 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     this.validateConfig(name, config);
 
     const strategy = resolveSqliteStrategy(config);
-    const targetPath = await resolveSafeSqlitePath(ctx.worktreePath, config.target, "target", name);
+    const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
+    if (useStateDir && ctx.workspaceArtifactDir) {
+      const stateDirRoot = path.resolve(ctx.workspaceArtifactDir);
+      await mkdir(stateDirRoot, { recursive: true, mode: 0o700 });
+      await chmod(stateDirRoot, 0o700);
+    }
+
+    const targetPath = await resolveSqliteTargetPath(name, config, ctx);
 
     let sourcePath: string | undefined;
     if (strategy === "copy") {
@@ -389,7 +449,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
         throw new DriverError(
           "SQLITE_PATH_SECURITY",
           "sqlite",
-          `SQLite target path "${config.target}" resolves to the same file as source "${config.source}"`,
+          `SQLite target path "${config.target ?? targetPath}" resolves to the same file as source "${config.source}"`,
           { stateName: name },
         );
       }
@@ -409,14 +469,15 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       };
     }
 
-    // Ensure parent directory exists inside worktreePath and re-verify target containment.
-    await mkdir(path.dirname(targetPath), { recursive: true });
-    const verifiedTargetPath = await resolveSafeSqlitePath(
-      ctx.worktreePath,
-      config.target,
-      "target",
-      name,
-    );
+    // Ensure parent directory exists inside allowed root and re-verify target containment.
+    const parentDir = path.dirname(targetPath);
+    if (useStateDir) {
+      await mkdir(parentDir, { recursive: true, mode: 0o700 });
+      await chmod(parentDir, 0o700);
+    } else {
+      await mkdir(parentDir, { recursive: true });
+    }
+    const verifiedTargetPath = await resolveSqliteTargetPath(name, config, ctx);
 
     const tempDestPath = path.join(
       path.dirname(verifiedTargetPath),
@@ -561,6 +622,8 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       isPrimary: ctx.isPrimary,
       config,
       stateName: name,
+      artifactStorage: ctx.artifactStorage,
+      workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
     // Remove the database file and its WAL/SHM sidecar files (ignoring ENOENT).
@@ -604,8 +667,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     ctx: DriverContext,
   ): Promise<Record<string, string>> {
     this.validateConfig(name, config);
-    const targetPath =
-      meta?.path ?? (await resolveSafeSqlitePath(ctx.worktreePath, config.target, "target", name));
+    const targetPath = meta?.path ?? (await resolveSqliteTargetPath(name, config, ctx));
     return buildSqliteTemplateVars(targetPath);
   }
 }

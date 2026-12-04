@@ -134,7 +134,7 @@ export const sqliteStateSchema = z
     mode: z.enum(["copy", "empty"]).default("copy"),
     strategy: z.enum(["copy", "empty"]).optional(),
     source: z.string().trim().min(1).optional(),
-    target: z.string().trim().min(1),
+    target: z.string().trim().min(1).optional(),
     url_env: z.string().trim().min(1).optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
   })

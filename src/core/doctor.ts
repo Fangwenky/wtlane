@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import type { Client as PgClient } from "pg";
 import { parse as parseToml } from "smol-toml";
 import {
+  type ArtifactStorage,
+  type ConfigSource,
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
@@ -14,8 +16,10 @@ import {
 import {
   EnvPathSecurityError,
   loadBaseEnvFiles,
+  resolvePathInsideAllowedRoots,
   resolvePathInsideRoot,
 } from "../config/env-renderer.js";
+import { resolveEffectiveConfig } from "../config/resolver.js";
 import type {
   DockerComposeStateConfig,
   PostgresStateConfig,
@@ -27,6 +31,7 @@ import type {
 import {
   analyzeComposeFiles,
   assertDockerComposeVersion,
+  buildStateDirSqliteRelPath,
   type ComposeCommandRunner,
   PG_FORCE_DROP_MIN_VERSION,
   type PostgresClientFactory,
@@ -41,8 +46,8 @@ import {
 } from "../drivers/index.js";
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
+import { resolveWorkspaceArtifactDir, WORKSPACE_ID_PATTERN } from "../utils/xdg.js";
 import { runGc } from "./gc.js";
-import { findAndLoadConfig } from "./orchestrator.js";
 import { isPortAvailable } from "./ports.js";
 import {
   normalizeLoopbackHost,
@@ -79,6 +84,8 @@ export interface DoctorSummary {
 export interface DoctorResult {
   readonly worktree: WorktreeInfo | null;
   readonly configPath: string | null;
+  readonly configSource: ConfigSource | null;
+  readonly artifactStorage: ArtifactStorage | null;
   readonly checks: readonly DoctorCheck[];
   readonly summary: DoctorSummary;
   readonly hasErrors: boolean;
@@ -98,6 +105,9 @@ export interface LoopbackBindResult {
 
 export interface DoctorOptions {
   readonly worktreePath?: string;
+  readonly configPath?: string;
+  readonly configDir?: string;
+  readonly homeDir?: string;
   readonly fix?: boolean;
   readonly registry?: RegistryOptions;
   readonly env?: NodeJS.ProcessEnv;
@@ -460,13 +470,25 @@ async function readSafeOptionalTextFile(
 async function runGitChecks(params: {
   readonly worktree: WorktreeInfo;
   readonly config: WtlaneConfig | null;
+  readonly configSource: ConfigSource | null;
+  readonly artifactStorage: ArtifactStorage | null;
   readonly configError?: string;
   readonly fix: boolean;
   readonly registryOptions: RegistryOptions;
   readonly hostEnv: NodeJS.ProcessEnv;
   readonly proxyManager: ProxyManager;
 }): Promise<DoctorCheck[]> {
-  const { worktree, config, configError, fix, registryOptions, hostEnv, proxyManager } = params;
+  const {
+    worktree,
+    config,
+    configSource,
+    artifactStorage,
+    configError,
+    fix,
+    registryOptions,
+    hostEnv,
+    proxyManager,
+  } = params;
   const checks: DoctorCheck[] = [];
 
   checks.push({
@@ -481,7 +503,7 @@ async function runGitChecks(params: {
       id: "git.config",
       category: "git",
       severity: "error",
-      message: `Failed to load wtlane.toml: ${sanitizeDiagnosticText(configError)}`,
+      message: `Failed to load wtlane configuration: ${sanitizeDiagnosticText(configError)}`,
       fix_hint: 'Fix wtlane.toml syntax or run "wtlane init --force" to regenerate.',
     });
   } else if (!config) {
@@ -489,115 +511,137 @@ async function runGitChecks(params: {
       id: "git.config",
       category: "git",
       severity: "warn",
-      message: "No wtlane.toml found in this worktree or primary worktree.",
-      fix_hint: 'Run "wtlane init" to generate a wtlane.toml configuration.',
+      message: "No wtlane.toml or sidecar config found and zero-config mode is disabled.",
+      fix_hint: 'Run "wtlane init" or "wtlane init --global" to generate a configuration.',
     });
   }
 
-  // 1. Check `.wtlane/` and `env.target` ignore rules
-  interface IgnoreCheckTarget {
-    readonly id: string;
-    readonly label: string;
-    readonly checkPath: string;
-    readonly gitignoreLine: string;
-  }
+  // 1. Check `.wtlane/` and `env.target` ignore rules (or pass immediately in zero-pollution mode)
+  const isStateDirStorage = artifactStorage === "state-dir";
+  const isZeroPollutionMode = isStateDirStorage && config?.env.output_mode === "none";
 
-  const ignoreTargets: IgnoreCheckTarget[] = [
-    {
+  if (isZeroPollutionMode) {
+    checks.push({
       id: "git.ignore.wtlane",
-      label: ".wtlane/",
-      checkPath: ".wtlane/probe",
-      gitignoreLine: ".wtlane/",
-    },
-  ];
+      category: "git",
+      severity: "pass",
+      message: `Zero-pollution mode active (config_source="${configSource ?? "zero-config"}", artifact_storage="state-dir", env.output_mode="none"): runtime artifacts are stored under $WTLANE_STATE_DIR and env vars are injected in memory; .gitignore updates are not required.`,
+    });
+  } else {
+    interface IgnoreCheckTarget {
+      readonly id: string;
+      readonly label: string;
+      readonly checkPath: string;
+      readonly gitignoreLine: string;
+    }
 
-  if (config && config.env.output_mode !== "none") {
-    try {
-      await resolvePathInsideRoot(worktree.path, config.env.target);
-      const normalizedTarget = normalizeGitignoreRelativePath(config.env.target);
-      ignoreTargets.push({
-        id: "git.ignore.env_target",
-        label: normalizedTarget,
-        checkPath: normalizedTarget,
-        gitignoreLine: normalizedTarget,
-      });
-    } catch (error) {
+    const ignoreTargets: IgnoreCheckTarget[] = [];
+
+    if (isStateDirStorage) {
       checks.push({
-        id: "git.env_target_security",
-        category: "git",
-        severity: "error",
-        message: `Configured env.target "${config.env.target}" failed path security check: ${sanitizeDiagnosticText(
-          error instanceof Error ? error.message : String(error),
-        )}`,
-        fix_hint: "Set [env].target to a relative path strictly inside the worktree root.",
-      });
-    }
-  }
-
-  const missingIgnoreTargets: IgnoreCheckTarget[] = [];
-  const ignoredStatus = new Map<string, boolean>();
-
-  for (const target of ignoreTargets) {
-    const ignored =
-      (await isGitIgnored(worktree.path, target.gitignoreLine)) ||
-      (await isGitIgnored(worktree.path, target.checkPath));
-    ignoredStatus.set(target.id, ignored);
-    if (!ignored) {
-      missingIgnoreTargets.push(target);
-    }
-  }
-
-  let gitignoreFixError: string | null = null;
-  const fixedIds = new Set<string>();
-
-  if (fix && missingIgnoreTargets.length > 0) {
-    try {
-      await appendMissingGitignoreEntries(
-        worktree.path,
-        missingIgnoreTargets.map((t) => t.gitignoreLine),
-      );
-      for (const target of missingIgnoreTargets) {
-        const nowIgnored =
-          (await isGitIgnored(worktree.path, target.gitignoreLine)) ||
-          (await isGitIgnored(worktree.path, target.checkPath));
-        if (nowIgnored) {
-          ignoredStatus.set(target.id, true);
-          fixedIds.add(target.id);
-        }
-      }
-    } catch (error) {
-      gitignoreFixError = sanitizeDiagnosticText(
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-  }
-
-  for (const target of ignoreTargets) {
-    if (fixedIds.has(target.id)) {
-      checks.push({
-        id: target.id,
+        id: "git.ignore.wtlane",
         category: "git",
         severity: "pass",
-        message: `Added "${target.gitignoreLine}" to .gitignore and verified git ignore rule.`,
-        fixed: true,
-      });
-    } else if (ignoredStatus.get(target.id)) {
-      checks.push({
-        id: target.id,
-        category: "git",
-        severity: "pass",
-        message: `"${target.label}" is properly ignored by git.`,
+        message:
+          'Artifact storage is "state-dir": no ".wtlane/" artifacts are written into the repository worktree.',
       });
     } else {
-      checks.push({
-        id: target.id,
-        category: "git",
-        severity: "error",
-        message: gitignoreFixError
-          ? `"${target.label}" is not ignored by git (auto-fix refused: ${gitignoreFixError}).`
-          : `"${target.label}" is not ignored by git; generated runtime files risk being committed.`,
-        fix_hint: `Add "${target.gitignoreLine}" to .gitignore or run "wtlane doctor --fix".`,
+      ignoreTargets.push({
+        id: "git.ignore.wtlane",
+        label: ".wtlane/",
+        checkPath: ".wtlane/probe",
+        gitignoreLine: ".wtlane/",
       });
+    }
+
+    if (config && config.env.output_mode !== "none") {
+      try {
+        await resolvePathInsideRoot(worktree.path, config.env.target);
+        const normalizedTarget = normalizeGitignoreRelativePath(config.env.target);
+        ignoreTargets.push({
+          id: "git.ignore.env_target",
+          label: normalizedTarget,
+          checkPath: normalizedTarget,
+          gitignoreLine: normalizedTarget,
+        });
+      } catch (error) {
+        checks.push({
+          id: "git.env_target_security",
+          category: "git",
+          severity: "error",
+          message: `Configured env.target "${config.env.target}" failed path security check: ${sanitizeDiagnosticText(
+            error instanceof Error ? error.message : String(error),
+          )}`,
+          fix_hint: "Set [env].target to a relative path strictly inside the worktree root.",
+        });
+      }
+    }
+
+    const missingIgnoreTargets: IgnoreCheckTarget[] = [];
+    const ignoredStatus = new Map<string, boolean>();
+
+    for (const target of ignoreTargets) {
+      const ignored =
+        (await isGitIgnored(worktree.path, target.gitignoreLine)) ||
+        (await isGitIgnored(worktree.path, target.checkPath));
+      ignoredStatus.set(target.id, ignored);
+      if (!ignored) {
+        missingIgnoreTargets.push(target);
+      }
+    }
+
+    let gitignoreFixError: string | null = null;
+    const fixedIds = new Set<string>();
+
+    if (fix && missingIgnoreTargets.length > 0) {
+      try {
+        await appendMissingGitignoreEntries(
+          worktree.path,
+          missingIgnoreTargets.map((t) => t.gitignoreLine),
+        );
+        for (const target of missingIgnoreTargets) {
+          const nowIgnored =
+            (await isGitIgnored(worktree.path, target.gitignoreLine)) ||
+            (await isGitIgnored(worktree.path, target.checkPath));
+          if (nowIgnored) {
+            ignoredStatus.set(target.id, true);
+            fixedIds.add(target.id);
+          }
+        }
+      } catch (error) {
+        gitignoreFixError = sanitizeDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+
+    for (const target of ignoreTargets) {
+      if (fixedIds.has(target.id)) {
+        checks.push({
+          id: target.id,
+          category: "git",
+          severity: "pass",
+          message: `Added "${target.gitignoreLine}" to .gitignore and verified git ignore rule.`,
+          fixed: true,
+        });
+      } else if (ignoredStatus.get(target.id)) {
+        checks.push({
+          id: target.id,
+          category: "git",
+          severity: "pass",
+          message: `"${target.label}" is properly ignored by git.`,
+        });
+      } else {
+        checks.push({
+          id: target.id,
+          category: "git",
+          severity: "error",
+          message: gitignoreFixError
+            ? `"${target.label}" is not ignored by git (auto-fix refused: ${gitignoreFixError}).`
+            : `"${target.label}" is not ignored by git; generated runtime files risk being committed.`,
+          fix_hint: `Add "${target.gitignoreLine}" to .gitignore or run "wtlane doctor --fix".`,
+        });
+      }
     }
   }
 
@@ -645,6 +689,8 @@ async function runGitChecks(params: {
 async function runComposeChecks(
   worktree: WorktreeInfo,
   config: WtlaneConfig | null,
+  artifactStorage: ArtifactStorage | null,
+  workspaceArtifactDir?: string,
 ): Promise<DoctorCheck[]> {
   if (!config) {
     return [
@@ -679,6 +725,8 @@ async function runComposeChecks(
         worktreePath: worktree.path,
         stateName,
         config: stateConfig,
+        ...(artifactStorage ? { artifactStorage } : {}),
+        ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
       });
 
       if (analysis.findings.length === 0) {
@@ -1261,21 +1309,47 @@ async function checkSqliteDriver(params: {
   readonly stateName: string;
   readonly stateConfig: SqliteStateConfig;
   readonly worktree: WorktreeInfo;
+  readonly artifactStorage: ArtifactStorage | null;
+  readonly workspaceArtifactDir?: string;
   readonly probeNodeSqlite: () => Promise<boolean>;
   readonly probeSqliteCli: () => Promise<boolean>;
 }): Promise<DoctorCheck[]> {
-  const { stateName, stateConfig, worktree, probeNodeSqlite, probeSqliteCli } = params;
+  const {
+    stateName,
+    stateConfig,
+    worktree,
+    artifactStorage,
+    workspaceArtifactDir,
+    probeNodeSqlite,
+    probeSqliteCli,
+  } = params;
   const checks: DoctorCheck[] = [];
   const strategy = stateConfig.strategy ?? stateConfig.mode;
 
+  const useStateDir = artifactStorage === "state-dir" && Boolean(workspaceArtifactDir);
+  let targetDisplay: string;
   try {
-    await resolvePathInsideRoot(worktree.path, stateConfig.target);
+    if (useStateDir && workspaceArtifactDir) {
+      const targetSpec =
+        stateConfig.target && stateConfig.target.trim().length > 0
+          ? stateConfig.target
+          : buildStateDirSqliteRelPath(stateName);
+      targetDisplay = await resolvePathInsideAllowedRoots(
+        [workspaceArtifactDir, worktree.path],
+        targetSpec,
+      );
+    } else {
+      if (!stateConfig.target || stateConfig.target.trim().length === 0) {
+        throw new Error(`SQLite state "${stateName}" requires a non-empty target path`);
+      }
+      targetDisplay = await resolvePathInsideRoot(worktree.path, stateConfig.target);
+    }
   } catch (error) {
     checks.push({
       id: `drivers.${stateName}.sqlite.target`,
       category: "drivers",
       severity: "error",
-      message: `SQLite target path "${stateConfig.target}" for state "${stateName}" failed security check: ${sanitizeDiagnosticText(
+      message: `SQLite target path "${stateConfig.target ?? "(default)"}" for state "${stateName}" failed security check: ${sanitizeDiagnosticText(
         error instanceof Error ? error.message : String(error),
       )}`,
     });
@@ -1287,7 +1361,7 @@ async function checkSqliteDriver(params: {
       id: `drivers.${stateName}.sqlite.ready`,
       category: "drivers",
       severity: "pass",
-      message: `SQLite state "${stateName}" (strategy=empty) target "${stateConfig.target}" passed path validation.`,
+      message: `SQLite state "${stateName}" (strategy=empty) target "${targetDisplay}" passed path validation.`,
     });
     return checks;
   }
@@ -1459,6 +1533,8 @@ async function checkDockerDriver(params: {
 async function runDriverChecks(params: {
   readonly worktree: WorktreeInfo;
   readonly config: WtlaneConfig | null;
+  readonly artifactStorage: ArtifactStorage | null;
+  readonly workspaceArtifactDir?: string;
   readonly hostEnv: NodeJS.ProcessEnv;
   readonly pgClientFactory: PostgresClientFactory;
   readonly redisClientFactory: (options: RedisConnectionOptions) => DoctorRedisClientLike;
@@ -1469,6 +1545,8 @@ async function runDriverChecks(params: {
   const {
     worktree,
     config,
+    artifactStorage,
+    workspaceArtifactDir,
     hostEnv,
     pgClientFactory,
     redisClientFactory,
@@ -1555,6 +1633,8 @@ async function runDriverChecks(params: {
           stateName,
           stateConfig,
           worktree,
+          artifactStorage,
+          workspaceArtifactDir,
           probeNodeSqlite,
           probeSqliteCli,
         })),
@@ -1849,6 +1929,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
   let worktree: WorktreeInfo | null = null;
   let config: WtlaneConfig | null = null;
   let configPath: string | null = null;
+  let configSource: ConfigSource | null = null;
+  let artifactStorage: ArtifactStorage | null = null;
   let configError: string | undefined;
 
   try {
@@ -1871,18 +1953,30 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
 
   if (worktree) {
     try {
-      const loaded = await findAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
-      config = loaded.config;
-      configPath = loaded.configPath;
+      const resolved = await resolveEffectiveConfig(worktree, {
+        configPath: options.configPath,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+        env: hostEnv,
+      });
+      config = resolved.config;
+      configPath = resolved.configPath;
+      configSource = resolved.configSource;
+      artifactStorage = resolved.artifactStorage;
     } catch (error) {
       const errCode =
         typeof error === "object" && error !== null && "code" in error
           ? String((error as { code?: unknown }).code)
           : "";
-      if (errCode !== "CONFIG_NOT_FOUND") {
+      if (errCode !== "CONFIG_NOT_FOUND" || options.configPath?.trim()) {
         configError = error instanceof Error ? error.message : String(error);
       }
     }
+
+    const workspaceArtifactDir =
+      artifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+        ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+        : undefined;
 
     const proxyCtxForGit: ProxyContext = {
       stateDir: registryOptions.stateDir,
@@ -1895,6 +1989,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       ...(await runGitChecks({
         worktree,
         config,
+        configSource,
+        artifactStorage,
         configError,
         fix,
         registryOptions,
@@ -1904,7 +2000,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     );
 
     // 2. Docker Compose static scan
-    checks.push(...(await runComposeChecks(worktree, config)));
+    checks.push(
+      ...(await runComposeChecks(worktree, config, artifactStorage, workspaceArtifactDir)),
+    );
 
     // 3. Hardcoded port scan in scripts
     checks.push(...(await runScriptsChecks(worktree)));
@@ -1914,6 +2012,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       ...(await runDriverChecks({
         worktree,
         config,
+        artifactStorage,
+        workspaceArtifactDir,
         hostEnv,
         pgClientFactory,
         redisClientFactory,
@@ -1978,6 +2078,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
   return {
     worktree,
     configPath,
+    configSource,
+    artifactStorage,
     checks,
     summary,
     hasErrors: summary.error > 0,

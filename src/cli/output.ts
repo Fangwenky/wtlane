@@ -13,6 +13,7 @@ import { RegistrySecurityError } from "../core/registry-schema.js";
 import { GitWorktreeError } from "../core/worktree.js";
 import { DriverError } from "../drivers/errors.js";
 import { ProxyError } from "../proxy/errors.js";
+import { XdgPathSecurityError } from "../utils/xdg.js";
 
 export interface JsonWorkspaceInfo {
   readonly workspace_id?: string;
@@ -131,6 +132,14 @@ export function classifyCliError(error: unknown): {
       code: "ENV_PATH_SECURITY_ERROR",
       message: error.message,
       details: { target_path: error.targetPath },
+      exitCode: 1,
+    };
+  }
+  if (error instanceof XdgPathSecurityError) {
+    return {
+      code: "PATH_SECURITY_ERROR",
+      message: error.message,
+      details: { target: error.target },
       exitCode: 1,
     };
   }

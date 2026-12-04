@@ -6,13 +6,16 @@ import {
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
 } from "../config/constants.js";
+import { loadGlobalConfig } from "../config/global-schema.js";
+import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { runDoctor } from "../core/doctor.js";
-import { findAndLoadConfig, runEnv, runStatus } from "../core/orchestrator.js";
+import { runEnv, runStatus } from "../core/orchestrator.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import type { RegistryOptions } from "../core/registry.js";
 import { detectWorktree } from "../core/worktree.js";
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
+import { resolveGlobalConfigPath } from "../utils/xdg.js";
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26" as const;
@@ -382,7 +385,10 @@ function makeToolResult(
   };
 }
 
-async function resolveProxyConfigReadOnly(cwd: string): Promise<ProxyConfig> {
+async function resolveProxyConfigReadOnly(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ProxyConfig> {
   const defaultProxy: ProxyConfig = {
     mode: DEFAULT_PROXY_MODE,
     port: DEFAULT_PROXY_PORT,
@@ -390,10 +396,15 @@ async function resolveProxyConfigReadOnly(cwd: string): Promise<ProxyConfig> {
   };
   try {
     const wt = await detectWorktree(cwd);
-    const loaded = await findAndLoadConfig(wt.path, wt.primaryWorktreePath);
-    return loaded.config.proxy;
+    const resolved = await resolveEffectiveConfig(wt, { env });
+    return resolved.config.proxy;
   } catch {
-    return defaultProxy;
+    try {
+      const global = await loadGlobalConfig(resolveGlobalConfigPath({ env }));
+      return global.config.proxy;
+    } catch {
+      return defaultProxy;
+    }
   }
 }
 
@@ -591,6 +602,8 @@ export class WtlaneMcpServer {
         makeToolResult({
           ok: true,
           scope: result.scope,
+          config_source: result.configSource,
+          artifact_storage: result.artifactStorage,
           current_workspace: result.currentWorktree
             ? {
                 workspace_id: result.currentWorktree.workspaceId,
@@ -683,7 +696,7 @@ export class WtlaneMcpServer {
     }
 
     try {
-      const proxyConfig = await resolveProxyConfigReadOnly(this.cwd);
+      const proxyConfig = await resolveProxyConfigReadOnly(this.cwd, this.env);
       const [statusResult, proxyStatus] = await Promise.all([
         runStatus({
           all: Boolean(args.all),
@@ -796,6 +809,8 @@ export class WtlaneMcpServer {
               }
             : null,
           config_path: result.configPath,
+          config_source: result.configSource,
+          artifact_storage: result.artifactStorage,
           summary: result.summary,
           checks: result.checks,
         }),

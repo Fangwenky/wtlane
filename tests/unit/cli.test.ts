@@ -66,7 +66,7 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 10 expected subcommands with none left unimplemented", () => {
+  it("registers all 11 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -80,6 +80,7 @@ describe("wtlane CLI skeleton", () => {
       "gc",
       "doctor",
       "mcp",
+      "config",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });
@@ -105,12 +106,15 @@ describe("wtlane CLI skeleton", () => {
     expect(helpRes.stdout).toContain(`Usage: wtlane ${subcommand}`);
   });
 
-  it("supports proxy subcommand help flags", async () => {
+  it("supports proxy and config subcommand help flags", async () => {
     for (const sub of ["start", "stop", "status", "logs"]) {
       const res = await runCliBinary(cliBundlePath, ["proxy", sub, "--help"]);
       expect(res.code).toBe(0);
       expect(res.stdout).toContain(`Usage: wtlane proxy ${sub}`);
     }
+    const configShowRes = await runCliBinary(cliBundlePath, ["config", "show", "--help"]);
+    expect(configShowRes.code).toBe(0);
+    expect(configShowRes.stdout).toContain("Usage: wtlane config show");
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {

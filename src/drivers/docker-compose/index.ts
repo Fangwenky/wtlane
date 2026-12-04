@@ -2,6 +2,7 @@ export {
   type AnalyzeComposeFilesInput,
   analyzeComposeFiles,
   assertSafeComposePathChars,
+  buildStateDirComposeOverrideFilename,
   type ComposeAnalysisResult,
   type ComposeFindingId,
   type ComposeFindingSeverity,
@@ -10,6 +11,7 @@ export {
   type ParsedComposePort,
   parseComposePortEntry,
   resolveSafeComposePath,
+  resolveSafeComposePathInAllowedRoots,
 } from "./analyzer.js";
 export {
   assertComposeTeardownAllowed,

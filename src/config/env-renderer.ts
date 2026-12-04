@@ -231,6 +231,153 @@ export async function resolvePathInsideRoot(rootDir: string, relPath: string): P
   return cursor;
 }
 
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasParentTraversalSegment(targetPath: string): boolean {
+  return targetPath.split(/[\\/]/).includes("..");
+}
+
+function isStrictlyInside(rootDir: string, candidate: string): boolean {
+  const rel = path.relative(rootDir, candidate);
+  return (
+    rel !== "" &&
+    rel !== "." &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Resolves `relPath` strictly inside `rootDir`, supporting the case where
+ * `rootDir` itself does not exist on disk yet (e.g. during read-only preview
+ * before `<workspaceArtifactDir>` is created). When `rootDir` exists, delegates
+ * directly to `resolvePathInsideRoot()` for full segment-by-segment symlink
+ * escape verification.
+ */
+export async function resolvePathInsideRootOrFuture(
+  rootDir: string,
+  relPath: string,
+): Promise<string> {
+  if (relPath.trim().length === 0) {
+    throw new EnvPathSecurityError(relPath, "Relative path must not be empty");
+  }
+  if (hasAsciiControlChars(relPath)) {
+    throw new EnvPathSecurityError(relPath, "Path must not contain control characters");
+  }
+  if (path.isAbsolute(relPath)) {
+    throw new EnvPathSecurityError(
+      relPath,
+      `Absolute path "${relPath}" is forbidden; path must stay inside "${rootDir}"`,
+    );
+  }
+
+  try {
+    await lstat(path.resolve(rootDir));
+    return await resolvePathInsideRoot(rootDir, relPath);
+  } catch (error) {
+    if (!(isErrnoException(error) && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+
+  const canonicalRoot = await canonicalizePath(path.resolve(rootDir));
+  const lexicalTarget = path.resolve(canonicalRoot, relPath);
+  assertPathContained(canonicalRoot, lexicalTarget, relPath);
+  return lexicalTarget;
+}
+
+/**
+ * Resolves `targetPath` strictly inside one of the whitelisted `allowedRoots`
+ * (e.g. `[worktreePath]` in `"worktree"` mode or `[worktreePath, workspaceArtifactDir]`
+ * in `"state-dir"` mode).
+ *
+ * - Rejects empty paths, ASCII control characters, `..` traversal, and any
+ *   symlink pointing outside the matched whitelisted root.
+ * - Relative paths resolve against `allowedRoots[0]`.
+ * - Absolute paths must reside strictly inside at least one root in `allowedRoots`.
+ */
+export async function resolvePathInsideAllowedRoots(
+  allowedRoots: readonly string[],
+  targetPath: string,
+): Promise<string> {
+  if (allowedRoots.length === 0) {
+    throw new EnvPathSecurityError(targetPath, "Allowed root whitelist must not be empty");
+  }
+  if (targetPath.trim().length === 0) {
+    throw new EnvPathSecurityError(targetPath, "Path must not be empty");
+  }
+  if (hasAsciiControlChars(targetPath)) {
+    throw new EnvPathSecurityError(targetPath, "Path must not contain control characters");
+  }
+
+  if (!path.isAbsolute(targetPath)) {
+    const primaryRoot = allowedRoots[0];
+    if (!primaryRoot) {
+      throw new EnvPathSecurityError(targetPath, "Allowed root whitelist must not be empty");
+    }
+    return resolvePathInsideRootOrFuture(primaryRoot, targetPath);
+  }
+
+  if (hasParentTraversalSegment(targetPath)) {
+    throw new EnvPathSecurityError(
+      targetPath,
+      `Path "${targetPath}" contains forbidden ".." traversal segments`,
+    );
+  }
+
+  const resolvedTarget = path.resolve(targetPath);
+
+  for (const root of allowedRoots) {
+    const resolvedRoot = path.resolve(root);
+    let rootExists = true;
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await realpath(resolvedRoot);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        rootExists = false;
+        canonicalRoot = await canonicalizePath(resolvedRoot);
+      } else {
+        throw error;
+      }
+    }
+
+    let candidateRel: string | null = null;
+    if (isStrictlyInside(canonicalRoot, resolvedTarget)) {
+      candidateRel = path.relative(canonicalRoot, resolvedTarget);
+    } else if (resolvedRoot !== canonicalRoot && isStrictlyInside(resolvedRoot, resolvedTarget)) {
+      candidateRel = path.relative(resolvedRoot, resolvedTarget);
+    }
+
+    if (candidateRel === null) {
+      continue;
+    }
+
+    if (rootExists) {
+      return await resolvePathInsideRoot(canonicalRoot, candidateRel);
+    }
+
+    const futureTarget = path.resolve(canonicalRoot, candidateRel);
+    const canonicalFuture = await canonicalizePath(futureTarget);
+    assertPathContained(canonicalRoot, canonicalFuture, targetPath);
+    return canonicalFuture;
+  }
+
+  throw new EnvPathSecurityError(
+    targetPath,
+    `Path "${targetPath}" escapes allowed root directories [${allowedRoots.join(", ")}]`,
+  );
+}
+
 /**
  * Strips any valid wtlane managed block from dotenv source text so previously
  * generated lines in a primary worktree are not re-ingested as user base vars.

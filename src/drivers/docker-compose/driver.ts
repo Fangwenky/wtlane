@@ -18,8 +18,10 @@ import type {
 import {
   analyzeComposeFiles,
   assertSafeComposePathChars,
+  buildStateDirComposeOverrideFilename,
   formatComposeFinding,
   resolveSafeComposePath,
+  resolveSafeComposePathInAllowedRoots,
 } from "./analyzer.js";
 import {
   cleanupComposeOverrideFile,
@@ -836,6 +838,8 @@ export class DockerComposeDriver
       worktreePath: ctx.worktreePath,
       stateName: name,
       config,
+      artifactStorage: ctx.artifactStorage,
+      workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
     if (analysis.errors.length > 0) {
@@ -902,9 +906,14 @@ export class DockerComposeDriver
       managedPortsByService,
       projectName,
       workspaceId: ctx.workspaceId,
+      artifactStorage: ctx.artifactStorage,
+      workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
-    const args: string[] = ["compose", "-p", projectName];
+    const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
+    const args: string[] = useStateDir
+      ? ["compose", "--project-directory", ctx.worktreePath, "-p", projectName]
+      : ["compose", "-p", projectName];
     for (const composeFile of analysis.resolvedComposeFiles) {
       args.push("-f", composeFile);
     }
@@ -967,6 +976,8 @@ export class DockerComposeDriver
             worktreePath: ctx.worktreePath,
             overrideFile: writtenOverride.path,
             stateName: name,
+            artifactStorage: ctx.artifactStorage,
+            workspaceArtifactDir: ctx.workspaceArtifactDir,
           });
         } catch {
           // Swallow secondary cleanup errors so the original failure is preserved.
@@ -1083,11 +1094,17 @@ export class DockerComposeDriver
 
     const warnings: string[] = [];
     const overrideTarget = meta.override_file ?? config?.override_file;
-    if (worktreeExists && overrideTarget) {
+    const canCleanOverride =
+      Boolean(overrideTarget) &&
+      (worktreeExists ||
+        (ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir)));
+    if (canCleanOverride && overrideTarget) {
       const cleanupResult = await cleanupComposeOverrideFile({
         worktreePath: ctx.worktreePath,
         overrideFile: overrideTarget,
         stateName: name,
+        artifactStorage: ctx.artifactStorage,
+        workspaceArtifactDir: ctx.workspaceArtifactDir,
       });
       if (cleanupResult.warnings.length > 0) {
         warnings.push(...cleanupResult.warnings);
@@ -1187,9 +1204,24 @@ export class DockerComposeDriver
     this.validateConfig(name, config);
 
     const projectName = this.resolveProjectName(name, config, meta, ctx);
-    const overrideFile =
-      meta?.override_file ??
-      (await resolveSafeComposePath(ctx.worktreePath, config.override_file, "override_file", name));
+    let overrideFile: string;
+    if (meta?.override_file) {
+      overrideFile = meta.override_file;
+    } else if (ctx.artifactStorage === "state-dir" && ctx.workspaceArtifactDir) {
+      overrideFile = await resolveSafeComposePathInAllowedRoots(
+        [ctx.workspaceArtifactDir, ctx.worktreePath],
+        buildStateDirComposeOverrideFilename(name),
+        "override_file",
+        name,
+      );
+    } else {
+      overrideFile = await resolveSafeComposePath(
+        ctx.worktreePath,
+        config.override_file,
+        "override_file",
+        name,
+      );
+    }
 
     return buildComposeTemplateVars({
       projectName,
