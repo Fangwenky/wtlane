@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_`git worktree` aísla tu código. `wtlane` aísla todo lo que de verdad se rompe._
+_Carriles de ejecución aislados para cada Git worktree: puertos dedicados, bases de datos, contenedores Docker y URLs .localhost en un solo comando._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
@@ -31,7 +31,7 @@ Lee https://github.com/Fangwenky/wtlane (docs/quickstart.md y docs/configuration
 
 ## ¿Por qué `wtlane`?
 
-Trabajar con varias ramas o agentes de programación en paralelo suena genial—hasta que tu entorno local choca consigo mismo.
+Trabajar con varias ramas o agentes de programación en paralelo suena genial—pero `git worktree` solo aísla los archivos de código, y tu entorno local pronto choca consigo mismo. `wtlane` aísla lo que de verdad se rompe: puertos, bases de datos, contenedores Docker y cookies/dominios.
 
 | Sin `wtlane`                                                                                                                                | Con `wtlane`                                                                                                                                                                                 |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

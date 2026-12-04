@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_`git worktree` が隔離するのはコードだけ。毎回ぶつかるポート・DB・コンテナ・Cookie は、`wtlane` が隔離する。_
+_すべての Git worktree に独立した実行レーンを——コマンドひとつでポート、DB、Docker コンテナ、専用の .localhost URL を完全分離。_
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
@@ -31,7 +31,7 @@ https://github.com/Fangwenky/wtlane の docs/quickstart.md と docs/configuratio
 
 ## なぜ `wtlane` なのか？
 
-複数ブランチや AI コーディングエージェントを並列で走らせるのは最高です——ローカル環境どうしが正面衝突するまでは。
+複数ブランチや AI コーディングエージェントを並列で走らせるのは最高です——ただし `git worktree` が隔離するのはコードファイルだけで、ローカル環境どうしは正面衝突します。毎回ぶつかるポート、データベース、Docker コンテナ、Cookie/ドメインを隔離するのが `wtlane` です。
 
 | `wtlane` なし                                                                                                     | `wtlane` あり                                                                                                                        |
 | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |

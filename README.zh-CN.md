@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_`git worktree` 只隔离了代码——真正天天炸的端口、数据库、容器和 Cookie，`wtlane` 来隔离。_
+_为每个 Git worktree 打造独立运行车道——一条命令隔离端口、数据库、Docker 容器与专属 .localhost 域名。_
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
@@ -31,7 +31,7 @@ _`git worktree` 只隔离了代码——真正天天炸的端口、数据库、�
 
 ## 为什么需要 `wtlane`？
 
-同时开几个分支、让多个 AI Coding Agent 并行干活很爽——直到你的本地运行环境开始自己打架。
+同时开几个分支、让多个 AI Coding Agent 并行干活很爽——但 `git worktree` 只隔离了代码文件，你的本地栈很快就会自己打架。真正会撞车的端口、数据库、Docker 容器和 Cookie/域名，`wtlane` 来隔离。
 
 | 没有 `wtlane` 时                                                                                        | 有了 `wtlane` 之后                                                                                                                    |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
