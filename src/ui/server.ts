@@ -102,6 +102,16 @@ export interface EnsureControlTowerOptions {
   readonly proxyManager?: ProxyManager;
 }
 
+export interface ForegroundUiServerOptions {
+  readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly stateDir?: string;
+  readonly configDir?: string;
+  readonly homeDir?: string;
+  readonly port?: number;
+  readonly handlerOverrides?: Partial<ControlTowerHandlerDeps>;
+}
+
 export interface EnsureControlTowerResult {
   readonly url: string;
   readonly host: string;
@@ -781,6 +791,72 @@ async function ensureStandaloneUiDaemonLocked(params: {
       tail ? `\nRecent ui.log:\n${tail}` : ""
     }`,
     { details: { pid: childPid, log_path: logPath } },
+  );
+}
+
+/**
+ * Starts a foreground standalone Control Tower server after acquiring `ui.lock`
+ * and verifying no live background standalone UI daemon already owns `ui.pid`.
+ * Never overwrites or deletes an active background daemon's `ui.pid`.
+ */
+export async function startForegroundUiServer(
+  options: ForegroundUiServerOptions = {},
+): Promise<RunningStandaloneUiServer> {
+  const cwd = options.cwd ?? process.cwd();
+  const env = options.env ?? process.env;
+  const stateDir = await ensureStateDir(
+    resolveStateDir({ stateDir: options.stateDir, env, homeDir: options.homeDir }),
+  );
+  const pidPath = resolveUiPidPath({ stateDir });
+  const uiLockPath = resolveUiLockPath({ stateDir });
+
+  return withFileLock(
+    uiLockPath,
+    async () => {
+      const existing = await readUiPidMetadata(pidPath);
+      if (existing && isProcessAlive(existing.pid)) {
+        throw new CliError(
+          "UI_ALREADY_RUNNING",
+          `Control Tower UI server is already running (PID ${existing.pid}, ${existing.url}). Run "wtlane ui --stop" first before starting with --foreground.`,
+          {
+            details: {
+              pid: existing.pid,
+              port: existing.port,
+              url: existing.url,
+              hosting_mode: existing.hosting_mode,
+            },
+          },
+        );
+      }
+
+      let targetPort: number;
+      if (options.port !== undefined) {
+        const available = await isPortAvailable(options.port);
+        if (!available) {
+          throw new CliError(
+            "UI_PORT_IN_USE",
+            `Port ${options.port} on 127.0.0.1 is already in use by another process.`,
+            { details: { port: options.port } },
+          );
+        }
+        targetPort = options.port;
+      } else {
+        targetPort = (await isPortAvailable(DEFAULT_UI_PORT)) ? DEFAULT_UI_PORT : 0;
+      }
+
+      return startStandaloneUiServer({
+        stateDir,
+        port: targetPort,
+        cwd,
+        env,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+        hostingMode: "standalone",
+        registerSignalHandlers: false,
+        handlerOverrides: options.handlerOverrides,
+      });
+    },
+    { timeoutMs: 12_000 },
   );
 }
 

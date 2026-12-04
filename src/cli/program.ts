@@ -6,7 +6,6 @@ import {
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
-  DEFAULT_UI_PORT,
 } from "../config/constants.js";
 import {
   ENV_SHELL_FORMATS,
@@ -27,7 +26,6 @@ import {
   runStatus,
   runUp,
 } from "../core/orchestrator.js";
-import { isPortAvailable } from "../core/ports.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
 import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
@@ -44,10 +42,10 @@ import {
   ensureControlTowerRunning,
   type OpenBrowserResult,
   openBrowserSafely,
-  startStandaloneUiServer,
+  startForegroundUiServer,
   stopStandaloneUiServer,
 } from "../ui/index.js";
-import { resolveGlobalConfigPath, resolveStateDir } from "../utils/xdg.js";
+import { resolveGlobalConfigPath } from "../utils/xdg.js";
 import {
   CliError,
   classifyCliError,
@@ -1832,34 +1830,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           };
 
           if (isForeground) {
-            const effectiveStateDir = resolveStateDir({
-              stateDir: options.stateDir,
-              env: baseEnv,
-              homeDir: options.homeDir,
-            });
-            let targetPort: number;
-            if (explicitPort !== undefined) {
-              const available = await isPortAvailable(explicitPort);
-              if (!available) {
-                throw new CliError(
-                  "UI_PORT_IN_USE",
-                  `Port ${explicitPort} on 127.0.0.1 is already in use by another process.`,
-                  { details: { port: explicitPort } },
-                );
-              }
-              targetPort = explicitPort;
-            } else {
-              targetPort = (await isPortAvailable(DEFAULT_UI_PORT)) ? DEFAULT_UI_PORT : 0;
-            }
-
-            const running = await startStandaloneUiServer({
-              stateDir: effectiveStateDir,
-              port: targetPort,
+            const running = await startForegroundUiServer({
               cwd: baseCwd,
               env: baseEnv,
-              homeDir: options.homeDir,
-              hostingMode: "standalone",
-              registerSignalHandlers: false,
+              ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+              ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+              ...(explicitPort !== undefined ? { port: explicitPort } : {}),
             });
 
             const opened = await openUrl(running.url);

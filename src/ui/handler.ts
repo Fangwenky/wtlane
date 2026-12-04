@@ -17,6 +17,7 @@ import {
   type ProxyTelemetryStore,
 } from "../proxy/index.js";
 import { WORKSPACE_ID_PATTERN } from "../utils/xdg.js";
+import { renderControlTowerPage } from "./page.js";
 import {
   BASE_SECURITY_HEADERS,
   buildHtmlCsp,
@@ -162,41 +163,6 @@ function writeHtml(
   } else {
     res.end(body);
   }
-}
-
-function renderControlTowerShellHtml(csrfToken: string, nonce: string): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="wtlane-csrf" content="${csrfToken}">
-<title>wtlane Control Tower</title>
-<style>
-  :root { color-scheme: dark; }
-  body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 2rem; background: #0f172a; color: #e2e8f0; }
-  main { max-width: 820px; margin: 0 auto; }
-  h1 { margin: 0 0 0.5rem; font-size: 1.5rem; }
-  p { color: #94a3b8; }
-  code { background: #1e293b; padding: 0.15rem 0.4rem; border-radius: 4px; color: #38bdf8; }
-</style>
-</head>
-<body>
-  <main id="app" data-wtlane-control-tower="ready">
-    <h1>wtlane Control Tower</h1>
-    <p>Local Control Tower API &amp; SSE backend is active. Endpoints: <code>/api/snapshot</code>, <code>/api/events</code>, <code>/api/gc/preview</code>.</p>
-  </main>
-  <script nonce="${nonce}">
-    (() => {
-      const meta = document.querySelector('meta[name="wtlane-csrf"]');
-      if (meta && meta.getAttribute("content")) {
-        document.documentElement.dataset.wtlaneCsrfReady = "1";
-      }
-    })();
-  </script>
-</body>
-</html>
-`;
 }
 
 function projectStatesRecord(
@@ -620,7 +586,7 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
         return;
       }
       const nonce = generateCspNonce();
-      const html = renderControlTowerShellHtml(csrfToken, nonce);
+      const html = renderControlTowerPage(csrfToken, nonce);
       writeHtml(res, 200, html, nonce, method === "HEAD");
       return;
     }

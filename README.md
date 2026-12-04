@@ -79,6 +79,9 @@ One declarative `wtlane.toml` + `wtlane exec -- pnpm dev`, and every worktree st
 6. **Built for AI Coding Agents from Day One**
    Every lifecycle command speaks consistent `--json`, and `wtlane mcp` runs a strictly read-only MCP stdio server that auto-redacts `PGPASSWORD`, secret webhook/credential URLs, libpq `password=...` strings, and API tokens—so agents read exact lane ports and URLs instead of guessing `localhost:3000`.
 
+7. **Built-in Control Tower (`wtlane ui`) & Live Terminal Monitor (`wtlane top`)**
+   Run `wtlane ui` to open a zero-dependency Swiss-minimalist Web Control Tower (`http://wtlane.localhost:1355`) with live SSE port probes, clickable `.localhost` routes, sanitized proxy traffic, read-only Doctor diagnostics, and safe lane teardown/GC—or run `wtlane top` for an instant zero-dependency terminal dashboard across all repos.
+
 ## 30-Second Quickstart
 
 ### Worktrunk + `wtlane` + `portless`
@@ -208,6 +211,8 @@ port_ref = "api"
 | `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Provision ports, state drivers, proxy routes, and isolated env                                                           |
 | `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | Tear down isolated state, unregister routes, release ports, and clean env                                                |
 | `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | Inspect workspaces, ports, state resources, proxy backend, and `.localhost` URLs                                         |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | Open the zero-dependency live terminal dashboard for active lanes, port probes, and proxy traffic                        |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | Launch or stop the built-in multi-lane Web Control Tower (`http://wtlane.localhost:1355`)                                |
 | `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emit isolated env vars (`eval "$(wtlane env)"`)                                                                          |
 | `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Run any command with isolated env injected in-memory                                                                     |
 | `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | Manage the local HTTP/WS reverse proxy (`portless` or built-in `:1355`)                                                  |

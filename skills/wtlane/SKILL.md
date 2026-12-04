@@ -120,6 +120,8 @@ the override themselves.
 | ------------------------------------ | -------------------------------------------------- | ---------------------------------------------- |
 | Create / remove isolated worktree    | —                                                  | `wtlane wt add <path> -b <br>` / `wtlane wt remove <path>` |
 | Check lane, ports & config layer     | `wtlane_status({ cwd })`                           | `wtlane status --json`                         |
+| Live terminal monitor (all repos)    | —                                                  | `wtlane top` / `wtlane top --once --json`      |
+| Open local Web Control Tower         | —                                                  | `wtlane ui` / `wtlane ui --no-open --json`     |
 | Inspect `.localhost` routes          | `wtlane_routes({ cwd })`                           | `wtlane status --json` / `wtlane proxy status` |
 | Preview redacted env & ports         | `wtlane_env({ cwd })`                              | `wtlane env --json`                            |
 | Diagnose repo & hardcoded ports      | `wtlane_doctor({ cwd })`                           | `wtlane doctor --json`                         |

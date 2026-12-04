@@ -142,7 +142,24 @@ wtlane status
 wtlane exec -- npm run dev
 ```
 
-## 6. Try the Zero-Dependency Fullstack Demo
+## 6. Observe All Lanes Live (`wtlane ui` & `wtlane top`)
+
+Monitor every active worktree lane, TCP port health probe, `.localhost` route, isolated state summary, and sanitized proxy request stream across all repositories on your machine:
+
+```sh
+# Open the built-in zero-dependency Web Control Tower (http://wtlane.localhost:1355)
+wtlane ui
+
+# Print the URL without opening a browser, or stop a standalone UI daemon
+wtlane ui --no-open
+wtlane ui --stop
+
+# Zero-dependency live terminal dashboard (interactive TTY, or single snapshot with --once)
+wtlane top
+wtlane top --repo --once
+```
+
+## 7. Try the Zero-Dependency Fullstack Demo
 
 Clone or copy [`examples/fullstack-demo/`](../examples/fullstack-demo/) into a git repository and run:
 
@@ -156,7 +173,7 @@ wtlane status
 
 Each worktree receives its own isolated Redis container (overriding `"6379:6379"` via `!override`), distinct `WEB_PORT` / `API_PORT`, matching `CORS_ORIGINS` (`{{routes.web.url}}`), and live `.localhost` routes.
 
-## 7. Teardown & Orphan Cleanup
+## 8. Teardown & Orphan Cleanup
 
 When finished with a worktree:
 
