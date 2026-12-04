@@ -1,82 +1,212 @@
-# wtlane
+<div align="center">
+
+<img src="./assets/logo.svg" alt="wtlane logo" width="108" height="108" />
+
+<h1>wtlane</h1>
+
+_`git worktree` が隔離するのはコードだけ。毎回ぶつかるポート・DB・コンテナ・Cookie は、`wtlane` が隔離する。_
+
+[![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
+![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+![0 Native Addons](https://img.shields.io/badge/native%20addons-0-06B6D4)
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | **日本語** | [한국어](./README.ko.md) | [Español](./README.es.md)
 
-並列 git worktree とコーディングエージェント向けの、宣言的ランタイムリソース・ポート・データベース・Docker Compose 隔離オーケストレーター。
+</div>
 
-ネイティブアドオン不要。純粋な Node.js 22+ 実装。**Worktrunk** および **portless** とシームレスに連携します。
+---
 
-## 30 秒クイックスタート：Worktrunk + wtlane + portless
+## なぜ `wtlane` なのか？
 
-[`Worktrunk`](https://github.com/max-sixty/worktrunk)（git worktree のライフサイクル管理）、`wtlane`（ポート・データベース・Docker Compose・環境変数の隔離）、[`portless`](https://github.com/vercel-labs/portless)（または `wtlane` 内蔵の `:1355` リバースプロキシ）を組み合わせることで、すべての並列ブランチやコーディングエージェントに独立したランタイムスタックを自動構築できます。
+複数ブランチや AI コーディングエージェントを並列で走らせるのは最高です——ローカル環境どうしが正面衝突するまでは。
+
+| `wtlane` なし                                                                                                     | `wtlane` あり                                                                                                                        |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code / Codex / Antigravity を 3 ブランチ並列で起動 → `EADDRINUSE: address already in use :::3000`。        | リポジトリ横断の決定論的ポートスロット＋TCP 空き実測。すべての worktree に衝突しない専用レンジを割り当て。                           |
+| Agent B が何気なく `migrate reset` やシードを実行 → 開発中のローカルメイン DB が跡形もなく消滅。                  | `TEMPLATE` 秒速クローン / WAL 安全な SQLite / 排他 Redis DB に加え、メイン DB への誤爆を止める **Primary-State Fuse** を内蔵。       |
+| `localhost:3000` と `localhost:3001` が Cookie を共有 → タブを切り替えるたびに両側から強制ログアウト。            | worktree ごとの独立 `*.localhost` サブドメイン（`feat-billing.localhost`、`fix-auth.localhost`）でオリジン分離＆WebSocket/HMR 対応。 |
+| 1 週間後に古い worktree を `rm -rf` → ゾンビ Postgres DB、汚れた Redis キー、孤児 Docker コンテナがマシンに蓄積。 | `wtlane gc` 一発で孤児 DB・コンテナ・ボリューム・ルートをゼロに掃除（`git worktree lock` も厳格に尊重）。                            |
+
+宣言的な `wtlane.toml` 1 枚と `wtlane exec -- pnpm dev` だけで、各 worktree が互いの車線を侵さない独立レーン（Lane）で走ります。
+
+## スタックの中での `wtlane` の立ち位置
+
+`wtlane` は git worktree 管理ツールもローカル HTTPS プロキシも作り直しません。両者の間にぽっかり空いた**ステートフルなランタイム隔離層**だけを埋めます。
+
+| ツール                                                                        | 担当領域                                       | スタックでの役割                                                              |
+| ----------------------------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------------------------------------- |
+| `git worktree` / [`Worktrunk`](https://github.com/max-sixty/worktrunk) (`wt`) | ブランチとディレクトリの管理                   | **コード隔離** — worktree の作成・切替・削除                                  |
+| [`portless`](https://github.com/vercel-labs/portless)                         | ローカル `.localhost` HTTPS                    | **ルーティング＆TLS** — 名前付きローカルホスト名とリバースプロキシ            |
+| **`wtlane`**                                                                  | **ポート・`.env`・DB・Compose・Fuse・GC・MCP** | **ステートフルなランタイム隔離層** — 並列ローカル環境を本当に衝突なしで動かす |
+
+> **114 番目の worktree 切替ツールを作るつもりはありません。** いま使っている `wt`・`portless`・コーディングエージェントが、そのまま並列で気持ちよく動くための最後のピースです。
+
+## 開発者が `wtlane` を手放せなくなる 6 つの理由
+
+1. **メイン DB 誤爆ヒューズ（Primary-State Fuse）**
+   `localhost` / `127.0.0.1` / `::1` / `0.0.0.0`、PostgreSQL の `search_path`、SQLite の相対パス／シンボリックリンク、`COMPOSE_PROJECT_NAME` を正規化して突合。linked worktree がメイン DB やメイン Compose スタックを指した瞬間にヒューズが落ちて強制停止します（明示的な `--unsafe-allow-primary-state` 指定時のみ強い警告付きで通過）。
+
+2. **既存 `docker-compose.yml` に 1 行も触らない（`!override`）**
+   リポジトリの `docker-compose.yml` は一切書き換えません。Compose v2.20+ の `!override` で `.wtlane/docker-compose.override.yml` を自動生成し、ハードコードされたホストポートを差し替え、独立したプロジェクト名と `com.wtlane.managed` ラベルを注入。`git status` はずっとクリーンなままです。
+
+3. **4 つのステートドライバー内蔵・ネイティブアドオン 0**
+   - **PostgreSQL**：`CREATE DATABASE ... WITH TEMPLATE` による秒速クローン（または schema 分離）＋ PG 13+ `DROP DATABASE ... WITH (FORCE)` による確実な破棄。
+   - **SQLite**：`VACUUM INTO` による WAL 安全なオンラインスナップショット＋worktree 外へのパス逸脱ガード。
+   - **Redis**：リポジトリ横断の排他 `db_index` リース（DB 0 はメイン用に予約）＋単一 DB のみ `FLUSHDB`（`FLUSHALL` は絶対に使わない）。
+   - **Docker Compose**：静的安全性スキャン＋`!override` ポート置換＋ラベル検証付きティアダウン。
+   - **Node.js 22+ 純 JS/TS 100%** — ネイティブアドオン完全ゼロ、`node-gyp` とはお別れ。
+
+4. **`portless` 優先、未導入でもゼロ設定で動作**
+   `mode = "auto"` で稼働中の `portless` HTTPS プロキシを自動検出してそのまま再利用。`portless` が入っていない環境では、内蔵の純 Node `:1355` HTTP/1.1 + WebSocket (HMR) リバースプロキシへシームレスにフォールバックします（アップストリームの IPv4 → IPv6 `[::1]` 自動フォールバック付き）。
+
+5. **徹底的な孤児回収 `wtlane gc` ＆ 一発診断 `wtlane doctor --fix`**
+   worktree ディレクトリを `rm -rf` で消してしまっても、`wtlane gc` が残ったゾンビ DB・コンテナ・ボリューム・プロキシルートを残さず回収します（`git worktree lock` で保護された環境には手を出しません）。`wtlane doctor --fix` で `.gitignore` 保護、ハードコードポート、Compose の落とし穴、デュアルスタック loopback までまとめて点検できます。
+
+6. **AI コーディングエージェント前提の設計**
+   全コマンドで一貫した `--json` 出力に対応。さらに副作用ゼロ・完全読み取り専用の `wtlane mcp` サーバーを内蔵し、`PGPASSWORD`・認証情報/Secret Webhook URL・libpq `password=...`・API トークンを自動マスク。エージェントが `localhost:3000` を当てずっぽうで叩くことはもうありません。
+
+## 30 秒クイックスタート
+
+### Worktrunk + `wtlane` + `portless`
 
 ```sh
-# 1. wtlane をインストール（任意で portless もインストール）
+# 1. wtlane をインストール（HTTPS が欲しければ npm i -g portless。未導入でも内蔵 :1355 が自動で起動）
 npm i -g wtlane
-# 任意: npm i -g portless（wtlane が portless を自動検出し、未導入時は内蔵 :1355 プロキシへフォールバック）
 
-# 2. wtlane.toml を生成し、Worktrunk hooks を出力
+# 2. wtlane.toml を生成し、Worktrunk 用フックを出力
 wtlane init --with-wt
 
-# 3. リポジトリの .config/wt.toml にフックを追加:
+# 3. 以下の 2 行をリポジトリの .config/wt.toml に追加:
 #    [hooks]
 #    post-create = "wtlane up"
 #    pre-remove  = "wtlane down"
 
-# 4. ローカルツールチェーンを診断し、生成ファイルを自動で .gitignore に追加
+# 4. ローカル環境を診断し、生成ファイルを .gitignore に自動保護
 wtlane doctor --fix
 
-# 5. 並列 worktree を作成 — 各ブランチに隔離ポート・DB/Compose 状態・.localhost URL を自動付与
+# 5. 並列 worktree を作成 — ポート・状態・環境変数・.localhost URL が即座に準備完了
 wt switch --create feat/billing
-wtlane status
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-Worktrunk を使っていない場合でも、標準の `git worktree add` で同じように動作します。
+### 標準の `git worktree` でもそのまま
 
 ```sh
-git worktree add ../my-app-feat feat/billing
-cd ../my-app-feat
+git worktree add ../my-app-billing -b feat/billing
+cd ../my-app-billing
 wtlane up
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-依存ゼロでそのまま動かせる [`examples/fullstack-demo/`](./examples/fullstack-demo/)（英語）と [クイックスタートガイド](./docs/quickstart.md)（英語）もご覧ください。
+依存ゼロですぐ試したい方は [`examples/fullstack-demo/`](./examples/fullstack-demo/) をどうぞ。
 
-## 主な機能
+## レーンの仕組み（アーキテクチャ）
 
-- **宣言的コントラクト（`wtlane.toml`）**：厳格に検証される `version = 1` TOML スキーマで、プロジェクトメタデータ、決定論的ポートプール／スロット、`.env` 出力ルール、ステートドライバー、プロキシモード、HTTP/WS ルートを定義できます。詳細は [設定リファレンス](./docs/configuration.md)（英語）を参照してください。
-- **リポジトリ横断の決定論的ポートスロット**：`registry.lock` の排他制御のもとで各 worktree を衝突しないスロットへ割り当て、`127.0.0.1` 上の TCP ポート空き状況を実測確認することで、`wtlane up` を繰り返し実行してもポート番号がぶれません。
-- **ネイティブアドオン不要のステートドライバー**：
-  - **PostgreSQL（`pg`、純 JS）**：worktree ごとの独立データベース（`template` 戦略）または独立スキーマ（`schema` 戦略、URL エンコード済み `options=-csearch_path%3D<schema>` を付与）に対応。テンプレート使用中エラー（`55006`）の安全なハンドリング、PG >= 13 での `DROP DATABASE ... WITH (FORCE)`（PG < 13 では 3 段階フォールバック）、二重の削除ガードレールを備えています。
-  - **SQLite（`node:sqlite` + `sqlite3` CLI フォールバック）**：WAL 対応のオンラインバックアップ（`VACUUM INTO` -> `.backup` -> 非空の `-wal` を拒否する安全な静的フォールバック）、厳格な worktree パス境界検証、`-wal`/`-shm` サイドカーファイルのクリーンアップを行います。
-  - **Redis（純 JS RESP2 TCP/TLS）**：リポジトリ横断の排他的な論理 DB リース（`db_range`、デフォルト `[1, 15]`、DB 0 はプライマリ用に予約）を行い、終了時は厳格に `SELECT <db>` + `FLUSHDB` のみを実行します（`FLUSHALL` は一切使用しません）。
-  - **Docker Compose（`yaml`、Compose v2.20+ `!override`）**：静的安全性スキャナー（`container_name` エラー、未管理ホストポートの警告、外部／固定ボリュームポリシー検証）、`!override` を用いた非破壊な `.wtlane/docker-compose.override.yml` 自動生成、`com.wtlane.managed` ラベルの強制付与、`rm -rf` 後でも機能する三重の破棄ガードレールを備えています。
-- **ローカルリバースプロキシ（`portless` + 内蔵 `:1355` プロキシ）**：
-  - `auto` モードでは `portless`（`node_modules/.bin` および `PATH`）を自動検出し、すでに稼働中の `portless` プロキシを再利用（`https`/`443` または `http`/`1355` を維持）します。見つからない場合は `127.0.0.1:1355` にバインドし `0600` パーミッションの Unix ドメインソケット制御プレーンを持つ、純 Node 製 HTTP/1.1 + WebSocket/HMR デーモンへシームレスにフォールバックします。
-- **プライマリ DB & Compose 安全ヒューズ**：リンクされた worktree がプライマリ worktree の PostgreSQL・Redis・SQLite・Docker Compose プロジェクトを参照している場合、環境ファイル書き込みやコマンド実行を拒否します（明示的に許可する場合は `--unsafe-allow-primary-state` を指定）。
-- **環境診断（`wtlane doctor`）**：Git の `.gitignore` 保護と孤立レコード（安全かつアトミックな `--fix` 対応）、Docker Compose 静的隔離チェック、`package.json`/`Makefile`/`pyproject.toml` 内のハードコードポート検出、ドライバー接続性・権限チェック、プロキシ／`portless` 準備状態、`.localhost` DNS と IPv4/IPv6 ループバックバインドの 6 カテゴリを診断します。
-- **グローバル孤立リソース GC（`wtlane gc`）**：`rm -rf` などで直接削除された worktree に取り残された PostgreSQL・SQLite・Redis・Docker Compose スタック・portless エイリアス・内蔵プロキシルートをまとめて回収します。
-- **読み取り専用 MCP サーバー（`wtlane mcp`）**：Node 22 ネイティブの JSON-RPC 2.0 stdio サーバー。副作用ゼロで厳格なシークレット／URI マスキングを備え、Claude Code・Codex・Antigravity 向けに設計されています。
+```text
+  Worktree A (feat/billing)             Worktree B (fix/auth)
+  slot 0 · ports 40000..40009           slot 1 · ports 40010..40019
+               \                                     /
+                v                                   v
+  +---------------------------------------------------------------+
+  |                            wtlane                             |
+  |   ポートプール   |   レイヤー .env   |   Primary-State Fuse    |
+  +---------------------------------------------------------------+
+          |                                               |
+          v                                               v
+  +---------------------------+       +-------------------------------+
+  |  隔離ステートドライバー    |       |  ローカルプロキシ (auto)       |
+  |  - Postgres (TEMPLATE)    |       |  portless HTTPS を優先再利用   |
+  |  - SQLite (WAL バックアップ)|       |    または内蔵 :1355 (HTTP/WS) |
+  |  - Redis (db_index リース) |       +-------------------------------+
+  |  - Compose (!override)    |                       |
+  +---------------------------+                       v
+                                        feat-billing.localhost
+                                        fix-auth.localhost
+```
 
-## CLI クイックリファレンス
+## 宣言的 `wtlane.toml` の例
 
-| コマンド                                                                                                                 | 説明                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `wtlane init [--with-wt] [--force] [--json]`                                                                             | プロジェクトをスキャンし `wtlane.toml` を生成（任意で Worktrunk hooks を出力）  |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | ポート確保、ステートドライバー構築、プロキシルート登録、隔離環境変数の生成      |
-| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | 隔離状態の破棄、ルート解除、ポート解放、環境変数ファイルの削除                  |
-| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | ワークスペース、ポート、ステートリソース、プロキシ構成、`.localhost` URL を表示 |
-| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--json]`                                        | 隔離環境変数を出力（`eval "$(wtlane env)"` に対応）                             |
-| `wtlane exec [--worktree <path>] [--no-auto-up] -- <cmd...>`                                                             | 隔離環境変数をメモリ上に注入して任意のコマンドを実行                            |
-| `wtlane proxy start\|stop\|status\|logs`                                                                                 | ローカル HTTP/WS リバースプロキシ（`portless` または内蔵 `:1355`）を管理        |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | 削除済み git worktree に残された孤立リソースとルートをクリーンアップ            |
-| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | `.gitignore`、Compose、スクリプト、ドライバー、プロキシ、ループバック状態を診断 |
-| `wtlane mcp [--worktree <path>]`                                                                                         | 読み取り専用 JSON-RPC 2.0 MCP stdio サーバーを起動                              |
+全フィールドが `version = 1` スキーマで厳格に検証されます（[設定リファレンス](./docs/configuration.md)）：
+
+```toml
+version = 1
+
+[project]
+name = "acme-app"
+
+[ports]
+pool = [40000, 59999]
+slot_size = 10
+
+[ports.services]
+web = 0
+api = 1
+redis = 2
+
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+protect_main_db = true
+
+[env.vars]
+PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+API_URL = "{{routes.api.url}}"
+CORS_ORIGINS = "{{routes.web.url}}"
+
+[state.db]
+driver = "postgres"
+strategy = "template"
+prefix = "wtlane_acme_"
+template = "acme_template"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_acme_"
+
+[[state.infra.services.redis.ports]]
+container = 6379
+port_ref = "redis"
+
+[proxy]
+mode = "auto"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"
+```
+
+## CLI チートシート
+
+| コマンド                                                                                                                 | 説明                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `wtlane init [--with-wt] [--force] [--json]`                                                                             | リポジトリを解析して `wtlane.toml` を生成（Worktrunk フック出力も可）                   |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | ポート割当、ステートドライバー起動、ルート登録、隔離 `.env` 出力                        |
+| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | 隔離状態の破棄、ルート解除、ポート解放、生成 env のクリーンアップ                       |
+| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | ワークスペース、ポート、状態リソース、プロキシ種別、`.localhost` URL を表示             |
+| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 隔離環境変数を出力（`eval "$(wtlane env)"`）                                            |
+| `wtlane exec [--worktree <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 隔離環境変数をメモリ注入して任意のコマンドを実行                                        |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`              | ローカル HTTP/WS リバースプロキシ（`portless` または内蔵 `:1355`）を管理                |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | 削除済み worktree が残した孤児 DB・Compose スタック・ポート・ルートを回収               |
+| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | `.gitignore`・Compose 安全性・ハードコードポート・ドライバー・プロキシ・loopback を診断 |
+| `wtlane mcp [--worktree <path>]`                                                                                         | 完全読み取り専用の JSON-RPC 2.0 MCP stdio サーバーを起動                                |
 
 ## MCP 連携（Claude Code / Codex / Antigravity）
 
-`wtlane mcp` は stdio 上で厳格に読み取り専用の MCP サーバーを起動し、4 つのツール（`wtlane_status`、`wtlane_env`、`wtlane_routes`、`wtlane_doctor`）を公開します。機密キー（`API_KEY`、`DB_PASSWORD` など）、API トークン（`sk-`、`ghp_`、`xoxb-`、`Basic`、PEM）、認証情報を含む URI（`scheme://***:***@host/...`）は自動的にマスクされます。
+`wtlane mcp` はファイル書き込み・デーモン起動・レジストリ変更を一切行わない**完全読み取り専用**の 4 ツールを公開します：
+
+- `wtlane_status` — 稼働中ワークスペース、割当ポート、マスク済み状態メタデータ、健全性を取得
+- `wtlane_env` — 隔離環境変数をプレビュー（`PGPASSWORD`・機密 Webhook/認証付き URL・libpq パスワード・API トークンを自動マスク）
+- `wtlane_routes` — 有効な `.localhost` URL と稼働中リバースプロキシのバックエンド一覧
+- `wtlane_doctor` — 6 カテゴリの読み取り専用環境診断を実行
 
 **Claude Code**（`.mcp.json` または `~/.claude.json`）：
 
@@ -112,18 +242,16 @@ args = ["mcp"]
 }
 ```
 
-Worktrunk、`portless`、Docker Compose、MCP の詳細な連携レシピは [インテグレーションガイド](./docs/integrations.md)（英語）を参照してください。
-
-## ドキュメント
+## ドキュメント＆サンプル
 
 - [クイックスタートガイド](./docs/quickstart.md)（英語）
 - [設定リファレンス（`wtlane.toml` v1）](./docs/configuration.md)（英語）
-- [インテグレーション（Worktrunk・portless・Docker Compose・MCP）](./docs/integrations.md)（英語）
-- [フルスタックデモ（`examples/fullstack-demo/`）](./examples/fullstack-demo/README.md)（英語）
+- [連携ガイド（Worktrunk / `portless` / Docker Compose / MCP）](./docs/integrations.md)（英語）
+- [フルスタックデモ（`examples/fullstack-demo/`）](./examples/fullstack-demo/)（英語）
 
 ## ローカル開発
 
-動作要件：**Node.js 22.12+** および **pnpm**。
+**Node.js 22.12+** と **pnpm** が必要です：
 
 ```sh
 pnpm install
@@ -131,8 +259,6 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
-./dist/cli.js --version
-./dist/cli.js --help
 ```
 
 ## ライセンス
