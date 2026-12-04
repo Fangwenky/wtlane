@@ -9,6 +9,7 @@ import {
   realpath,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import os from "node:os";
@@ -659,5 +660,254 @@ describe("wtlane setup (isolated sandbox)", () => {
         .filter((a: { detected: boolean }) => a.detected)
         .map((a: { id: string }) => a.id),
     ).toEqual(["antigravity"]);
+  });
+
+  it("refuses to delete arbitrary external paths when setup-manifest.json is tampered", async () => {
+    const sb = await createSandbox();
+    await mkdir(path.join(sb.homeDir, ".cursor"), { recursive: true });
+    const { runner } = createFakeCliRunner();
+
+    // Install cursor skill in copy mode
+    const installRes = await runSetup({
+      homeDir: sb.homeDir,
+      stateDir: sb.stateDir,
+      env: sb.env,
+      cliRunner: runner,
+      symlinkFn: async () => {
+        const err = new Error("Operation not permitted") as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      },
+    });
+    expect(
+      installRes.actions.find((a) => a.agent === "cursor" && a.component === "skill")?.method,
+    ).toBe("copy");
+
+    // Create an external directory completely outside the sandbox HOME
+    const externalDir = await realpath(
+      await mkdtemp(path.join(os.tmpdir(), "wtlane-setup-external-")),
+    );
+    tempDirs.push(externalDir);
+    const sentinelFile = path.join(externalDir, "precious.txt");
+    await writeFile(sentinelFile, "do-not-delete\n", "utf8");
+
+    // Tamper setup-manifest.json so cursor's copy skill path (and canonical dir) point to externalDir
+    const manifestPath = resolveSetupManifestPath({ stateDir: sb.stateDir });
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    manifest.agents.cursor.skill.path = externalDir;
+    manifest.canonicalSkill.dir = externalDir;
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+
+    const uninstallRes = await runSetupUninstall({
+      homeDir: sb.homeDir,
+      stateDir: sb.stateDir,
+      env: sb.env,
+      cliRunner: runner,
+    });
+
+    const cursorSkillAction = uninstallRes.actions.find(
+      (a) => a.agent === "cursor" && a.component === "skill",
+    );
+    expect(cursorSkillAction?.status).toBe("skipped");
+    expect(uninstallRes.warnings.some((w) => /security warning/i.test(w))).toBe(true);
+
+    // External directory and its file MUST remain 100% intact
+    expect(await exists(externalDir)).toBe(true);
+    expect(await readFile(sentinelFile, "utf8")).toBe("do-not-delete\n");
+  });
+
+  it("refuses recursive deletion when canonicalSkillDir or copy-mode agent skill dir is swapped with a symlink before uninstall", async () => {
+    // Sub-case A: canonicalSkillDir (~/.agents/skills/wtlane) swapped with symlink to external dir
+    const sbCanonical = await createSandbox();
+    await mkdir(path.join(sbCanonical.homeDir, ".claude"), { recursive: true });
+    const { runner: runnerA } = createFakeCliRunner();
+
+    await runSetup({
+      homeDir: sbCanonical.homeDir,
+      stateDir: sbCanonical.stateDir,
+      env: sbCanonical.env,
+      cliRunner: runnerA,
+    });
+
+    const externalCanonicalTarget = await realpath(
+      await mkdtemp(path.join(os.tmpdir(), "wtlane-setup-ext-canonical-")),
+    );
+    tempDirs.push(externalCanonicalTarget);
+    const canonicalSentinel = path.join(externalCanonicalTarget, "keep-me.txt");
+    await writeFile(canonicalSentinel, "canonical-external-intact\n", "utf8");
+
+    const canonicalDir = path.join(sbCanonical.homeDir, ".agents", "skills", "wtlane");
+    await rm(canonicalDir, { recursive: true, force: true });
+    await symlink(externalCanonicalTarget, canonicalDir, "dir");
+
+    const uninstallCanonical = await runSetupUninstall({
+      homeDir: sbCanonical.homeDir,
+      stateDir: sbCanonical.stateDir,
+      env: sbCanonical.env,
+      cliRunner: runnerA,
+    });
+
+    const canonicalAction = uninstallCanonical.actions.find(
+      (a) => a.agent === "canonical" && a.component === "skill",
+    );
+    expect(canonicalAction?.status).toBe("skipped");
+    expect(uninstallCanonical.warnings.some((w) => /security warning|symbolic link/i.test(w))).toBe(
+      true,
+    );
+    expect(await exists(externalCanonicalTarget)).toBe(true);
+    expect(await readFile(canonicalSentinel, "utf8")).toBe("canonical-external-intact\n");
+
+    // Sub-case B: copy-mode agent skill target (~/.cursor/skills/wtlane) swapped with symlink to external dir
+    const sbCopy = await createSandbox();
+    await mkdir(path.join(sbCopy.homeDir, ".cursor"), { recursive: true });
+    const { runner: runnerB } = createFakeCliRunner();
+
+    await runSetup({
+      homeDir: sbCopy.homeDir,
+      stateDir: sbCopy.stateDir,
+      env: sbCopy.env,
+      cliRunner: runnerB,
+      symlinkFn: async () => {
+        const err = new Error("Operation not permitted") as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      },
+    });
+
+    const externalCopyTarget = await realpath(
+      await mkdtemp(path.join(os.tmpdir(), "wtlane-setup-ext-copy-")),
+    );
+    tempDirs.push(externalCopyTarget);
+    const copySentinel = path.join(externalCopyTarget, "important.txt");
+    await writeFile(copySentinel, "copy-external-intact\n", "utf8");
+
+    const cursorSkillDir = path.join(sbCopy.homeDir, ".cursor", "skills", "wtlane");
+    await rm(cursorSkillDir, { recursive: true, force: true });
+    await symlink(externalCopyTarget, cursorSkillDir, "dir");
+
+    const uninstallCopy = await runSetupUninstall({
+      homeDir: sbCopy.homeDir,
+      stateDir: sbCopy.stateDir,
+      env: sbCopy.env,
+      cliRunner: runnerB,
+    });
+
+    const copyAction = uninstallCopy.actions.find(
+      (a) => a.agent === "cursor" && a.component === "skill",
+    );
+    expect(copyAction?.status).toBe("skipped");
+    expect(uninstallCopy.warnings.some((w) => /security warning|symbolic link/i.test(w))).toBe(
+      true,
+    );
+    expect(await exists(externalCopyTarget)).toBe(true);
+    expect(await readFile(copySentinel, "utf8")).toBe("copy-external-intact\n");
+
+    // Sub-case C: parent directory (~/.agents/skills) swapped with symlink to external parent dir
+    const sbParent = await createSandbox();
+    await mkdir(path.join(sbParent.homeDir, ".claude"), { recursive: true });
+    const { runner: runnerC } = createFakeCliRunner();
+
+    await runSetup({
+      homeDir: sbParent.homeDir,
+      stateDir: sbParent.stateDir,
+      env: sbParent.env,
+      cliRunner: runnerC,
+    });
+
+    const externalParentDir = await realpath(
+      await mkdtemp(path.join(os.tmpdir(), "wtlane-setup-ext-parent-")),
+    );
+    tempDirs.push(externalParentDir);
+    await mkdir(path.join(externalParentDir, "wtlane"), { recursive: true });
+    const parentSentinel = path.join(externalParentDir, "wtlane", "secret.txt");
+    await writeFile(parentSentinel, "parent-external-intact\n", "utf8");
+
+    const agentsSkillsDir = path.join(sbParent.homeDir, ".agents", "skills");
+    await rm(agentsSkillsDir, { recursive: true, force: true });
+    await symlink(externalParentDir, agentsSkillsDir, "dir");
+
+    const uninstallParent = await runSetupUninstall({
+      homeDir: sbParent.homeDir,
+      stateDir: sbParent.stateDir,
+      env: sbParent.env,
+      cliRunner: runnerC,
+    });
+
+    const parentCanonicalAction = uninstallParent.actions.find(
+      (a) => a.agent === "canonical" && a.component === "skill",
+    );
+    expect(parentCanonicalAction?.status).toBe("skipped");
+    expect(uninstallParent.warnings.some((w) => /security warning|symbolic link/i.test(w))).toBe(
+      true,
+    );
+    expect(await readFile(parentSentinel, "utf8")).toBe("parent-external-intact\n");
+  });
+
+  it("protects unmanaged user-authored skill directories and rejects symlinked ~/.agents/skills during setup", async () => {
+    // Sub-case A: Pre-existing hand-written ~/.claude/skills/wtlane/SKILL.md not tracked in manifest
+    const sbUser = await createSandbox();
+    const userSkillDir = path.join(sbUser.homeDir, ".claude", "skills", "wtlane");
+    await mkdir(userSkillDir, { recursive: true });
+    const userSkillContent = "# Hand-written custom wtlane skill\nDo not overwrite me!\n";
+    const userSkillFile = path.join(userSkillDir, "SKILL.md");
+    await writeFile(userSkillFile, userSkillContent, "utf8");
+    const { runner: runnerA } = createFakeCliRunner();
+
+    const userRes = await runSetup({
+      homeDir: sbUser.homeDir,
+      stateDir: sbUser.stateDir,
+      env: sbUser.env,
+      cliRunner: runnerA,
+    });
+
+    const claudeSkillAction = userRes.actions.find(
+      (a) => a.agent === "claude" && a.component === "skill",
+    );
+    expect(claudeSkillAction?.status).toBe("skipped");
+    expect(claudeSkillAction?.message).toMatch(/not managed by wtlane|preserving user content/i);
+
+    // User-authored directory and SKILL.md MUST remain 100% untouched and NOT be a symlink
+    expect((await lstat(userSkillDir)).isSymbolicLink()).toBe(false);
+    expect(await readFile(userSkillFile, "utf8")).toBe(userSkillContent);
+
+    // Must NOT be recorded as wtlane-managed in setup-manifest.json
+    const manifest = JSON.parse(
+      await readFile(resolveSetupManifestPath({ stateDir: sbUser.stateDir }), "utf8"),
+    );
+    expect(manifest.agents.claude?.skill).toBeUndefined();
+
+    // Sub-case B: ~/.agents/skills pre-replaced with symlink pointing to an external directory
+    const sbSymlink = await createSandbox();
+    await mkdir(path.join(sbSymlink.homeDir, ".claude"), { recursive: true });
+    await mkdir(path.join(sbSymlink.homeDir, ".agents"), { recursive: true });
+
+    const externalTarget = await realpath(
+      await mkdtemp(path.join(os.tmpdir(), "wtlane-setup-ext-write-")),
+    );
+    tempDirs.push(externalTarget);
+    await symlink(externalTarget, path.join(sbSymlink.homeDir, ".agents", "skills"), "dir");
+
+    const { runner: runnerB } = createFakeCliRunner();
+    const symlinkRes = await runSetup({
+      homeDir: sbSymlink.homeDir,
+      stateDir: sbSymlink.stateDir,
+      env: sbSymlink.env,
+      cliRunner: runnerB,
+    });
+
+    const canonicalAction = symlinkRes.actions.find(
+      (a) => a.agent === "canonical" && a.component === "skill",
+    );
+    expect(canonicalAction?.status).toBe("skipped");
+    expect(symlinkRes.warnings.some((w) => /security warning|symbolic link/i.test(w))).toBe(true);
+
+    // Agent skill must also be skipped rather than symlinking into an unsafe canonical path
+    const claudeSkipped = symlinkRes.actions.find(
+      (a) => a.agent === "claude" && a.component === "skill",
+    );
+    expect(claudeSkipped?.status).toBe("skipped");
+
+    // External directory MUST have ZERO writes
+    expect(await readdir(externalTarget)).toEqual([]);
   });
 });

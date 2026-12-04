@@ -177,12 +177,12 @@ Each `[state.<name>]` block selects a `driver`:
 
 ### `driver = "sqlite"`
 
-| Field               | Default  | Description                                                                                                                              |
-| ------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `strategy` / `mode` | `"copy"` | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.                                                                  |
-| `source`            | —        | Relative path to source DB inside primary worktree (required for `"copy"`).                                                              |
-| `target`            | Required | Relative target DB path (placed inside worktree in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<id>/` in `sidecar`/`zero-config` mode). |
-| `url_env`           | —        | Optional env var name auto-bound to `file:<targetPath>`.                                                                                 |
+| Field               | Default                                                                                                                         | Description                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `strategy` / `mode` | `"copy"`                                                                                                                        | `"copy"` (WAL-safe online snapshot from primary `source`) or `"empty"`.                                                                  |
+| `source`            | —                                                                                                                               | Relative path to source DB inside primary worktree (required for `"copy"`).                                                              |
+| `target`            | Required in `repo` mode; optional in `sidecar`/`zero-config` (`state-dir`) mode (`<workspaceArtifactDir>/sqlite/<name>.sqlite`) | Relative target DB path (placed inside worktree in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<id>/` in `sidecar`/`zero-config` mode). |
+| `url_env`           | —                                                                                                                               | Optional env var name auto-bound to `file:<targetPath>`.                                                                                 |
 
 ### `driver = "redis"`
 
