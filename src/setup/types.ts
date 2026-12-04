@@ -44,6 +44,7 @@ export interface SetupOptions {
   readonly skillsOnly?: boolean;
   readonly mcpOnly?: boolean;
   readonly withHooks?: boolean;
+  readonly noHooks?: boolean;
   readonly dryRun?: boolean;
   readonly status?: boolean;
   readonly uninstall?: boolean;
@@ -123,6 +124,7 @@ export interface SetupRunResult {
   readonly actions: readonly SetupActionItem[];
   readonly backups: readonly string[];
   readonly warnings: readonly string[];
+  readonly restartHint?: string;
 }
 
 export interface AgentStatusEntry {

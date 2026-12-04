@@ -27,7 +27,7 @@ _AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并�
 正在用 Claude Code、Codex、Cursor、Gemini CLI、Antigravity、OpenCode 或 Windsurf？点右上角复制下面这句发给 Agent，一次完成本机全局接入：
 
 ```text
-请先阅读 https://github.com/Fangwenky/wtlane 中的 docs/quickstart.md 和 docs/integrations.md，全局安装 wtlane，然后运行 `wtlane setup` 一次性为本机已探测到的所有 AI Coding Agent 注册全局 wtlane Skill 和多仓库 MCP Server（不覆盖现有配置），再运行 `wtlane setup --status` 验证接入状态，并总结后续本机所有新老 Git 仓库开 worktree 如何零配置、零仓库污染自动生效，以及需要隔离 Postgres/Redis/Docker Compose 时如何按需运行 `wtlane init --global`。
+请直接运行 `npm i -g wtlane` 全局安装 wtlane（需 Node >= 22.12，如需参考可查阅 https://github.com/Fangwenky/wtlane），然后执行一次 `wtlane setup` 为本机已探测到的所有 AI Coding Agent 自动接入全局 Skill、多仓库 MCP Server 与非阻断 `advise` Hooks（不覆盖现有配置；若偏好不装 Hooks 可加 `--no-hooks`），再用 `wtlane setup --status` 验证状态，并明确提醒我新开会话或重启 Agent/编辑器使配置生效，同时简述之后本机所有新老 Git 仓库开 worktree 如何零配置、零仓库污染自动生效，以及需要隔离 Postgres/Redis/Docker Compose 时何时运行 `wtlane init --global`。
 ```
 
 ## 为什么需要 `wtlane`？
@@ -199,22 +199,22 @@ port_ref = "api"
 
 ## CLI 速查表
 
-| 命令                                                                                                                                       | 说明                                                                         |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--with-hooks] [--dry-run] [--status] [--uninstall] [--json]`                 | 探测本机已安装 Coding Agent，一键配置全局 Skill、多仓库 MCP 与可选轻量 Hooks |
-| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | 生成 `wtlane.toml`（或 `--global` 零污染旁路配置）并可选输出 Worktrunk 钩子  |
-| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 查看当前生效的合并配置、配置来源层与产物存储模式                             |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | 创建或移除 git worktree 并自动串联 `wtlane up` / `wtlane down`               |
-| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 分配端口、拉起隔离状态驱动、注册路由并输出环境变量                           |
-| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 销毁隔离状态、注销路由、释放端口并清理环境文件                               |
-| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 查看活跃工作区、端口、状态资源、代理后端和 `.localhost` 域名                 |
-| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 导出隔离环境变量（`eval "$(wtlane env)"`）                                   |
-| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 在内存中注入隔离环境变量并执行任意命令                                       |
-| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 管理本地 HTTP/WS 反向代理（`portless` 或内置 `:1355`）                       |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 回收已删除 worktree 遗留的僵尸库、Compose 栈、端口与路由                     |
-| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | 体检 `.gitignore`、Compose 安全、硬编码端口、驱动、代理与双栈回环            |
-| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | 启动全局多仓库 JSON-RPC 2.0 MCP stdio 服务（可选 `--allow-up` 暴露 ensure）  |
-| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | 运行面向 Claude Code 与 Cursor 的轻量确定性 Hooks（默认 `advise`）           |
+| 命令                                                                                                                                       | 说明                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--no-hooks] [--dry-run] [--status] [--uninstall] [--json]`                   | 探测本机已安装 Coding Agent，一键配置全局 Skill、多仓库 MCP 与默认非阻断 `advise` Hooks（可用 `--no-hooks` 跳过） |
+| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | 生成 `wtlane.toml`（或 `--global` 零污染旁路配置）并可选输出 Worktrunk 钩子                                       |
+| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 查看当前生效的合并配置、配置来源层与产物存储模式                                                                  |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | 创建或移除 git worktree 并自动串联 `wtlane up` / `wtlane down`                                                    |
+| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 分配端口、拉起隔离状态驱动、注册路由并输出环境变量                                                                |
+| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 销毁隔离状态、注销路由、释放端口并清理环境文件                                                                    |
+| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 查看活跃工作区、端口、状态资源、代理后端和 `.localhost` 域名                                                      |
+| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 导出隔离环境变量（`eval "$(wtlane env)"`）                                                                        |
+| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 在内存中注入隔离环境变量并执行任意命令                                                                            |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 管理本地 HTTP/WS 反向代理（`portless` 或内置 `:1355`）                                                            |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 回收已删除 worktree 遗留的僵尸库、Compose 栈、端口与路由                                                          |
+| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | 体检 `.gitignore`、Compose 安全、硬编码端口、驱动、代理与双栈回环                                                 |
+| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | 启动全局多仓库 JSON-RPC 2.0 MCP stdio 服务（可选 `--allow-up` 暴露 ensure）                                       |
+| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | 运行面向 Claude Code 与 Cursor 的轻量确定性 Hooks（默认 `advise`）                                                |
 
 ## MCP 接入（Claude Code / Codex / Antigravity）
 

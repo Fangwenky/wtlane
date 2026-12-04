@@ -106,7 +106,7 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   {
     name: "setup",
     description:
-      "Detect installed AI coding agents and configure global wtlane Skill, MCP, and optional hooks",
+      "Detect installed AI coding agents and configure global wtlane Skill, MCP, and non-blocking advise hooks",
   },
   {
     name: "hook",
@@ -1273,8 +1273,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("--skills-only", "Install or remove only the global wtlane Skill")
     .option("--mcp-only", "Install or remove only the global wtlane MCP Server")
     .option(
+      "--no-hooks",
+      "Skip installing lightweight non-blocking (advise) hooks for Claude Code and Cursor",
+    )
+    .option(
       "--with-hooks",
-      "Opt-in: also install lightweight non-blocking (advise) hooks for Claude Code and Cursor",
+      "Install lightweight non-blocking (advise) hooks (enabled by default; kept for backward compatibility)",
     )
     .option("--dry-run", "Preview planned setup or uninstall actions without modifying any files")
     .option("--status", "Inspect detected agents, Skill/MCP/Hook status, and PATH reachability")
@@ -1285,6 +1289,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         agents?: string;
         skillsOnly?: boolean;
         mcpOnly?: boolean;
+        hooks?: boolean;
         withHooks?: boolean;
         dryRun?: boolean;
         status?: boolean;
@@ -1298,6 +1303,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             skillsOnly: Boolean(cmdOpts.skillsOnly),
             mcpOnly: Boolean(cmdOpts.mcpOnly),
             withHooks: Boolean(cmdOpts.withHooks),
+            noHooks: cmdOpts.hooks === false,
             dryRun: Boolean(cmdOpts.dryRun),
             status: Boolean(cmdOpts.status),
             uninstall: Boolean(cmdOpts.uninstall),
@@ -1373,6 +1379,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 detected_agents: result.detectedAgents,
                 actions: result.actions,
                 backups: result.backups,
+                ...(result.restartHint
+                  ? { restart_required: true, next_step: result.restartHint }
+                  : {}),
               },
               result.warnings,
             );
@@ -1399,6 +1408,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 if (action.manualSnippet) {
                   writeStdout(`      manual snippet:\n${action.manualSnippet}\n`);
                 }
+              }
+              if (result.restartHint) {
+                writeStdout(`\n${result.restartHint}\n`);
               }
             }
           }

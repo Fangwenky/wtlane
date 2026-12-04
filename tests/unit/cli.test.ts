@@ -123,6 +123,7 @@ describe("wtlane CLI skeleton", () => {
     expect(mcpHelpRes.stdout).toContain("--allow-up");
     const setupHelpRes = await runCliBinary(cliBundlePath, ["setup", "--help"]);
     expect(setupHelpRes.code).toBe(0);
+    expect(setupHelpRes.stdout).toContain("--no-hooks");
     expect(setupHelpRes.stdout).toContain("--with-hooks");
     expect(setupHelpRes.stdout).toContain("--uninstall");
     for (const hookSub of ["claude-session-start", "claude-pre-tool", "cursor-before-shell"]) {

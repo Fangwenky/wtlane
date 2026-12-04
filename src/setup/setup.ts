@@ -105,6 +105,12 @@ export function validateSetupOptions(options: SetupOptions): readonly AgentId[] 
   if (options.status && options.uninstall) {
     throw new CliError("INVALID_ARGUMENT", "Cannot combine --status and --uninstall.");
   }
+  if (options.withHooks && options.noHooks) {
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      "Cannot combine --with-hooks and --no-hooks. Non-blocking (advise) hooks are enabled by default; pass --no-hooks to skip installing hooks.",
+    );
+  }
   return parseAgentFilter(options.agents);
 }
 
@@ -590,6 +596,32 @@ function isCliAlreadyExistsError(output: string): boolean {
 const CURSOR_CLAUDE_DOUBLE_TRIGGER_WARNING =
   "Warning: Both Claude Code and Cursor hooks are installed. Cursor's third-party Claude Code hook import may cause wtlane hooks to fire twice; disable third-party hook import in Cursor settings if you see duplicate hook prompts.";
 
+function buildSetupRestartHint(components: {
+  readonly skills: boolean;
+  readonly mcp: boolean;
+  readonly hooks: boolean;
+}): string {
+  const parts: string[] = [];
+  if (components.skills) {
+    parts.push("Skill");
+  }
+  if (components.mcp) {
+    parts.push("MCP server");
+  }
+  if (components.hooks) {
+    parts.push("Hooks");
+  }
+  const summary =
+    parts.length === 0
+      ? "configuration"
+      : parts.length === 1
+        ? parts[0]
+        : parts.length === 2
+          ? `${parts[0]} and ${parts[1]}`
+          : `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
+  return `Next step: start a new agent session or restart your editor/CLI to load the latest global wtlane ${summary}.`;
+}
+
 export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResult> {
   const agentFilter = validateSetupOptions(options);
   if (options.uninstall) {
@@ -665,7 +697,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
 
   const installSkills = !options.mcpOnly;
   const installMcp = !options.skillsOnly;
-  const installHooks = Boolean(options.withHooks);
+  const installHooks =
+    !options.noHooks && (Boolean(options.withHooks) || (!options.skillsOnly && !options.mcpOnly));
   const nowIso = new Date().toISOString();
 
   let bundledContent = "";
@@ -895,7 +928,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
       }
     }
 
-    // 2c. Optional Hooks (ONLY when --with-hooks is explicitly passed)
+    // 2c. Lightweight non-blocking (advise) Hooks (enabled by default unless --no-hooks, --skills-only, or --mcp-only)
     if (installHooks && spec.hooksPath) {
       if (spec.id === "claude") {
         const hookRes = await installClaudeHooks({
@@ -1015,6 +1048,17 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
     await writeSetupManifest(nextManifest, stateOpts);
   }
 
+  const hasAppliedChanges =
+    !dryRun &&
+    actions.some((action) => action.status === "installed" || action.status === "updated");
+  const restartHint = hasAppliedChanges
+    ? buildSetupRestartHint({
+        skills: installSkills,
+        mcp: installMcp,
+        hooks: installHooks,
+      })
+    : undefined;
+
   return {
     mode: "install",
     dryRun,
@@ -1024,6 +1068,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
     actions,
     backups,
     warnings,
+    ...(restartHint ? { restartHint } : {}),
   };
 }
 
@@ -1074,6 +1119,8 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
 
   const uninstallSkills = !options.mcpOnly;
   const uninstallMcp = !options.skillsOnly;
+  const uninstallHooks =
+    !options.noHooks && ((!options.skillsOnly && !options.mcpOnly) || Boolean(options.withHooks));
 
   for (const agentId of targetAgentIds) {
     const entry = manifest.agents[agentId];
@@ -1087,7 +1134,7 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
     let remainingHooks = entry.hooks;
 
     // 1. Uninstall hooks if present in manifest
-    if (entry.hooks && ((!options.skillsOnly && !options.mcpOnly) || options.withHooks)) {
+    if (entry.hooks && uninstallHooks) {
       if (agentId === "claude") {
         const res = await uninstallClaudeHooks({
           filePath: entry.hooks.path,

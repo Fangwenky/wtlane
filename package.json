@@ -1,6 +1,6 @@
 {
   "name": "wtlane",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Git for humans, wtlane for Agents. Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, zero collisions.",
   "type": "module",
   "license": "MIT",
@@ -23,10 +23,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Fangwenky/wtlane.git"
+    "url": "git+https://github.com/Fangwenky/wtlane.git"
   },
   "bin": {
-    "wtlane": "./dist/cli.js"
+    "wtlane": "dist/cli.js"
   },
   "files": [
     "dist",
