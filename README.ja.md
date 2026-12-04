@@ -27,7 +27,7 @@ _AI Native 時代のマルチエージェント開発環境——1つのリポ�
 Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf をお使いなら、右上のコピーボタンから下のプロンプトを一度投げるだけでマシン全体へのグローバル導入が完了します：
 
 ```text
-https://github.com/Fangwenky/wtlane の docs/quickstart.md と docs/integrations.md を確認し、wtlane をグローバルインストールしたうえで `wtlane setup` を 1 回実行し、このマシンで検出されたすべてのコーディングエージェントへグローバル wtlane Skill とマルチリポジトリ対応 MCP サーバーを既存設定を上書きせずに登録してください。続いて `wtlane setup --status` で状態を確認し、今後は既存・新規を問わずすべての Git リポジトリの worktree でゼロ設定・リポジトリ無汚染のまま自動動作すること、および Postgres/Redis/Docker Compose の状態隔離が必要なときに `wtlane init --global` を実行する手順をまとめてください。
+`npm i -g wtlane` で wtlane をグローバルインストールし（Node >= 22.12 が必要。詳細は必要に応じて https://github.com/Fangwenky/wtlane を参照）、`wtlane setup` を 1 回実行してこのマシンで検出されたすべてのコーディングエージェントへ既存設定を上書きせずにグローバル Skill・マルチリポジトリ MCP サーバー・非ブロッキングな `advise` Hooks を一括登録してください（Hooks を外したい場合は `--no-hooks` を付与）。続けて `wtlane setup --status` で動作を検証し、設定反映のために新しいセッションを開くかエージェント／エディタを再起動するよう必ず案内したうえで、今後の既存・新規すべての Git worktree がゼロ設定・リポジトリ無汚染で自動動作する仕組みと、Postgres/Redis/Docker Compose を隔離したいときに `wtlane init --global` を使うタイミングを簡潔にまとめてください。
 ```
 
 ## なぜ `wtlane` なのか？
@@ -199,22 +199,22 @@ port_ref = "api"
 
 ## CLI チートシート
 
-| コマンド                                                                                                                                   | 説明                                                                                          |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--with-hooks] [--dry-run] [--status] [--uninstall] [--json]`                 | 導入済みコーディングエージェントを検出し、グローバル Skill・MCP・任意フックを一括設定         |
-| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | `wtlane.toml`（または `--global` による無汚染サイドカー設定）と任意の Worktrunk フックを生成  |
-| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 有効な解決済み設定・設定レイヤー・アーティファクト保存モードを確認                            |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | git worktree の作成・削除と `wtlane up` / `wtlane down` を自動連携                            |
-| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | ポート割当、ステートドライバー起動、ルート登録、隔離 `.env` 出力                              |
-| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 隔離状態の破棄、ルート解除、ポート解放、生成 env のクリーンアップ                             |
-| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | ワークスペース、ポート、状態リソース、プロキシ種別、`.localhost` URL を表示                   |
-| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 隔離環境変数を出力（`eval "$(wtlane env)"`）                                                  |
-| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 隔離環境変数をメモリ注入して任意のコマンドを実行                                              |
-| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | ローカル HTTP/WS リバースプロキシ（`portless` または内蔵 `:1355`）を管理                      |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 削除済み worktree が残した孤児 DB・Compose スタック・ポート・ルートを回収                     |
-| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | `.gitignore`・Compose 安全性・ハードコードポート・ドライバー・プロキシ・loopback を診断       |
-| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | マルチリポジトリ対応 JSON-RPC 2.0 MCP stdio サーバーを起動（`--allow-up` で ensure を有効化） |
-| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Claude Code / Cursor 向けの軽量・決定論的フックを実行（既定 `advise` / 任意 `enforce`）       |
+| コマンド                                                                                                                                   | 説明                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--no-hooks] [--dry-run] [--status] [--uninstall] [--json]`                   | 導入済みコーディングエージェントを検出し、グローバル Skill・MCP・既定の非ブロッキング `advise` Hooks を一括設定（`--no-hooks` で除外可） |
+| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | `wtlane.toml`（または `--global` による無汚染サイドカー設定）と任意の Worktrunk フックを生成                                             |
+| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 有効な解決済み設定・設定レイヤー・アーティファクト保存モードを確認                                                                       |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | git worktree の作成・削除と `wtlane up` / `wtlane down` を自動連携                                                                       |
+| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | ポート割当、ステートドライバー起動、ルート登録、隔離 `.env` 出力                                                                         |
+| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 隔離状態の破棄、ルート解除、ポート解放、生成 env のクリーンアップ                                                                        |
+| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | ワークスペース、ポート、状態リソース、プロキシ種別、`.localhost` URL を表示                                                              |
+| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 隔離環境変数を出力（`eval "$(wtlane env)"`）                                                                                             |
+| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 隔離環境変数をメモリ注入して任意のコマンドを実行                                                                                         |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | ローカル HTTP/WS リバースプロキシ（`portless` または内蔵 `:1355`）を管理                                                                 |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 削除済み worktree が残した孤児 DB・Compose スタック・ポート・ルートを回収                                                                |
+| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | `.gitignore`・Compose 安全性・ハードコードポート・ドライバー・プロキシ・loopback を診断                                                  |
+| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | マルチリポジトリ対応 JSON-RPC 2.0 MCP stdio サーバーを起動（`--allow-up` で ensure を有効化）                                            |
+| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Claude Code / Cursor 向けの軽量・決定論的フックを実行（既定 `advise` / 任意 `enforce`）                                                  |
 
 ## MCP 連携（Claude Code / Codex / Antigravity）
 

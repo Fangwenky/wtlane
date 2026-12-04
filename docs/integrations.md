@@ -4,23 +4,26 @@
 
 ## One-Command Global Agent Setup (`wtlane setup`)
 
-`wtlane setup` detects which AI coding agents are actually installed on your machine and registers the global `wtlane` Skill plus the global multi-repo `wtlane mcp` server in one pass.
+`wtlane setup` detects which AI coding agents are actually installed on your machine and registers the global `wtlane` Skill, the global multi-repo `wtlane mcp` server, and lightweight non-blocking (`advise`) hooks for Claude Code and Cursor in one pass.
 
 ```sh
 # Preview every planned change (zero writes, zero mutating CLI calls)
 wtlane setup --dry-run
 
-# Default: install global Skill + global MCP server for detected agents only
+# Default: install global Skill + global MCP server + non-blocking (advise) hooks for detected agents
 wtlane setup
+
+# Skip hooks and install only global Skill + global MCP server (never touches settings.json / hooks.json)
+wtlane setup --no-hooks
 
 # Filter to specific agents
 wtlane setup --agents claude,cursor
 
-# Install only the Skill or only MCP
+# Install only the Skill or only MCP (neither installs hooks)
 wtlane setup --skills-only
 wtlane setup --mcp-only
 
-# Opt-in: also install lightweight non-blocking (advise) hooks for Claude Code & Cursor
+# Backward-compatible explicit flag (same as default; errors if combined with --no-hooks)
 wtlane setup --with-hooks
 
 # Inspect PATH reachability, canonical Skill sync, and per-agent Skill/MCP/Hook status
@@ -30,17 +33,19 @@ wtlane setup --status
 wtlane setup --uninstall
 ```
 
+> **Next step:** After `wtlane setup` installs or updates configuration, **start a new agent session or restart your editor/CLI** so your agent picks up the latest global Skill, MCP server, and Hooks.
+
 ### Safety Guarantees
 
 - **Detect-Only**: Never creates `~/.cursor`, `~/.codeium`, `~/.codex`, etc. for agents that are not installed on your machine.
-- **No Hooks by Default**: Default `wtlane setup` only installs the global Skill and MCP server and never touches `settings.json` or `hooks.json`. Hooks require explicit `--with-hooks`.
+- **Non-Blocking `advise` Hooks by Default (Easy Opt-Out)**: Default `wtlane setup` registers lightweight, fail-open, non-blocking (`advise`) hooks for Claude Code and Cursor. Prefer Skill + MCP only? Pass `--no-hooks` (or `--skills-only` / `--mcp-only`) and `wtlane setup` will never touch `settings.json` or `hooks.json`.
 - **Automatic Backups & Atomic Writes**: Every modified existing file is backed up to `$WTLANE_STATE_DIR/backups/` (`0700` directory, `0600` backup files) before an atomic write.
 - **Zero Clobber**: Refuses to overwrite invalid JSON, JSONC files containing comments, or user-authored `[mcp_servers.wtlane]` TOML sections — instead skips safely and prints a manual snippet.
 - **Never Touches Global Git Hooks or `WorktreeCreate`**: Never modifies `git config --global core.hooksPath` and never registers Claude Code `WorktreeCreate`.
 
 ### Supported Agents (7)
 
-| Agent                | Detection Signal                                  | Global Skill Target (symlink to `~/.agents/skills/wtlane`) | MCP Registration Strategy                                                                | Opt-in Hooks (`--with-hooks`)                                              |
+| Agent                | Detection Signal                                  | Global Skill Target (symlink to `~/.agents/skills/wtlane`) | MCP Registration Strategy                                                                | Default `advise` Hooks (`--no-hooks` to skip)                              |
 | -------------------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | **Claude Code**      | `~/.claude` or `claude` in `PATH`                 | `~/.claude/skills/wtlane`                                  | `claude mcp add --scope user wtlane -- wtlane mcp` (fallback: `~/.claude.json`)          | `~/.claude/settings.json` (`SessionStart` + `PreToolUse` matcher `"Bash"`) |
 | **OpenAI Codex CLI** | `~/.codex` or `codex` in `PATH`                   | `~/.codex/skills/wtlane`                                   | `codex mcp add wtlane -- wtlane mcp` (fallback: managed block in `~/.codex/config.toml`) | —                                                                          |
@@ -136,7 +141,7 @@ args = ["mcp"]
 
 ## Lightweight Deterministic Agent Hooks (`wtlane hook`)
 
-When installed via `wtlane setup --with-hooks`, `wtlane` registers fast, deterministic, fail-open hooks that remind agents to wrap dev servers, database migrations, and Docker Compose startup with `wtlane exec -- <cmd>` inside linked git worktrees:
+Installed by default via `wtlane setup` (pass `--no-hooks` to skip; `--with-hooks` remains accepted for backward compatibility), `wtlane` registers fast, deterministic, fail-open hooks that remind agents to wrap dev servers, database migrations, and Docker Compose startup with `wtlane exec -- <cmd>` inside linked git worktrees:
 
 - `wtlane hook claude-session-start` — emits a 3-line read-only context reminder when a Claude Code session starts inside a linked git worktree (never blocks).
 - `wtlane hook claude-pre-tool` — inspects Claude Code `PreToolUse` (`Bash`) payloads.
@@ -154,7 +159,7 @@ When installed via `wtlane setup --with-hooks`, `wtlane` registers fast, determi
   ```
 - **Escape Hatch**: Set `WTLANE_HOOK_DISABLE=1` or `WTLANE_BYPASS_HOOK=1` to bypass hooks silently (`exit 0`).
 - **Fail-Open**: Any invalid JSON stdin or unexpected runtime error exits `0` immediately without stalling your agent session.
-- **Cursor + Claude Code Note**: If you enable `--with-hooks` when both Claude Code and Cursor are installed, `wtlane setup` warns that Cursor's third-party Claude Code hook import may trigger hooks twice. Disable third-party hook import in Cursor settings if you see duplicate hook messages.
+- **Cursor + Claude Code Note**: When both Claude Code and Cursor are installed and hooks are enabled (the default in `wtlane setup`), `wtlane setup` warns that Cursor's third-party Claude Code hook import may trigger hooks twice. Disable third-party hook import in Cursor settings if you see duplicate hook messages (or skip hooks with `--no-hooks`).
 
 ## Lightweight `wtlane wt` Wrapper
 

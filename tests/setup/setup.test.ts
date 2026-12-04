@@ -142,6 +142,17 @@ describe("wtlane setup (isolated sandbox)", () => {
         stateDir: sb.stateDir,
         env: sb.env,
         cliRunner: runner,
+        withHooks: true,
+        noHooks: true,
+      }),
+    ).rejects.toThrow(CliError);
+
+    await expect(
+      runSetup({
+        homeDir: sb.homeDir,
+        stateDir: sb.stateDir,
+        env: sb.env,
+        cliRunner: runner,
         agents: ["claude,unknown-agent"],
       }),
     ).rejects.toThrow(CliError);
@@ -189,7 +200,7 @@ describe("wtlane setup (isolated sandbox)", () => {
     await mkdir(path.join(sb.homeDir, ".config", "opencode"), { recursive: true });
     await mkdir(path.join(sb.homeDir, ".codeium", "windsurf"), { recursive: true });
 
-    // First run (default: Skill + MCP only, NO hooks)
+    // First run (default: Skill + MCP + non-blocking advise hooks for Claude & Cursor)
     const first = await runSetup({
       homeDir: sb.homeDir,
       stateDir: sb.stateDir,
@@ -207,9 +218,17 @@ describe("wtlane setup (isolated sandbox)", () => {
       "windsurf",
     ]);
 
-    // Default setup MUST NOT touch settings.json or hooks.json
-    expect(await exists(path.join(sb.homeDir, ".claude", "settings.json"))).toBe(false);
-    expect(await exists(path.join(sb.homeDir, ".cursor", "hooks.json"))).toBe(false);
+    // Default setup installs non-blocking advise hooks for Claude & Cursor (and NEVER WorktreeCreate)
+    expect(await exists(path.join(sb.homeDir, ".claude", "settings.json"))).toBe(true);
+    expect(await exists(path.join(sb.homeDir, ".cursor", "hooks.json"))).toBe(true);
+    const defaultClaudeSettings = JSON.parse(
+      await readFile(path.join(sb.homeDir, ".claude", "settings.json"), "utf8"),
+    );
+    expect(defaultClaudeSettings.hooks.WorktreeCreate).toBeUndefined();
+    expect(defaultClaudeSettings.hooks.SessionStart).toHaveLength(1);
+    expect(defaultClaudeSettings.hooks.PreToolUse).toHaveLength(1);
+    expect(first.warnings.some((w) => /Cursor.*Claude Code|twice|third-party/i.test(w))).toBe(true);
+    expect(first.restartHint).toMatch(/new agent session|restart/i);
 
     // Canonical skill written & symlinked for all 7 agents
     const canonicalDir = path.join(sb.homeDir, ".agents", "skills", "wtlane");
@@ -278,7 +297,7 @@ describe("wtlane setup (isolated sandbox)", () => {
     // Manifest written
     expect(await exists(resolveSetupManifestPath({ stateDir: sb.stateDir }))).toBe(true);
 
-    // Second run is strictly idempotent (all unchanged, zero new backups)
+    // Second run is strictly idempotent (all unchanged, zero new backups, no restartHint)
     const second = await runSetup({
       homeDir: sb.homeDir,
       stateDir: sb.stateDir,
@@ -287,8 +306,9 @@ describe("wtlane setup (isolated sandbox)", () => {
     });
     expect(second.backups).toEqual([]);
     expect(second.actions.every((a) => a.status === "unchanged")).toBe(true);
+    expect(second.restartHint).toBeUndefined();
 
-    // --status accurately reports all 7 agents installed
+    // --status accurately reports all 7 agents installed (including default hooks for Claude & Cursor)
     const status = await runSetupStatus({
       homeDir: sb.homeDir,
       stateDir: sb.stateDir,
@@ -303,6 +323,9 @@ describe("wtlane setup (isolated sandbox)", () => {
       expect(agent.skill.status).toBe("installed");
       expect(agent.skill.mode).toBe("symlink");
       expect(agent.mcp.status).toBe("installed");
+      if (agent.id === "claude" || agent.id === "cursor") {
+        expect(agent.hooks.status).toBe("installed");
+      }
     }
 
     // --uninstall cleanly removes all wtlane items while preserving every user key & comment
@@ -473,14 +496,16 @@ describe("wtlane setup (isolated sandbox)", () => {
       stateDir: sb.stateDir,
       env: sb.env,
       cliRunner: runner,
-      withHooks: true,
       dryRun: true,
     });
 
     expect(res.dryRun).toBe(true);
+    expect(res.restartHint).toBeUndefined();
     expect(calls).toEqual([]);
     expect(res.actions.length).toBeGreaterThan(0);
     expect(res.actions.every((a) => a.status === "planned")).toBe(true);
+    expect(res.actions.some((a) => a.agent === "claude" && a.component === "hooks")).toBe(true);
+    expect(res.actions.some((a) => a.agent === "cursor" && a.component === "hooks")).toBe(true);
     expect(await exists(path.join(sb.homeDir, ".agents"))).toBe(false);
     expect(await exists(path.join(sb.homeDir, ".claude", "settings.json"))).toBe(false);
     expect(await exists(path.join(sb.homeDir, ".cursor", "mcp.json"))).toBe(false);
@@ -488,7 +513,7 @@ describe("wtlane setup (isolated sandbox)", () => {
     expect(await exists(resolveSetupManifestPath({ stateDir: sb.stateDir }))).toBe(false);
   });
 
-  it("installs opt-in --with-hooks (never WorktreeCreate), warns on Claude+Cursor double trigger, and cleanly uninstalls hooks", async () => {
+  it("installs default advise hooks (never WorktreeCreate), warns on Claude+Cursor double trigger, and cleanly uninstalls hooks", async () => {
     const sb = await createSandbox();
     await mkdir(path.join(sb.homeDir, ".claude"), { recursive: true });
     await mkdir(path.join(sb.homeDir, ".cursor"), { recursive: true });
@@ -532,11 +557,11 @@ describe("wtlane setup (isolated sandbox)", () => {
       stateDir: sb.stateDir,
       env: sb.env,
       cliRunner: runner,
-      withHooks: true,
     });
 
     // Double-trigger warning MUST be emitted when both Claude and Cursor hooks are installed
     expect(res.warnings.some((w) => /Cursor.*Claude Code|twice|third-party/i.test(w))).toBe(true);
+    expect(res.restartHint).toMatch(/new agent session|restart/i);
 
     const claudeSettings = JSON.parse(
       await readFile(path.join(sb.homeDir, ".claude", "settings.json"), "utf8"),
@@ -560,12 +585,13 @@ describe("wtlane setup (isolated sandbox)", () => {
     ]);
 
     // Uninstall removes only wtlane hook entries and keeps all user hooks intact
-    await runSetupUninstall({
+    const uninstallRes = await runSetupUninstall({
       homeDir: sb.homeDir,
       stateDir: sb.stateDir,
       env: sb.env,
       cliRunner: runner,
     });
+    expect(uninstallRes.restartHint).toBeUndefined();
 
     const claudeAfter = JSON.parse(
       await readFile(path.join(sb.homeDir, ".claude", "settings.json"), "utf8"),
@@ -582,6 +608,154 @@ describe("wtlane setup (isolated sandbox)", () => {
       await readFile(path.join(sb.homeDir, ".cursor", "hooks.json"), "utf8"),
     );
     expect(cursorAfter.hooks.beforeShellExecution).toEqual([{ command: "echo user-cursor-hook" }]);
+  });
+
+  it("skips hooks cleanly with --no-hooks, --skills-only, and --mcp-only without touching settings.json or hooks.json", async () => {
+    // Sub-case A: --no-hooks installs Skill + MCP only and never touches hooks files
+    const sbNoHooks = await createSandbox();
+    await mkdir(path.join(sbNoHooks.homeDir, ".claude"), { recursive: true });
+    await mkdir(path.join(sbNoHooks.homeDir, ".cursor"), { recursive: true });
+    const { runner: runnerA } = createFakeCliRunner();
+
+    const noHooksRes = await runSetup({
+      homeDir: sbNoHooks.homeDir,
+      stateDir: sbNoHooks.stateDir,
+      env: sbNoHooks.env,
+      cliRunner: runnerA,
+      noHooks: true,
+    });
+
+    expect(noHooksRes.actions.some((a) => a.component === "hooks")).toBe(false);
+    expect(
+      noHooksRes.actions.some((a) => a.component === "skill" && a.status === "installed"),
+    ).toBe(true);
+    expect(noHooksRes.actions.some((a) => a.component === "mcp" && a.status === "installed")).toBe(
+      true,
+    );
+    expect(await exists(path.join(sbNoHooks.homeDir, ".claude", "settings.json"))).toBe(false);
+    expect(await exists(path.join(sbNoHooks.homeDir, ".cursor", "hooks.json"))).toBe(false);
+    expect(noHooksRes.restartHint).toMatch(/Skill and MCP server/);
+
+    // Sub-case B: --skills-only installs only Skills (no MCP, no Hooks)
+    const sbSkills = await createSandbox();
+    await mkdir(path.join(sbSkills.homeDir, ".claude"), { recursive: true });
+    await mkdir(path.join(sbSkills.homeDir, ".cursor"), { recursive: true });
+    const { runner: runnerB } = createFakeCliRunner();
+
+    const skillsRes = await runSetup({
+      homeDir: sbSkills.homeDir,
+      stateDir: sbSkills.stateDir,
+      env: sbSkills.env,
+      cliRunner: runnerB,
+      skillsOnly: true,
+    });
+    expect(skillsRes.actions.every((a) => a.component === "skill")).toBe(true);
+    expect(await exists(path.join(sbSkills.homeDir, ".claude", "settings.json"))).toBe(false);
+    expect(await exists(path.join(sbSkills.homeDir, ".cursor", "hooks.json"))).toBe(false);
+    expect(await exists(path.join(sbSkills.homeDir, ".cursor", "mcp.json"))).toBe(false);
+
+    // Sub-case C: --mcp-only installs only MCP (no Skills, no Hooks)
+    const sbMcp = await createSandbox();
+    await mkdir(path.join(sbMcp.homeDir, ".claude"), { recursive: true });
+    await mkdir(path.join(sbMcp.homeDir, ".cursor"), { recursive: true });
+    const { runner: runnerC } = createFakeCliRunner();
+
+    const mcpRes = await runSetup({
+      homeDir: sbMcp.homeDir,
+      stateDir: sbMcp.stateDir,
+      env: sbMcp.env,
+      cliRunner: runnerC,
+      mcpOnly: true,
+    });
+    expect(mcpRes.actions.every((a) => a.component === "mcp")).toBe(true);
+    expect(await exists(path.join(sbMcp.homeDir, ".claude", "settings.json"))).toBe(false);
+    expect(await exists(path.join(sbMcp.homeDir, ".cursor", "hooks.json"))).toBe(false);
+    expect(await exists(path.join(sbMcp.homeDir, ".agents"))).toBe(false);
+  });
+
+  it("supports CLI --with-hooks backward compatibility, rejects --with-hooks --no-hooks conflict, and prints restart hint", async () => {
+    const sb = await createSandbox();
+    await mkdir(path.join(sb.homeDir, ".claude"), { recursive: true });
+    const { runner } = createFakeCliRunner();
+
+    const runCli = async (args: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      let exitCode = -1;
+      const program = createProgram({
+        homeDir: sb.homeDir,
+        stateDir: sb.stateDir,
+        env: sb.env,
+        setupCliRunner: runner,
+        stdout: (m) => {
+          stdout += m;
+        },
+        stderr: (m) => {
+          stderr += m;
+        },
+        onExitCode: (code) => {
+          exitCode = code;
+        },
+      });
+      await program.parseAsync(["node", "wtlane", ...args]);
+      return { stdout, stderr, exitCode };
+    };
+
+    // Conflict: --with-hooks + --no-hooks in both flag orders
+    const conflictA = await runCli(["setup", "--with-hooks", "--no-hooks"]);
+    expect(conflictA.exitCode).toBe(1);
+    expect(conflictA.stderr).toMatch(/Cannot combine --with-hooks and --no-hooks/i);
+
+    const conflictB = await runCli(["setup", "--no-hooks", "--with-hooks", "--json"]);
+    expect(conflictB.exitCode).toBe(1);
+    const conflictJson = JSON.parse(conflictB.stdout);
+    expect(conflictJson.ok).toBe(false);
+    expect(conflictJson.error.code).toBe("INVALID_ARGUMENT");
+    expect(conflictJson.error.message).toMatch(/--with-hooks.*--no-hooks/i);
+
+    // --dry-run must NOT emit restart hint
+    const dryRunRes = await runCli(["setup", "--dry-run"]);
+    expect(dryRunRes.exitCode).toBe(0);
+    expect(dryRunRes.stdout).not.toMatch(/new agent session|restart/i);
+
+    // Backward-compatible --with-hooks succeeds and emits restart hint in human output
+    const withHooksRes = await runCli(["setup", "--with-hooks"]);
+    expect(withHooksRes.exitCode).toBe(0);
+    expect(withHooksRes.stdout).toMatch(/new agent session|restart/i);
+    expect(await exists(path.join(sb.homeDir, ".claude", "settings.json"))).toBe(true);
+
+    // --status must NOT emit restart hint
+    const statusRes = await runCli(["setup", "--status"]);
+    expect(statusRes.exitCode).toBe(0);
+    expect(statusRes.stdout).not.toMatch(/new agent session|restart/i);
+
+    // --uninstall must NOT emit restart hint
+    const uninstallRes = await runCli(["setup", "--uninstall"]);
+    expect(uninstallRes.exitCode).toBe(0);
+    expect(uninstallRes.stdout).not.toMatch(/new agent session|restart/i);
+
+    // CLI --no-hooks works and does not create settings.json
+    const sbClean = await createSandbox();
+    await mkdir(path.join(sbClean.homeDir, ".claude"), { recursive: true });
+    let cleanOut = "";
+    let cleanExit = -1;
+    const cleanProgram = createProgram({
+      homeDir: sbClean.homeDir,
+      stateDir: sbClean.stateDir,
+      env: sbClean.env,
+      setupCliRunner: runner,
+      stdout: (m) => {
+        cleanOut += m;
+      },
+      stderr: () => {},
+      onExitCode: (code) => {
+        cleanExit = code;
+      },
+    });
+    await cleanProgram.parseAsync(["node", "wtlane", "setup", "--no-hooks"]);
+    expect(cleanExit).toBe(0);
+    expect(cleanOut).toMatch(/new agent session|restart/i);
+    expect(await exists(path.join(sbClean.homeDir, ".claude", "settings.json"))).toBe(false);
   });
 
   it("falls back to physical copy when symlink creation fails and records mode='copy' in manifest", async () => {
@@ -655,6 +829,8 @@ describe("wtlane setup (isolated sandbox)", () => {
     const parsed = JSON.parse(stdout);
     expect(parsed.ok).toBe(true);
     expect(parsed.command).toBe("setup");
+    expect(parsed.data.restart_required).toBe(true);
+    expect(parsed.data.next_step).toMatch(/new agent session|restart/i);
     expect(
       parsed.data.detected_agents
         .filter((a: { detected: boolean }) => a.detected)

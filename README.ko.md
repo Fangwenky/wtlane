@@ -27,7 +27,7 @@ _AI Native 시대의 멀티 에이전트 협업 환경 — 하나의 저장소, 
 Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를 쓰고 계신가요? 오른쪽 위 복사 버튼을 눌러 아래 프롬프트를 한 번만 붙여 넣으면 이 머신의 모든 코딩 에이전트에 전역 연동이 끝납니다:
 
 ```text
-https://github.com/Fangwenky/wtlane 의 docs/quickstart.md 와 docs/integrations.md 를 읽고 wtlane 을 전역 설치한 뒤 `wtlane setup` 을 한 번 실행하여 이 머신에서 감지된 모든 코딩 에이전트에 전역 wtlane Skill 과 멀티 저장소 MCP 서버를 기존 설정 덮어쓰기 없이 등록해 주세요. 이어서 `wtlane setup --status` 로 상태를 검증하고, 앞으로 이 머신의 모든 기존·신규 Git 저장소 worktree 가 무설정·저장소 무오염으로 자동 동작하는 방식과 Postgres/Redis/Docker Compose 상태 격리가 필요할 때 `wtlane init --global` 을 실행하는 방법을 요약해 주세요.
+`npm i -g wtlane`으로 wtlane을 전역 설치하고(Node >= 22.12 필요, 참고가 필요하면 https://github.com/Fangwenky/wtlane 확인), `wtlane setup`을 한 번 실행해 이 머신에서 감지된 모든 코딩 에이전트에 기존 설정을 덮어쓰지 않고 전역 Skill, 멀티 저장소 MCP 서버, 비차단 `advise` Hooks를 한 번에 연동해 주세요(Hooks를 원치 않으면 `--no-hooks` 추가). 이어서 `wtlane setup --status`로 상태를 검증하고, 설정이 반영되도록 새 세션을 열거나 에이전트/에디터를 재시작하라고 꼭 안내한 뒤, 앞으로 이 머신의 모든 기존·신규 Git 저장소 worktree가 무설정·저장소 무오염으로 자동 동작하는 방식과 Postgres/Redis/Docker Compose 격리가 필요할 때 `wtlane init --global`을 실행하는 시점을 간단히 요약해 주세요.
 ```
 
 ## 왜 `wtlane`인가요?
@@ -199,22 +199,22 @@ port_ref = "api"
 
 ## CLI 치트시트
 
-| 명령어                                                                                                                                     | 설명                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
-| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--with-hooks] [--dry-run] [--status] [--uninstall] [--json]`                 | 설치된 코딩 에이전트를 감지해 전역 Skill, 멀티 저장소 MCP 및 선택 훅 설정       |
-| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | `wtlane.toml` (또는 `--global` 무오염 사이드카 설정)과 선택 Worktrunk 훅 생성   |
-| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 최종 해석된 설정, 설정 출처 계층, 아티팩트 저장 모드 조회                       |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | git worktree 생성·삭제 시 `wtlane up` / `wtlane down` 자동 실행                 |
-| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 포트 할당, 상태 드라이버 기동, 라우트 등록, 격리 env 생성                       |
-| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 격리 상태 정리, 라우트 해제, 포트 반환, env 파일 정리                           |
-| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 워크스페이스, 포트, 상태 리소스, 프록시 백엔드, `.localhost` URL 조회           |
-| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 격리 환경 변수 출력 (`eval "$(wtlane env)"`)                                    |
-| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 격리 환경 변수를 메모리에 주입해 임의의 명령 실행                               |
-| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 로컬 HTTP/WS 리버스 프록시(`portless` 또는 내장 `:1355`) 제어                   |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 삭제된 worktree가 남긴 고아 DB·Compose 스택·포트·라우트 일괄 회수               |
-| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | `.gitignore`, Compose 안전성, 하드코딩 포트, 드라이버, 프록시, 루프백 진단      |
-| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | 전역 멀티 저장소 JSON-RPC 2.0 MCP stdio 서버 실행 (`--allow-up` 시 ensure 노출) |
-| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Claude Code 및 Cursor용 경량 결정적 훅 실행 (기본 `advise` / 선택 `enforce`)    |
+| 명령어                                                                                                                                     | 설명                                                                                                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `wtlane setup [--agents <list>] [--skills-only] [--mcp-only] [--no-hooks] [--dry-run] [--status] [--uninstall] [--json]`                   | 설치된 코딩 에이전트를 감지해 전역 Skill, 멀티 저장소 MCP 및 기본 비차단 `advise` Hooks 설정 (`--no-hooks`로 건너뛰기 가능) |
+| `wtlane init [--global] [--with-wt] [--force] [--json]`                                                                                    | `wtlane.toml` (또는 `--global` 무오염 사이드카 설정)과 선택 Worktrunk 훅 생성                                               |
+| `wtlane config show [--worktree <path>] [--config <path>] [--json]`                                                                        | 최종 해석된 설정, 설정 출처 계층, 아티팩트 저장 모드 조회                                                                   |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--json] \| remove <path> [--force] [--keep-state] [--json]`                                  | git worktree 생성·삭제 시 `wtlane up` / `wtlane down` 자동 실행                                                             |
+| `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 포트 할당, 상태 드라이버 기동, 라우트 등록, 격리 env 생성                                                                   |
+| `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 격리 상태 정리, 라우트 해제, 포트 반환, env 파일 정리                                                                       |
+| `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 워크스페이스, 포트, 상태 리소스, 프록시 백엔드, `.localhost` URL 조회                                                       |
+| `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 격리 환경 변수 출력 (`eval "$(wtlane env)"`)                                                                                |
+| `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 격리 환경 변수를 메모리에 주입해 임의의 명령 실행                                                                           |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 로컬 HTTP/WS 리버스 프록시(`portless` 또는 내장 `:1355`) 제어                                                               |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                                         | 삭제된 worktree가 남긴 고아 DB·Compose 스택·포트·라우트 일괄 회수                                                           |
+| `wtlane doctor [--worktree <path>] [--config <path>] [--fix] [--json]`                                                                     | `.gitignore`, Compose 안전성, 하드코딩 포트, 드라이버, 프록시, 루프백 진단                                                  |
+| `wtlane mcp [--worktree <path>] [--allow-up]`                                                                                              | 전역 멀티 저장소 JSON-RPC 2.0 MCP stdio 서버 실행 (`--allow-up` 시 ensure 노출)                                             |
+| `wtlane hook claude-session-start \| claude-pre-tool \| cursor-before-shell`                                                               | Claude Code 및 Cursor용 경량 결정적 훅 실행 (기본 `advise` / 선택 `enforce`)                                                |
 
 ## MCP 연동 (Claude Code / Codex / Antigravity)
 

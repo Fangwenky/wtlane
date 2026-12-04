@@ -33,22 +33,25 @@ wtlane --version
 
 ## 2. Connect Your AI Coding Agents Once (`wtlane setup`)
 
-Run `wtlane setup` once to detect every coding agent installed on your machine (Claude Code, OpenAI Codex CLI, Cursor, Gemini CLI, Antigravity, OpenCode, Windsurf) and register the global `wtlane` Skill and multi-repo MCP server without touching existing configs or creating directories for uninstalled agents:
+Run `wtlane setup` once to detect every coding agent installed on your machine (Claude Code, OpenAI Codex CLI, Cursor, Gemini CLI, Antigravity, OpenCode, Windsurf) and register the global `wtlane` Skill, global multi-repo MCP server, and lightweight non-blocking (`advise`) hooks for Claude Code and Cursor — without touching existing configs or creating directories for uninstalled agents:
 
 ```sh
 # Preview changes without writing any files
 wtlane setup --dry-run
 
-# Install global Skill + global multi-repo MCP server for detected agents
+# Install global Skill + global multi-repo MCP server + default non-blocking (advise) hooks
 wtlane setup
 
 # Verify PATH reachability, Skill sync, and MCP/Hook status
 wtlane setup --status
 ```
 
-Optional opt-ins:
+> **Next step:** After `wtlane setup` completes, **start a new agent session or restart your editor/CLI** so the newly registered global Skill, MCP server, and Hooks take effect.
 
-- Add `--with-hooks` (`wtlane setup --with-hooks`) to install lightweight, non-blocking (`advise`) hooks for Claude Code and Cursor.
+Customization & rollback options:
+
+- Pass `--no-hooks` (`wtlane setup --no-hooks`) to install only the global Skill and MCP server without touching `settings.json` or `hooks.json` (`--with-hooks` is still accepted for backward compatibility; combining `--with-hooks` and `--no-hooks` returns an argument conflict error).
+- Pass `--skills-only` or `--mcp-only` to configure only one component (neither installs hooks).
 - Or install the bundled `agentskills.io` Skill directly with `npx skills add Fangwenky/wtlane -g`.
 - Remove everything `wtlane setup` registered at any time with `wtlane setup --uninstall`.
 

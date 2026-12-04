@@ -65,6 +65,10 @@ describe("bundled agentskills.io SKILL.md", () => {
     const description = String(frontmatter.description).trim();
     expect(description.length).toBeGreaterThan(20);
     expect(description.length).toBeLessThanOrEqual(1024);
+    expect(description).toMatch(/worktree/i);
+    expect(description).toMatch(/parallel/i);
+    expect(description).toMatch(/conflict/i);
+    expect(description).toMatch(/clean/i);
 
     expect(frontmatter.license).toBe("MIT");
     expect(typeof frontmatter.compatibility).toBe("string");
@@ -74,12 +78,17 @@ describe("bundled agentskills.io SKILL.md", () => {
 
     // Keep SKILL.md concise and token-efficient.
     const totalLines = raw.trimEnd().split(/\r?\n/).length;
-    expect(totalLines).toBeGreaterThanOrEqual(60);
+    expect(totalLines).toBeGreaterThanOrEqual(100);
     expect(totalLines).toBeLessThanOrEqual(140);
 
     // Core behavioral guidance must be clearly present.
     expect(body).toContain("Zero-Config");
+    expect(body).toContain("wtlane wt add");
+    expect(body).toContain("wtlane wt remove");
     expect(body).toContain("wtlane exec --");
+    expect(body).toContain("wtlane doctor --json");
+    expect(body).toMatch(/hardcoded port/i);
+    expect(body).toContain("--port");
     expect(body).toContain("PRIMARY_DB_FUSE");
     expect(body).toContain("--unsafe-allow-primary-state");
     expect(body).toContain("wtlane init --global");
@@ -129,6 +138,7 @@ describe("bundled agentskills.io SKILL.md", () => {
     }
 
     const mentionedCliSubcommands = new Set<string>();
+    const mentionedNestedSubcommands = new Set<string>();
     for (const snippet of codeSnippets) {
       for (const match of snippet.matchAll(
         /\bwtlane\s+([a-z][a-z0-9-]*)(?:\s+([a-z][a-z0-9-]*))?/g,
@@ -146,6 +156,7 @@ describe("bundled agentskills.io SKILL.md", () => {
 
         const validNested = nestedSubcommands.get(sub);
         if (validNested && nested) {
+          mentionedNestedSubcommands.add(`${sub} ${nested}`);
           expect(
             validNested.has(nested),
             `Unknown nested CLI subcommand "wtlane ${sub} ${nested}" in SKILL.md snippet: ${snippet}`,
@@ -155,6 +166,7 @@ describe("bundled agentskills.io SKILL.md", () => {
     }
 
     for (const requiredSubcommand of [
+      "wt",
       "status",
       "env",
       "doctor",
@@ -168,6 +180,13 @@ describe("bundled agentskills.io SKILL.md", () => {
       expect(
         mentionedCliSubcommands.has(requiredSubcommand),
         `SKILL.md should reference "wtlane ${requiredSubcommand}"`,
+      ).toBe(true);
+    }
+
+    for (const requiredNested of ["wt add", "wt remove"]) {
+      expect(
+        mentionedNestedSubcommands.has(requiredNested),
+        `SKILL.md should reference "wtlane ${requiredNested}"`,
       ).toBe(true);
     }
   });
