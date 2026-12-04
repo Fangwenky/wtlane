@@ -5,6 +5,11 @@ import type { PostgresStateConfig } from "../config/schema.js";
 import { safeDecodeURIComponent } from "../core/primary-fuse.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { DriverError, formatSanitizedError } from "./errors.js";
+import {
+  executeDriverLifecycleCommand,
+  type LifecycleCommandExecution,
+  type LifecycleCommandRunner,
+} from "./lifecycle-cmd.js";
 import type {
   DriverContext,
   DriverHealthStatus,
@@ -50,6 +55,7 @@ export type SleepFn = (ms: number) => Promise<void>;
 export interface PostgresDriverOptions {
   readonly clientFactory?: PostgresClientFactory;
   readonly sleep?: SleepFn;
+  readonly commandRunner?: LifecycleCommandRunner;
 }
 
 interface PgErrorShape {
@@ -553,14 +559,66 @@ function buildTemplateVars(
   };
 }
 
+function extractPrimaryPostgresSchema(url: URL): string {
+  for (const [key, value] of url.searchParams.entries()) {
+    const lower = key.toLowerCase();
+    if ((lower === "schema" || lower === "currentschema") && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  const options = url.searchParams.get("options");
+  if (options) {
+    const match = /(?:-c\s*|--?)search_path\s*=\s*([^\s'"]+)/i.exec(options);
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+  return "public";
+}
+
+function buildPrimaryPostgresResult(
+  name: string,
+  config: PostgresStateConfig,
+  ctx: DriverContext,
+): DriverProvisionResult<PostgresResourceMeta> {
+  const strategy = resolvePostgresStrategy(config);
+  const conn = resolvePostgresConnectionInfo(name, config, ctx.existingMeta, ctx);
+  const database =
+    extractDatabaseFromUrl(conn.templateBaseUrl) ??
+    extractDatabaseFromUrl(conn.connectBaseUrl) ??
+    "postgres";
+  const schema = extractPrimaryPostgresSchema(conn.templateBaseUrl);
+  const meta: PostgresResourceMeta = {
+    kind: "postgres",
+    strategy,
+    database,
+    ...(strategy === "schema" ? { schema } : {}),
+    host: conn.host,
+    port: conn.port,
+  };
+  return {
+    meta,
+    templateVars: {
+      url: conn.templateBaseUrl.toString(),
+      database,
+      schema,
+      host: conn.host,
+      port: String(conn.port),
+    },
+    created: false,
+  };
+}
+
 export class PostgresDriver implements StateDriver<PostgresStateConfig, PostgresResourceMeta> {
   readonly kind = "postgres" as const;
   private readonly clientFactory: PostgresClientFactory;
   private readonly sleep: SleepFn;
+  private readonly commandRunner?: LifecycleCommandRunner;
 
   constructor(options: PostgresDriverOptions = {}) {
     this.clientFactory = options.clientFactory ?? defaultClientFactory;
     this.sleep = options.sleep ?? defaultSleep;
+    this.commandRunner = options.commandRunner;
   }
 
   validateConfig(name: string, config: PostgresStateConfig): void {
@@ -620,6 +678,74 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     }
   }
 
+  private async runPostCreateCommands(
+    name: string,
+    config: PostgresStateConfig,
+    meta: PostgresResourceMeta,
+    templateVars: Record<string, string>,
+    ctx: DriverContext,
+  ): Promise<LifecycleCommandExecution[]> {
+    if (!config.migrate_cmd && !config.seed_cmd) {
+      return [];
+    }
+
+    const isolatedUrl = templateVars.url;
+    if (!isolatedUrl) {
+      return [];
+    }
+
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...ctx.hostEnv,
+      ...ctx.baseVars,
+      ...(ctx.portEnvVars ?? {}),
+      [config.url_env]: isolatedUrl,
+      PGHOST: meta.host,
+      PGPORT: String(meta.port),
+      PGDATABASE: meta.database,
+    };
+    if (meta.strategy === "schema" && meta.schema) {
+      isolatedEnv.PGOPTIONS = `-csearch_path=${meta.schema}`;
+    } else if (isolatedEnv.PGOPTIONS) {
+      const cleanedOptions = stripExistingSearchPathOption(isolatedEnv.PGOPTIONS);
+      if (cleanedOptions.length > 0) {
+        isolatedEnv.PGOPTIONS = cleanedOptions;
+      } else {
+        delete isolatedEnv.PGOPTIONS;
+      }
+    }
+
+    const executed: LifecycleCommandExecution[] = [];
+    if (config.migrate_cmd) {
+      executed.push(
+        await executeDriverLifecycleCommand({
+          driver: "postgres",
+          stateName: name,
+          step: "migrate_cmd",
+          command: config.migrate_cmd,
+          cwd: ctx.worktreePath,
+          env: isolatedEnv,
+          errorCode: "PG_LIFECYCLE_CMD_FAILED",
+          runner: this.commandRunner,
+        }),
+      );
+    }
+    if (config.seed_cmd) {
+      executed.push(
+        await executeDriverLifecycleCommand({
+          driver: "postgres",
+          stateName: name,
+          step: "seed_cmd",
+          command: config.seed_cmd,
+          cwd: ctx.worktreePath,
+          env: isolatedEnv,
+          errorCode: "PG_LIFECYCLE_CMD_FAILED",
+          runner: this.commandRunner,
+        }),
+      );
+    }
+    return executed;
+  }
+
   async provision(
     name: string,
     config: PostgresStateConfig,
@@ -627,13 +753,32 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
   ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
     this.validateConfig(name, config);
 
+    if (ctx.isPrimary) {
+      return buildPrimaryPostgresResult(name, config, ctx);
+    }
+
     const strategy = resolvePostgresStrategy(config);
     const conn = resolvePostgresConnectionInfo(name, config, ctx.existingMeta, ctx);
 
-    if (strategy === "schema") {
-      return this.provisionSchema(name, config, conn, ctx);
+    const result =
+      strategy === "schema"
+        ? await this.provisionSchema(name, config, conn, ctx)
+        : await this.provisionTemplateDatabase(name, config, conn, ctx);
+
+    if (result.created && (config.migrate_cmd || config.seed_cmd)) {
+      const lifecycleCommands = await this.runPostCreateCommands(
+        name,
+        config,
+        result.meta,
+        result.templateVars as Record<string, string>,
+        ctx,
+      );
+      if (lifecycleCommands.length > 0) {
+        return { ...result, lifecycleCommands };
+      }
     }
-    return this.provisionTemplateDatabase(name, config, conn, ctx);
+
+    return result;
   }
 
   private async provisionTemplateDatabase(
@@ -808,6 +953,10 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     meta: PostgresResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverTeardownResult | undefined> {
+    if (ctx.isPrimary) {
+      return undefined;
+    }
+
     const strategy: "template" | "schema" =
       meta.strategy ??
       (config ? resolvePostgresStrategy(config) : meta.schema ? "schema" : "template");
@@ -955,6 +1104,9 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     meta: PostgresResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<PostgresResourceMeta>> {
+    if (ctx.isPrimary) {
+      return this.provision(name, config, ctx);
+    }
     await this.teardown(name, config, meta, ctx);
     return this.provision(name, config, {
       ...ctx,
@@ -1002,6 +1154,9 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     ctx: DriverContext,
   ): Promise<Record<string, string>> {
     this.validateConfig(name, config);
+    if (ctx.isPrimary) {
+      return buildPrimaryPostgresResult(name, config, ctx).templateVars as Record<string, string>;
+    }
     const strategy = resolvePostgresStrategy(config);
     const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
 

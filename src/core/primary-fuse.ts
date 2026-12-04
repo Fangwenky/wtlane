@@ -6,10 +6,10 @@ import { canonicalizePath } from "./worktree.js";
 export type PrimaryFuseViolationKind = "postgres" | "redis" | "sqlite" | "docker-compose";
 
 export const PRIMARY_FUSE_SIDECAR_HINT =
-  'Run "wtlane init --global" to create a zero-pollution sidecar config with isolated Postgres/Redis, or pass --unsafe-allow-primary-state if intentionally sharing.' as const;
+  'Run "wtlane init --global --auto-isolate" to automatically generate a zero-pollution sidecar config with isolated state drivers (leaving your repository untouched), then re-run your command. Or pass --unsafe-allow-primary-state if intentionally sharing primary state.' as const;
 
 export const PRIMARY_FUSE_REPO_HINT =
-  "Isolate these resources in wtlane.toml [env.vars], or pass --unsafe-allow-primary-state to bypass this safeguard." as const;
+  'Configure isolated [state.*] drivers in wtlane.toml (or run "wtlane init --auto-isolate --force") / override database variables in [env.vars], or pass --unsafe-allow-primary-state to bypass this safeguard.' as const;
 
 export interface PrimaryFuseViolation {
   readonly kind: PrimaryFuseViolationKind;
@@ -22,14 +22,20 @@ export interface PrimaryFuseViolation {
 
 export class PrimaryFuseError extends Error {
   readonly violations: readonly PrimaryFuseViolation[];
+  readonly nextSteps: readonly string[];
 
-  constructor(violations: readonly PrimaryFuseViolation[], hint: string = PRIMARY_FUSE_REPO_HINT) {
+  constructor(
+    violations: readonly PrimaryFuseViolation[],
+    hint: string = PRIMARY_FUSE_REPO_HINT,
+    nextSteps: readonly string[] = [],
+  ) {
     const details = violations.map((v) => `  - [${v.kind}] ${v.message}`).join("\n");
     super(
       `Primary database safety fuse tripped: linked worktree environment points to primary worktree state:\n${details}\n${hint}`,
     );
     this.name = "PrimaryFuseError";
     this.violations = violations;
+    this.nextSteps = nextSteps;
   }
 }
 
@@ -747,13 +753,20 @@ export async function assertPrimaryFuse(
     const hasUnconfiguredStateViolation = result.violations.some(
       (v) => !configuredDrivers.has(v.kind),
     );
-    const hint =
-      input.configSource === "repo"
-        ? PRIMARY_FUSE_REPO_HINT
-        : input.configSource === "zero-config" || hasUnconfiguredStateViolation
-          ? PRIMARY_FUSE_SIDECAR_HINT
-          : PRIMARY_FUSE_REPO_HINT;
-    throw new PrimaryFuseError(result.violations, hint);
+    const useSidecarHint =
+      input.configSource !== "repo" &&
+      (input.configSource === "zero-config" || hasUnconfiguredStateViolation);
+    const hint = useSidecarHint ? PRIMARY_FUSE_SIDECAR_HINT : PRIMARY_FUSE_REPO_HINT;
+    const nextSteps = useSidecarHint
+      ? [
+          "wtlane init --global --auto-isolate",
+          "Re-run your command once the sidecar isolation config is generated",
+        ]
+      : [
+          "Configure isolated [state.*] drivers or [env.vars] overrides in wtlane.toml (or run `wtlane init --auto-isolate --force`)",
+          "Re-run your command once isolation is configured",
+        ];
+    throw new PrimaryFuseError(result.violations, hint, nextSteps);
   }
   return result;
 }

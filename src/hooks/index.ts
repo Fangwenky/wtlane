@@ -2,6 +2,7 @@ export {
   detectLinkedWorktreeFast,
   type FastWorktreeCheck,
   type FastWorktreeKind,
+  isLinkedWorktreeGitFileContent,
 } from "./detect.js";
 export {
   type HookCommandMatch,

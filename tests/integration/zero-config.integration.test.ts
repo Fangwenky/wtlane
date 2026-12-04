@@ -359,6 +359,10 @@ describe("Zero-Config end-to-end integration & CLI contract", () => {
     expect(blockedUpEnv.ok).toBe(false);
     expect(blockedUpEnv.error?.code).toBe("PRIMARY_DB_FUSE");
     expect(blockedUpEnv.error?.message).toContain(PRIMARY_FUSE_SIDECAR_HINT);
+    expect(blockedUpEnv.error?.message).toContain("wtlane init --global --auto-isolate");
+    expect(
+      (blockedUpEnv.error?.details as { next_steps?: string[] } | undefined)?.next_steps?.[0],
+    ).toBe("wtlane init --global --auto-isolate");
     expect(blockedUp.stdout).not.toContain(pgSecret);
     expect(blockedUp.stdout).not.toContain(redisSecret);
     expect(blockedUp.stderr).not.toContain(pgSecret);
@@ -372,7 +376,7 @@ describe("Zero-Config end-to-end integration & CLI contract", () => {
     expect(blockedEnv.code).toBe(1);
     const blockedEnvParsed = JSON.parse(blockedEnv.stdout) as JsonEnvelope;
     expect(blockedEnvParsed.error?.code).toBe("PRIMARY_DB_FUSE");
-    expect(blockedEnvParsed.error?.message).toContain('Run "wtlane init --global"');
+    expect(blockedEnvParsed.error?.message).toContain('Run "wtlane init --global --auto-isolate"');
 
     // 2. `--unsafe-allow-primary-state` bypasses with warning and still leaves repo clean!
     const allowedUp = await runCliBinary(
@@ -389,6 +393,50 @@ describe("Zero-Config end-to-end integration & CLI contract", () => {
     expect(JSON.stringify(allowedEnv)).not.toContain(pgSecret);
     expect(JSON.stringify(allowedEnv)).not.toContain(redisSecret);
     await assertGitClean(linkedDir, "bypassed up");
+
+    // 3. Running `wtlane init --global --auto-isolate` from linkedDir generates a clean
+    //    sidecar config with zero plaintext secrets so `wtlane env` passes Primary-State Fuse!
+    const autoIso = await runCliBinary(
+      cliBundlePath,
+      ["init", "--global", "--auto-isolate", "--json"],
+      {
+        cwd: linkedDir,
+        stateDir,
+        configDir,
+      },
+    );
+    expect(autoIso.code, autoIso.stderr).toBe(0);
+    const autoIsoEnv = JSON.parse(autoIso.stdout) as JsonEnvelope<{
+      config_path: string;
+      auto_isolated: boolean;
+      isolated_states: Array<{ name: string; driver: string; strategy: string; url_env?: string }>;
+    }>;
+    expect(autoIsoEnv.ok).toBe(true);
+    expect(autoIsoEnv.data?.auto_isolated).toBe(true);
+    expect(autoIsoEnv.data?.isolated_states).toEqual([
+      { name: "db", driver: "postgres", strategy: "schema", url_env: "DATABASE_URL" },
+      { name: "cache", driver: "redis", strategy: "db-index", url_env: "REDIS_URL" },
+    ]);
+    expect(autoIso.stdout).not.toContain(pgSecret);
+    expect(autoIso.stdout).not.toContain(redisSecret);
+    await assertGitClean(linkedDir, "init --global --auto-isolate");
+    await assertGitClean(mainDir, "init --global --auto-isolate (primary)");
+
+    // Now `wtlane env --json` succeeds with isolated Postgres schema & Redis DB (no bypass flag needed!)
+    const unblockedEnv = await runCliBinary(cliBundlePath, ["env", "--json"], {
+      cwd: linkedDir,
+      stateDir,
+      configDir,
+    });
+    expect(unblockedEnv.code, unblockedEnv.stderr).toBe(0);
+    const unblockedParsed = JSON.parse(unblockedEnv.stdout) as JsonEnvelope<{
+      config_source: string;
+      env: Record<string, string>;
+    }>;
+    expect(unblockedParsed.ok).toBe(true);
+    expect(unblockedParsed.data?.config_source).toBe("sidecar");
+    expect(unblockedParsed.data?.env.DATABASE_URL).toContain("search_path%3Dwtlane_");
+    expect(unblockedParsed.data?.env.REDIS_URL).toMatch(/\/1$/);
   });
 
   it("reports accurate config_source, config_path, artifact_storage, global_config_path, and repo_key in wtlane config show --json across zero-config, sidecar, and repo sources", async () => {

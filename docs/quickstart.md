@@ -6,10 +6,11 @@ Get parallel git worktrees running with isolated ports, databases, Docker Compos
 
 ## Prerequisites
 
+- **Supported platforms:** **macOS**, **Linux**, and **WSL2** _(native Windows support is on the roadmap)_
 - **Node.js >= 22.12.0**
 - **Git** with worktree support
 - Optional: **Docker Desktop / Docker Engine** with Docker Compose `>= 2.20.0` (required for `[state.*]` `docker-compose` `!override` support)
-- Optional: [**Worktrunk**](https://github.com/max-sixty/worktrunk) (`wt`) and [**portless**](https://github.com/vercel-labs/portless)
+- Optional: [**Worktrunk**](https://github.com/max-sixty/worktrunk) (`wt`) and [**portless**](https://github.com/vercel-labs/portless) (for portless HTTPS; note that Control Tower live traffic telemetry runs in built-in `:1355` HTTP mode and is currently shown as unavailable under `portless`)
 
 ## 1. Install `wtlane` Globally (Once Per Machine)
 
@@ -104,19 +105,20 @@ Choose whichever configuration mode fits your repo:
 ### Option A: Zero-Pollution Sidecar Config (Recommended for Shared / OSS Repos)
 
 ```sh
-wtlane init --global
+# Auto-detect Postgres / SQLite / Redis env signals and write active [state.*] blocks (env var names only, zero plaintext secrets)
+wtlane init --global --auto-isolate
 ```
 
-Creates a repository-keyed sidecar config under `~/.config/wtlane/repos/<repoKey>.toml` (with `artifact_storage: "state-dir"` and `env.output_mode = "none"`) — **zero files written inside the repository**, leaving `git status` and `.gitignore` completely untouched. Uncomment the `[state.*]` drivers (`postgres`, `redis`, `sqlite`, or `docker-compose`) you need.
+Creates a repository-keyed sidecar config under `~/.config/wtlane/repos/<repoKey>.toml` (with `artifact_storage: "state-dir"` and `env.output_mode = "none"`) — **zero files written inside the repository**, leaving `git status` and `.gitignore` completely untouched. Omit `--auto-isolate` (`wtlane init --global`) if you prefer commented templates to customize manually.
 
 ### Option B: Repo-Checked-In `wtlane.toml` (Team-Shared Config)
 
 ```sh
-wtlane init --with-wt
+wtlane init --auto-isolate --with-wt
 wtlane doctor --fix
 ```
 
-Creates `wtlane.toml` in the repository root, prints optional Worktrunk hooks (`.config/wt.toml`), and safely appends `.wtlane/` and `.env.wtlane` to `.gitignore`.
+Creates `wtlane.toml` in the repository root with auto-detected isolation blocks, prints optional Worktrunk hooks (`.config/wt.toml`), and `wtlane doctor --fix` automatically appends `.wtlane/` and `.env.wtlane` to `.gitignore` (while reporting actionable guidance for any other checks).
 
 Inspect which configuration layer is active at any time:
 

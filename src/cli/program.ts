@@ -360,16 +360,27 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--global",
       "Write a zero-pollution sidecar config to $WTLANE_CONFIG_DIR/repos/<repoKey>.toml",
     )
+    .option(
+      "--auto-isolate",
+      "Auto-detect Postgres, SQLite, and Redis env signals and write active [state.*] isolation blocks (env var names only, never plaintext credentials)",
+    )
     .option("--with-wt", "Output Worktrunk (.config/wt.toml) hook snippet")
     .option("--force", "Overwrite an existing configuration file")
     .option("--json", "Output machine-readable JSON envelope")
     .action(
-      async (cmdOpts: { global?: boolean; withWt?: boolean; force?: boolean; json?: boolean }) => {
+      async (cmdOpts: {
+        global?: boolean;
+        autoIsolate?: boolean;
+        withWt?: boolean;
+        force?: boolean;
+        json?: boolean;
+      }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
           const result = await runInit({
             cwd: baseCwd,
             global: Boolean(cmdOpts.global),
+            autoIsolate: Boolean(cmdOpts.autoIsolate),
             force: Boolean(cmdOpts.force),
             withWt: Boolean(cmdOpts.withWt),
             env: baseEnv,
@@ -382,6 +393,14 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               artifact_storage: result.artifactStorage,
               ...(result.repoKey ? { repo_key: result.repoKey } : {}),
               overwritten: result.overwritten,
+              auto_isolated: result.autoIsolated,
+              isolated_states: result.isolatedStates.map((s) => ({
+                name: s.stateName,
+                driver: s.driver,
+                strategy: s.strategy,
+                ...(s.urlEnv ? { url_env: s.urlEnv } : {}),
+                ...(s.source ? { source: s.source } : {}),
+              })),
               detected: {
                 project_name: result.detected.projectName,
                 has_package_json: result.detected.hasPackageJson,
@@ -409,6 +428,23 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               writeStdout(
                 `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
               );
+            }
+            if (result.autoIsolated) {
+              if (result.isolatedStates.length > 0) {
+                const summary = result.isolatedStates
+                  .map((s) => {
+                    const detail = s.urlEnv
+                      ? `${s.driver}/${s.strategy} via ${s.urlEnv}`
+                      : `${s.driver}/${s.strategy}`;
+                    return `${s.stateName} (${detail})`;
+                  })
+                  .join(", ");
+                writeStdout(`Auto-isolated state drivers: ${summary}\n`);
+              } else {
+                writeStdout(
+                  "Auto-isolate: no Postgres, SQLite, or Redis signals detected in .env/.env.local or project files.\n",
+                );
+              }
             }
             if (result.wtHooksSnippet) {
               writeStdout(`\nWorktrunk (.config/wt.toml) hooks:\n${result.wtHooksSnippet}\n`);
@@ -489,6 +525,17 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 aliases: result.aliases,
                 output_mode: result.delivery.outputMode,
                 env_file: result.delivery.targetPath,
+                ...(result.lifecycleCommands?.length
+                  ? {
+                      lifecycle_commands: result.lifecycleCommands.map((cmd) => ({
+                        state: cmd.stateName,
+                        driver: cmd.driver,
+                        step: cmd.step,
+                        command: cmd.command,
+                        duration_ms: cmd.durationMs,
+                      })),
+                    }
+                  : {}),
               },
               result.warnings,
             );
@@ -504,6 +551,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             const resourceSummary = formatResourcesList(result.resources);
             if (resourceSummary) {
               writeStdout(`  State: ${resourceSummary}\n`);
+            }
+            if (result.lifecycleCommands?.length) {
+              const cmdSummary = result.lifecycleCommands
+                .map((cmd) => `${cmd.stateName}.${cmd.step} (${cmd.durationMs}ms)`)
+                .join(", ");
+              writeStdout(`  Hooks: ${cmdSummary}\n`);
             }
             const routeEntries = Object.entries(result.routes);
             if (routeEntries.length > 0) {

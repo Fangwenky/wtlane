@@ -120,6 +120,10 @@ describe("wtlane CLI skeleton", () => {
     const configShowRes = await runCliBinary(cliBundlePath, ["config", "show", "--help"]);
     expect(configShowRes.code).toBe(0);
     expect(configShowRes.stdout).toContain("Usage: wtlane config show");
+    const initHelpRes = await runCliBinary(cliBundlePath, ["init", "--help"]);
+    expect(initHelpRes.code).toBe(0);
+    expect(initHelpRes.stdout).toContain("--auto-isolate");
+    expect(initHelpRes.stdout).toContain("--global");
     const mcpHelpRes = await runCliBinary(cliBundlePath, ["mcp", "--help"]);
     expect(mcpHelpRes.code).toBe(0);
     expect(mcpHelpRes.stdout).toContain("--allow-up");

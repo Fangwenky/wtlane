@@ -1,6 +1,12 @@
 export {
+  type AutoIsolatedStateSummary,
   buildDetectedEnvVars,
   buildZeroConfig,
+  type DetectedPostgresSignal,
+  type DetectedRedisSignal,
+  type DetectedSqliteSignal,
+  type DetectedStateSignals,
+  describeAutoIsolatedStates,
   detectProject,
   type ProjectDetectionResult,
   type RenderInitTomlOptions,

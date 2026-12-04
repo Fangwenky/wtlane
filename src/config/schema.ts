@@ -143,6 +143,10 @@ export const sqliteStateSchema = z
 export const redisStateSchema = z
   .object({
     driver: z.literal("redis"),
+    /**
+     * Isolation mode. Currently `"db-index"` (alias `"db_index"`) is implemented;
+     * `"key-prefix"` and `"instance"` are reserved and return `DRIVER_NOT_IMPLEMENTED` at runtime.
+     */
     mode: z.enum(["db-index", "db_index", "key-prefix", "instance"]).default("db-index"),
     strategy: z.enum(["db_index", "db-index"]).optional(),
     url_env: z.string().trim().min(1).default("REDIS_URL"),

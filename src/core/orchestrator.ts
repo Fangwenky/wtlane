@@ -1,7 +1,12 @@
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "../cli/output.js";
-import { detectProject, renderInitConfigToml } from "../config/auto-detect.js";
+import {
+  type AutoIsolatedStateSummary,
+  describeAutoIsolatedStates,
+  detectProject,
+  renderInitConfigToml,
+} from "../config/auto-detect.js";
 import {
   type ArtifactStorage,
   type ConfigSource,
@@ -28,7 +33,9 @@ import {
   allocateRedisDbIndex,
   createDefaultDriverRegistry,
   type DriverContext,
+  DriverError,
   type DriverRegistry,
+  type LifecycleCommandExecution,
   type RedisResourceMeta,
   resolveRedisTargetEndpoint,
   type StateTemplateValue,
@@ -194,6 +201,7 @@ export interface UpResult {
   readonly aliases: readonly string[];
   readonly env: Record<string, string>;
   readonly delivery: DeliverEnvResult;
+  readonly lifecycleCommands?: readonly LifecycleCommandExecution[];
   readonly warnings: readonly string[];
 }
 
@@ -351,44 +359,46 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       reservedResources,
     );
 
-    for (const [stateName, stateConfig] of stateEntries) {
-      if (stateConfig.driver !== "redis") {
-        continue;
-      }
-      const existingMeta = existing?.resources[stateName];
-      const existingKind = existingMeta?.kind ?? existingMeta?.driver;
-      const matchedExisting = existingKind === "redis" ? existingMeta : undefined;
-      const endpoint = resolveRedisTargetEndpoint(stateName, stateConfig, matchedExisting, {
-        baseVars,
-        hostEnv,
-      });
-      const lease = allocateRedisDbIndex({
-        stateName,
-        workspaceId: worktree.workspaceId,
-        host: endpoint.host,
-        port: endpoint.port,
-        range: endpoint.range,
-        registry: reservationView,
-        existingMeta: matchedExisting,
-      });
+    if (!worktree.isPrimary) {
+      for (const [stateName, stateConfig] of stateEntries) {
+        if (stateConfig.driver !== "redis") {
+          continue;
+        }
+        const existingMeta = existing?.resources[stateName];
+        const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+        const matchedExisting = existingKind === "redis" ? existingMeta : undefined;
+        const endpoint = resolveRedisTargetEndpoint(stateName, stateConfig, matchedExisting, {
+          baseVars,
+          hostEnv,
+        });
+        const lease = allocateRedisDbIndex({
+          stateName,
+          workspaceId: worktree.workspaceId,
+          host: endpoint.host,
+          port: endpoint.port,
+          range: endpoint.range,
+          registry: reservationView,
+          existingMeta: matchedExisting,
+        });
 
-      const meta: RedisResourceMeta = {
-        kind: "redis",
-        strategy: "db_index",
-        host: endpoint.host,
-        port: endpoint.port,
-        db: lease.db,
-      };
-      reservedRedisMeta[stateName] = meta;
-      reservedResources[stateName] = meta;
-      reservationView = withWorkspaceResourcesInView(
-        reservationView,
-        worktree,
-        slug,
-        allocation.slot,
-        allocation.ports,
-        reservedResources,
-      );
+        const meta: RedisResourceMeta = {
+          kind: "redis",
+          strategy: "db_index",
+          host: endpoint.host,
+          port: endpoint.port,
+          db: lease.db,
+        };
+        reservedRedisMeta[stateName] = meta;
+        reservedResources[stateName] = meta;
+        reservationView = withWorkspaceResourcesInView(
+          reservationView,
+          worktree,
+          slug,
+          allocation.slot,
+          allocation.ports,
+          reservedResources,
+        );
+      }
     }
 
     const now = new Date().toISOString();
@@ -433,6 +443,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const provisionedResources: Record<string, ResourceMetadata> = {};
   const stateTemplateVars: Record<string, Record<string, StateTemplateValue>> = {};
   const driverWarnings: string[] = [];
+  const executedLifecycleCommands: LifecycleCommandExecution[] = [];
 
   // Preserve any previously registered resources whose config blocks were
   // removed from wtlane.toml so they are never silently orphaned.
@@ -548,62 +559,108 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     }
 
     // Step 3: Unlocked State Drivers provisioning.
-    for (const [stateName, stateConfig] of stateEntries) {
-      const driver = driverRegistry.get(stateConfig.driver, stateName);
-      const existingMeta = preExistingResources[stateName];
-      const existingKind = existingMeta?.kind ?? existingMeta?.driver;
-      const reservedMeta = reservedRedisMeta[stateName];
-
-      const driverCtx: DriverContext = {
-        projectName: config.project.name,
-        workspaceId: worktree.workspaceId,
-        slug,
-        slot: allocation.slot,
-        worktreePath: worktree.path,
-        primaryWorktreePath: worktree.primaryWorktreePath,
-        repoCommonDir: worktree.gitCommonDir,
-        isPrimary: worktree.isPrimary,
-        ports: allocation.ports,
-        portEnvVars: buildPortEnvVars(config, allocation.ports),
-        baseVars,
-        hostEnv,
-        registry: registryView,
-        existingMeta,
-        reservedMeta,
-        forceTerminate: Boolean(options.forceTerminate),
-        artifactStorage,
-        ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-      };
-
-      const provisionResult =
-        options.resetState && existingMeta && existingKind === stateConfig.driver
-          ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
-          : await driver.provision(stateName, stateConfig, driverCtx);
-
-      provisionedResources[stateName] = provisionResult.meta;
-      stateTemplateVars[stateName] = provisionResult.templateVars;
-      if (provisionResult.warnings?.length) {
-        driverWarnings.push(...provisionResult.warnings);
+    // Primary worktree keeps its original databases, SQLite files, Redis DB 0,
+    // and primary Compose stack untouched — skip isolation provisioning/cloning.
+    if (worktree.isPrimary) {
+      if (options.resetState && stateEntries.length > 0) {
+        driverWarnings.push(
+          "Skipped --reset-state on primary worktree: primary databases, SQLite files, Redis DB 0, and primary Docker Compose state are preserved untouched.",
+        );
       }
-      if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
-        newlyCreated.push({
-          name: stateName,
-          config: stateConfig,
-          meta: provisionResult.meta,
-        });
+      for (const [stateName, stateConfig] of stateEntries) {
+        const driver = driverRegistry.get(stateConfig.driver, stateName);
+        const driverCtx: DriverContext = {
+          projectName: config.project.name,
+          workspaceId: worktree.workspaceId,
+          slug,
+          slot: allocation.slot,
+          worktreePath: worktree.path,
+          primaryWorktreePath: worktree.primaryWorktreePath,
+          repoCommonDir: worktree.gitCommonDir,
+          isPrimary: true,
+          ports: allocation.ports,
+          portEnvVars: buildPortEnvVars(config, allocation.ports),
+          baseVars,
+          hostEnv,
+          registry: registryView,
+          artifactStorage,
+          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+        };
+        try {
+          stateTemplateVars[stateName] = await driver.resolveTemplateVars(
+            stateName,
+            stateConfig,
+            undefined,
+            driverCtx,
+          );
+        } catch (error) {
+          if (error instanceof DriverError && error.code === "PG_URL_MISSING") {
+            continue;
+          }
+          throw error;
+        }
       }
+    } else {
+      for (const [stateName, stateConfig] of stateEntries) {
+        const driver = driverRegistry.get(stateConfig.driver, stateName);
+        const existingMeta = preExistingResources[stateName];
+        const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+        const reservedMeta = reservedRedisMeta[stateName];
 
-      registryView = withWorkspaceResourcesInView(
-        registryView,
-        worktree,
-        slug,
-        allocation.slot,
-        allocation.ports,
-        {
-          ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
-          ...provisionedResources,
-        },
-      );
+        const driverCtx: DriverContext = {
+          projectName: config.project.name,
+          workspaceId: worktree.workspaceId,
+          slug,
+          slot: allocation.slot,
+          worktreePath: worktree.path,
+          primaryWorktreePath: worktree.primaryWorktreePath,
+          repoCommonDir: worktree.gitCommonDir,
+          isPrimary: worktree.isPrimary,
+          ports: allocation.ports,
+          portEnvVars: buildPortEnvVars(config, allocation.ports),
+          baseVars,
+          hostEnv,
+          registry: registryView,
+          existingMeta,
+          reservedMeta,
+          forceTerminate: Boolean(options.forceTerminate),
+          artifactStorage,
+          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+        };
+
+        const provisionResult =
+          options.resetState && existingMeta && existingKind === stateConfig.driver
+            ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
+            : await driver.provision(stateName, stateConfig, driverCtx);
+
+        provisionedResources[stateName] = provisionResult.meta;
+        stateTemplateVars[stateName] = provisionResult.templateVars;
+        if (provisionResult.warnings?.length) {
+          driverWarnings.push(...provisionResult.warnings);
+        }
+        if (provisionResult.lifecycleCommands?.length) {
+          executedLifecycleCommands.push(...provisionResult.lifecycleCommands);
+        }
+        if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
+          newlyCreated.push({
+            name: stateName,
+            config: stateConfig,
+            meta: provisionResult.meta,
+          });
+        }
+
+        registryView = withWorkspaceResourcesInView(
+          registryView,
+          worktree,
+          slug,
+          allocation.slot,
+          allocation.ports,
+          {
+            ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
+            ...provisionedResources,
+          },
+        );
+      }
     }
 
     // Step 4: Compute unified routes (`{{routes.<name>.{url,host,hostname,protocol}}}`) & render env.
@@ -768,6 +825,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       aliases: registeredAliases,
       env: rendered.mergedVars,
       delivery,
+      ...(executedLifecycleCommands.length > 0
+        ? { lifecycleCommands: executedLifecycleCommands }
+        : {}),
       warnings,
     };
   } catch (error) {
@@ -859,7 +919,13 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   }
 
   if (snapshotEntry && Object.keys(snapshotEntry.resources).length > 0) {
-    if (keepState) {
+    if (worktree.isPrimary) {
+      // Primary worktree guard: never drop, flush, or delete primary DBs,
+      // primary SQLite files, Redis DB 0, or primary Compose stacks/volumes.
+      teardownWarnings.push(
+        "Skipped state resource teardown on primary worktree to protect primary databases, SQLite files, Redis DB 0, and primary Docker Compose state.",
+      );
+    } else if (keepState) {
       Object.assign(keptResources, snapshotEntry.resources);
     } else {
       const baseVars = resolved
@@ -1309,12 +1375,21 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
       ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
     };
 
-    const vars = await driver.resolveTemplateVars(stateName, stateConfig, matchedMeta, driverCtx);
+    let vars: Record<string, StateTemplateValue>;
+    try {
+      vars = await driver.resolveTemplateVars(stateName, stateConfig, matchedMeta, driverCtx);
+    } catch (error) {
+      if (worktree.isPrimary && error instanceof DriverError && error.code === "PG_URL_MISSING") {
+        continue;
+      }
+      throw error;
+    }
     stateContext[stateName] = vars;
 
     // Track previewed Redis DB lease in memory so multiple Redis state entries
     // in the same config preview distinct DB indices without touching disk.
     if (
+      !worktree.isPrimary &&
       stateConfig.driver === "redis" &&
       !matchedMeta &&
       typeof vars.db === "string" &&
@@ -1564,6 +1639,7 @@ export interface InitOptions {
   readonly force?: boolean;
   readonly withWt?: boolean;
   readonly global?: boolean;
+  readonly autoIsolate?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly homeDir?: string;
   readonly configDir?: string;
@@ -1583,6 +1659,8 @@ export interface InitResult {
   readonly artifactStorage: ArtifactStorage;
   readonly repoKey: string | null;
   readonly overwritten: boolean;
+  readonly autoIsolated: boolean;
+  readonly isolatedStates: readonly AutoIsolatedStateSummary[];
   readonly detected: InitDetectionSummary;
   readonly gitignoreSuggestions: readonly string[];
   readonly wtHooksSnippet: string | null;
@@ -1595,6 +1673,7 @@ pre-remove = "wtlane down"`;
 export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   const targetDir = path.resolve(options.cwd ?? process.cwd());
   const isGlobal = Boolean(options.global);
+  const autoIsolate = Boolean(options.autoIsolate);
   const hostEnv = options.env ?? process.env;
 
   if (isGlobal) {
@@ -1619,6 +1698,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     const tomlContent = renderInitConfigToml(detection, {
       global: true,
       globalConfig: loadedGlobal.config,
+      autoIsolate,
     });
 
     // Guarantee the generated sidecar draft strictly passes wtlane.toml v1 schema validation.
@@ -1629,6 +1709,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
 
     const effectiveServices =
       loadedGlobal.config.ports.slot_size < 2 ? ["web"] : detection.detectedServices;
+    const isolatedStates = autoIsolate ? describeAutoIsolatedStates(detection) : [];
 
     return {
       configPath,
@@ -1636,6 +1717,8 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       artifactStorage: "state-dir",
       repoKey,
       overwritten: alreadyExists,
+      autoIsolated: autoIsolate,
+      isolatedStates,
       detected: {
         projectName: detection.projectName,
         hasPackageJson: detection.hasPackageJson,
@@ -1658,13 +1741,30 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     );
   }
 
-  const detection = await detectProject(targetDir);
-  const tomlContent = renderInitConfigToml(detection, { global: false });
+  let detectionRoot = targetDir;
+  if (autoIsolate) {
+    try {
+      const wt = await detectWorktree(targetDir);
+      if (!wt.isPrimary) {
+        detectionRoot = wt.primaryWorktreePath;
+      }
+    } catch {
+      // Non-git directory: inspect targetDir directly.
+    }
+  }
+
+  const detection = await detectProject(detectionRoot);
+  const tomlContent = renderInitConfigToml(detection, {
+    global: false,
+    autoIsolate,
+  });
 
   // Guarantee the generated draft strictly passes wtlane.toml v1 schema validation.
   parseWtlaneConfig(tomlContent, configPath);
 
   await writeFileAtomic(configPath, tomlContent, { mode: 0o644 });
+
+  const isolatedStates = autoIsolate ? describeAutoIsolatedStates(detection) : [];
 
   return {
     configPath,
@@ -1672,6 +1772,8 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     artifactStorage: "worktree",
     repoKey: null,
     overwritten: alreadyExists,
+    autoIsolated: autoIsolate,
+    isolatedStates,
     detected: {
       projectName: detection.projectName,
       hasPackageJson: detection.hasPackageJson,

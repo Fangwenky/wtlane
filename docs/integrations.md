@@ -149,8 +149,8 @@ Installed by default via `wtlane setup` (pass `--no-hooks` to skip; `--with-hook
 
 ### Performance, Safety & Modes
 
-- **`< 5ms` Fast Short-Circuit**: Walks upward from `cwd` using local `lstat` only (zero `git` subprocesses). Non-Git directories and primary worktrees (`.git` directory) exit `0` immediately; only linked git worktrees (`.git` regular file) are evaluated.
-- **High-Confidence Matching Only**: Matches unwrapped dev servers (`pnpm dev`, `npm run dev`, `yarn dev`, `bun run dev`, `next dev`, `vite`, `uvicorn`, `flask run`), DB migrations (`prisma migrate`, `drizzle-kit`, `alembic upgrade`), and `docker compose up`. Benign commands (`git`, `ls`, `rg`, `tsc`, `biome`, unit tests) and commands already wrapped with `wtlane exec` pass through silently.
+- **`< 5ms` Fast Short-Circuit**: Walks upward from `cwd` using local `lstat` + bounded `.git` file header inspection only (zero `git` subprocesses). Non-Git directories, primary worktrees (`.git` directory), and Git submodules (`gitdir:` pointing to `.../modules/...`) exit `0` immediately; only real linked git worktrees (`gitdir:` pointing to `.../worktrees/<name>`) are evaluated.
+- **High-Confidence Matching Only**: Matches unwrapped dev servers (`pnpm/npm/yarn/bun dev`, `next dev`, `vite`, `uvicorn`, `flask run`, `go run`, `air`, `cargo run`, `mvn spring-boot:run`, `gradle bootRun`, `php artisan serve`, `mix phx.server`, `turbo dev`, `nx serve`, `make dev`, `just dev`, `tsx watch`, `nodemon`), DB migrations (`prisma migrate`, `drizzle-kit`, `alembic upgrade`, `goose up/down/reset`, `sqlx migrate/database`, `php artisan migrate`, `mix ecto.migrate`), integration/E2E test runners (`vitest`, `jest`, `pytest`, `go test`, `cargo test`, `playwright test`), and `docker compose up`. Benign static/read-only commands (`git`, `ls`, `rg`, `tsc`, `eslint`, `biome`, `go fmt/vet`, `cargo check/clippy/fmt`) and commands already wrapped with `wtlane exec` pass through silently.
 - **`advise` (Default) vs `enforce` (Opt-in)**: Configured via `~/.config/wtlane/config.toml` under `[hooks].mode`:
 
   ```toml
@@ -221,11 +221,11 @@ wtlane proxy stop
 
 ### `wtlane ui` Hosting Modes
 
-| Proxy Mode / Flags                            | Control Tower URL                    | Lifecycle & Notes                                                                                                                    |
-| --------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `builtin` (default fallback `:1355`)          | `http://wtlane.localhost:1355/`      | Embedded inside the built-in proxy with zero extra process and real-time traffic telemetry (`wtlane ui --stop` preserves the proxy). |
-| `portless`                                    | `http(s)://wtlane.localhost:<port>/` | Runs a detached loopback UI server + `portless alias wtlane <uiPort> --force`; degrades gracefully to `127.0.0.1` if alias fails.    |
-| `--port <n>`, `--foreground`, or `mode="off"` | `http://127.0.0.1:<uiPort>/`         | Strictly binds loopback `127.0.0.1`; `--foreground` refuses to overwrite a running background UI daemon until `wtlane ui --stop`.    |
+| Proxy Mode / Flags                            | Control Tower URL                    | Lifecycle & Notes                                                                                                                                                    |
+| --------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `builtin` (default fallback `:1355` HTTP)     | `http://wtlane.localhost:1355/`      | Embedded inside the built-in local HTTP proxy with zero extra process and real-time traffic telemetry (`wtlane ui --stop` preserves the proxy).                      |
+| `portless` (portless HTTPS when enabled)      | `http(s)://wtlane.localhost:<port>/` | Runs a detached loopback UI server + `portless alias wtlane <uiPort> --force`; live Control Tower traffic stream is currently shown as unavailable under `portless`. |
+| `--port <n>`, `--foreground`, or `mode="off"` | `http://127.0.0.1:<uiPort>/`         | Strictly binds loopback `127.0.0.1`; `--foreground` refuses to overwrite a running background UI daemon until `wtlane ui --stop`.                                    |
 
 ### Security Guardrails
 

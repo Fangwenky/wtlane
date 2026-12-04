@@ -93,7 +93,10 @@ export function classifyCliError(error: unknown): {
     return {
       code: "PRIMARY_DB_FUSE",
       message: error.message,
-      details: { violations: error.violations },
+      details: {
+        violations: error.violations,
+        ...(error.nextSteps.length > 0 ? { next_steps: error.nextSteps } : {}),
+      },
       exitCode: 1,
     };
   }

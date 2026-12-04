@@ -610,7 +610,7 @@ function buildToolErrorPayload(error: unknown): {
         code: classified.code,
         message: sanitizeDiagnosticText(classified.message),
         remediation:
-          'Run "wtlane init --global" to generate a zero-pollution sidecar isolation config, or configure isolated state drivers in wtlane.toml.',
+          'Run "wtlane init --global --auto-isolate" to automatically generate a zero-pollution sidecar isolation config (leaving your repository untouched), or configure isolated [state.*] drivers in wtlane.toml.',
         details: {
           violations: error.violations.map((violation) => ({
             kind: violation.kind,
@@ -619,6 +619,7 @@ function buildToolErrorPayload(error: unknown): {
             target: sanitizeDiagnosticText(violation.target),
             message: sanitizeDiagnosticText(violation.message),
           })),
+          ...(error.nextSteps.length > 0 ? { next_steps: error.nextSteps } : {}),
         },
       },
     };

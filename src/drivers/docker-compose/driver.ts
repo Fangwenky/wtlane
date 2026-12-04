@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access } from "node:fs/promises";
+import path from "node:path";
 import { promisify } from "node:util";
 import { WTLANE_DB_PREFIX } from "../../config/constants.js";
 import type { DockerComposeStateConfig } from "../../config/schema.js";
@@ -754,6 +755,36 @@ function buildComposeTemplateVars(params: {
   };
 }
 
+function resolvePrimaryComposeProjectName(ctx: DriverContext): string {
+  const fromBase = ctx.baseVars.COMPOSE_PROJECT_NAME?.trim();
+  if (fromBase && fromBase.length > 0) {
+    return fromBase;
+  }
+  return sanitizeProjectSegment(path.basename(ctx.primaryWorktreePath)) || "app";
+}
+
+function buildPrimaryComposeResult(
+  config: DockerComposeStateConfig,
+  ctx: DriverContext,
+): DriverProvisionResult<DockerComposeResourceMeta> {
+  const projectName = resolvePrimaryComposeProjectName(ctx);
+  return {
+    meta: {
+      kind: "docker-compose",
+      project_name: projectName,
+      compose_files: [...config.compose_files],
+      down_volumes: false,
+    },
+    templateVars: buildComposeTemplateVars({
+      projectName,
+      overrideFile: "",
+      config,
+      ports: ctx.ports,
+    }),
+    created: false,
+  };
+}
+
 export class DockerComposeDriver
   implements StateDriver<DockerComposeStateConfig, DockerComposeResourceMeta>
 {
@@ -830,6 +861,10 @@ export class DockerComposeDriver
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<DockerComposeResourceMeta>> {
     this.validateConfig(name, config);
+
+    if (ctx.isPrimary) {
+      return buildPrimaryComposeResult(config, ctx);
+    }
 
     const sanitizedHostEnv = sanitizeComposeHostEnv(ctx.hostEnv);
     await assertDockerComposeVersion(this.runner, sanitizedHostEnv, name);
@@ -1120,6 +1155,9 @@ export class DockerComposeDriver
     meta: DockerComposeResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverTeardownResult> {
+    if (ctx.isPrimary) {
+      return {};
+    }
     return this.runTeardownInternal(name, config, meta, ctx, false);
   }
 
@@ -1129,6 +1167,9 @@ export class DockerComposeDriver
     meta: DockerComposeResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<DockerComposeResourceMeta>> {
+    if (ctx.isPrimary) {
+      return buildPrimaryComposeResult(config, ctx);
+    }
     const teardownResult = await this.runTeardownInternal(name, config, meta, ctx, true);
     const provisioned = await this.provision(name, config, ctx);
     const mergedWarnings = [...(teardownResult.warnings ?? []), ...(provisioned.warnings ?? [])];
@@ -1202,6 +1243,10 @@ export class DockerComposeDriver
     ctx: DriverContext,
   ): Promise<Record<string, StateTemplateValue>> {
     this.validateConfig(name, config);
+
+    if (ctx.isPrimary) {
+      return buildPrimaryComposeResult(config, ctx).templateVars;
+    }
 
     const projectName = this.resolveProjectName(name, config, meta, ctx);
     let overrideFile: string;

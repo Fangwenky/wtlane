@@ -331,6 +331,46 @@ function buildRedisTemplateVars(
   };
 }
 
+function extractPrimaryRedisDb(url: URL): number {
+  const pathSegment = url.pathname.replace(/^\/+/, "").split("/")[0]?.trim() ?? "";
+  if (/^\d+$/.test(pathSegment)) {
+    const parsed = Number.parseInt(pathSegment, 10);
+    if (parsed >= 0 && parsed <= 15) {
+      return parsed;
+    }
+  }
+  for (const [key, value] of url.searchParams.entries()) {
+    if (key.toLowerCase() === "db" && /^\d+$/.test(value.trim())) {
+      const parsed = Number.parseInt(value.trim(), 10);
+      if (parsed >= 0 && parsed <= 15) {
+        return parsed;
+      }
+    }
+  }
+  return 0;
+}
+
+function buildPrimaryRedisResult(
+  name: string,
+  config: RedisStateConfig,
+  ctx: DriverContext,
+): DriverProvisionResult<RedisResourceMeta> {
+  const conn = resolveRedisUrls(name, config, ctx.existingMeta, ctx);
+  const primaryDb = extractPrimaryRedisDb(conn.templateBaseUrl);
+  const meta: RedisResourceMeta = {
+    kind: "redis",
+    strategy: "db_index",
+    host: conn.host,
+    port: conn.port,
+    db: primaryDb,
+  };
+  return {
+    meta,
+    templateVars: buildRedisTemplateVars(meta, conn.templateBaseUrl),
+    created: false,
+  };
+}
+
 export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceMeta> {
   readonly kind = "redis" as const;
   private readonly clientFactory: RedisClientFactory;
@@ -347,8 +387,8 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
       throw new DriverError(
         "DRIVER_NOT_IMPLEMENTED",
         "redis",
-        `Redis state "${name}" strategy "${rawStrategy}" is not implemented in M2; use "db-index" / "db_index"`,
-        { stateName: name },
+        `Redis state "${name}" mode "${rawStrategy}" is not implemented yet; currently only "db-index" (alias "db_index") is supported`,
+        { stateName: name, details: { supported_modes: ["db-index", "db_index"] } },
       );
     }
     resolveRedisDbRange(config, name);
@@ -389,6 +429,10 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<RedisResourceMeta>> {
     this.validateConfig(name, config);
+
+    if (ctx.isPrimary) {
+      return buildPrimaryRedisResult(name, config, ctx);
+    }
 
     const range = resolveRedisDbRange(config, name);
     const conn = resolveRedisUrls(name, config, ctx.existingMeta, ctx);
@@ -438,6 +482,10 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
     meta: RedisResourceMeta,
     ctx: DriverContext,
   ): Promise<DriverTeardownResult | undefined> {
+    if (ctx.isPrimary) {
+      return undefined;
+    }
+
     const registryMeta =
       ctx.existingMeta ?? ctx.registry.workspaces[ctx.workspaceId]?.resources[name];
     const targetDb = getMetaDbIndex(meta) ?? -1;
@@ -472,6 +520,10 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
     ctx: DriverContext,
   ): Promise<DriverProvisionResult<RedisResourceMeta>> {
     this.validateConfig(name, config);
+
+    if (ctx.isPrimary) {
+      return buildPrimaryRedisResult(name, config, ctx);
+    }
 
     // Keep the existing DB lease and only flush the isolated logical DB.
     await this.teardown(name, config, meta, ctx);
@@ -533,6 +585,9 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
     ctx: DriverContext,
   ): Promise<Record<string, string>> {
     this.validateConfig(name, config);
+    if (ctx.isPrimary) {
+      return buildPrimaryRedisResult(name, config, ctx).templateVars as Record<string, string>;
+    }
     const range = resolveRedisDbRange(config, name);
     const conn = resolveRedisUrls(name, config, meta, ctx);
 
