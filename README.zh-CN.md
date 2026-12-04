@@ -21,6 +21,14 @@ _`git worktree` 只隔离了代码——真正天天炸的端口、数据库、�
 
 ---
 
+## 一句话让 AI Agent 自动配好
+
+正在用 Claude Code、Codex、Cursor、Windsurf 或 Antigravity？点右上角复制下面这句发给 Agent，即可自动完成安装与配置：
+
+```text
+请先阅读 https://github.com/Fangwenky/wtlane 中的 docs/quickstart.md 和 docs/configuration.md，安装 wtlane，扫描当前仓库的 dev 脚本、端口、.env、Docker Compose 以及 Postgres/Redis/SQLite 服务，为本仓库定制生成 wtlane.toml 并更新 .gitignore（不要修改现有 docker-compose.yml，也不要触碰主库数据；按需接入 wtlane mcp），然后运行 `wtlane doctor` 校验配置无误，并总结如何在此仓库并行启动和管理多个 worktree。
+```
+
 ## 为什么需要 `wtlane`？
 
 同时开几个分支、让多个 AI Coding Agent 并行干活很爽——直到你的本地运行环境开始自己打架。

@@ -21,6 +21,14 @@ _`git worktree` が隔離するのはコードだけ。毎回ぶつかるポー�
 
 ---
 
+## プロンプト 1 つで AI エージェントに自動セットアップ
+
+Claude Code・Codex・Cursor・Windsurf・Antigravity をお使いなら、右上のコピーボタンから下のプロンプトをそのまま投げるだけで導入が完了します：
+
+```text
+https://github.com/Fangwenky/wtlane の docs/quickstart.md と docs/configuration.md を確認し、wtlane をインストールしたうえで、このリポジトリの dev スクリプト・ポート・.env・Docker Compose・Postgres/Redis/SQLite サービスを調査してください。既存の docker-compose.yml は変更せずメイン DB のデータにも触れずに、このリポジトリに最適化した wtlane.toml の生成と .gitignore の更新（必要に応じて wtlane mcp の設定も）を行い、最後に `wtlane doctor` で検証して、ここで複数の worktree を並列起動・管理する方法をまとめてください。
+```
+
 ## なぜ `wtlane` なのか？
 
 複数ブランチや AI コーディングエージェントを並列で走らせるのは最高です——ローカル環境どうしが正面衝突するまでは。
