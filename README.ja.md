@@ -55,7 +55,7 @@ Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf �
 
 > **114 番目の worktree 切替ツールを作るつもりはありません。** いま使っている `wt`・`portless`・コーディングエージェントが、そのまま並列で気持ちよく動くための最後のピースです。
 
-## 開発者が `wtlane` を手放せなくなる 6 つの理由
+## 開発者が `wtlane` を手放せなくなる 7 つの理由
 
 1. **メイン DB 誤爆ヒューズ（Primary-State Fuse）**
    `localhost` / `127.0.0.1` / `::1` / `0.0.0.0`、PostgreSQL の `search_path`、SQLite の相対パス／シンボリックリンク、`COMPOSE_PROJECT_NAME` を正規化して突合。linked worktree がメイン DB やメイン Compose スタックを指した瞬間にヒューズが落ちて強制停止します（明示的な `--unsafe-allow-primary-state` 指定時のみ強い警告付きで通過）。
@@ -78,6 +78,9 @@ Claude Code・Codex・Cursor・Gemini CLI・Antigravity・OpenCode・Windsurf �
 
 6. **AI コーディングエージェント前提の設計**
    全コマンドで一貫した `--json` 出力に対応。さらに副作用ゼロ・完全読み取り専用の `wtlane mcp` サーバーを内蔵し、`PGPASSWORD`・認証情報/Secret Webhook URL・libpq `password=...`・API トークンを自動マスク。エージェントが `localhost:3000` を当てずっぽうで叩くことはもうありません。
+
+7. **内蔵 Web コントロールタワー（`wtlane ui`）＆ ライブターミナル監視（`wtlane top`）**
+   `wtlane ui` で依存ゼロのマルチレーン Web コントロールタワー（`http://wtlane.localhost:1355`）を起動し、SSE によるポート死活監視・クリック可能な `.localhost` ルート・マスク済みプロキシトラフィック・読み取り専用 Doctor 診断・安全な停止／GC を一元管理できます。ターミナル上では `wtlane top` で全リポジトリのレーンをリアルタイム監視できます。
 
 ## 30 秒クイックスタート
 
@@ -208,6 +211,8 @@ port_ref = "api"
 | `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | ポート割当、ステートドライバー起動、ルート登録、隔離 `.env` 出力                                                                         |
 | `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 隔離状態の破棄、ルート解除、ポート解放、生成 env のクリーンアップ                                                                        |
 | `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | ワークスペース、ポート、状態リソース、プロキシ種別、`.localhost` URL を表示                                                              |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | 稼働中レーン・ポート死活・プロキシトラフィックをリアルタイム監視する依存ゼロのターミナルダッシュボード                                   |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | 内蔵マルチレーン Web コントロールタワー（`http://wtlane.localhost:1355`）を起動または停止                                                |
 | `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 隔離環境変数を出力（`eval "$(wtlane env)"`）                                                                                             |
 | `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 隔離環境変数をメモリ注入して任意のコマンドを実行                                                                                         |
 | `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | ローカル HTTP/WS リバースプロキシ（`portless` または内蔵 `:1355`）を管理                                                                 |

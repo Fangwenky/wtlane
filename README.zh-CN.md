@@ -79,6 +79,9 @@ _AI Native 时代的多 Agent 协作环境——一个仓库，N 个 Agent 并�
 6. **为 AI Coding Agent 原生设计**
    全部生命周期命令统一提供 `--json` 机器可读输出；内置零副作用、严格只读的 `wtlane mcp` 服务，默认自动脱敏 `PGPASSWORD`、带凭据/Secret Webhook URL、libpq `password=...` 以及各类 API Token——让 Agent 精准拿到当前车道的端口与域名，再也不瞎猜 `localhost:3000`。
 
+7. **内置零依赖 Web 控制塔（`wtlane ui`）与终端实时看板（`wtlane top`）**
+   运行 `wtlane ui` 即刻打开瑞士极简风多车道 Web 控制塔（`http://wtlane.localhost:1355`），支持实时 SSE 端口探活、`.localhost` 路由直达、脱敏代理流量流、只读 Doctor 体检以及受控停机与 GC 回收；也可在终端运行 `wtlane top` 零依赖实时总览全机所有仓库车道。
+
 ## 30 秒上手
 
 ### Worktrunk + `wtlane` + `portless` 组合拳
@@ -208,6 +211,8 @@ port_ref = "api"
 | `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 分配端口、拉起隔离状态驱动、注册路由并输出环境变量                                                                |
 | `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 销毁隔离状态、注销路由、释放端口并清理环境文件                                                                    |
 | `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 查看活跃工作区、端口、状态资源、代理后端和 `.localhost` 域名                                                      |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | 打开零依赖终端实时看板，监控多车道端口健康度与代理流量                                                            |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | 启动或停止内置多车道 Web 控制塔（`http://wtlane.localhost:1355`）                                                 |
 | `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 导出隔离环境变量（`eval "$(wtlane env)"`）                                                                        |
 | `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 在内存中注入隔离环境变量并执行任意命令                                                                            |
 | `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 管理本地 HTTP/WS 反向代理（`portless` 或内置 `:1355`）                                                            |

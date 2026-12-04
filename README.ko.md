@@ -55,7 +55,7 @@ Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를
 
 > **114번째 worktree 스위처를 만들려는 게 아닙니다.** 이미 쓰고 있는 `wt`, `portless`, 코딩 에이전트가 서로 발을 밟지 않고 병렬로 돌아가게 만드는 빠진 퍼즐 조각입니다.
 
-## 개발자들이 `wtlane`을 계속 쓰는 6가지 이유
+## 개발자들이 `wtlane`을 계속 쓰는 7가지 이유
 
 1. **메인 DB 보호 퓨즈 (Primary-State Fuse)**
    `localhost` / `127.0.0.1` / `::1` / `0.0.0.0`, PostgreSQL `search_path`, SQLite 상대·심볼릭 링크 경로, `COMPOSE_PROJECT_NAME`을 모두 정규화해 비교합니다. linked worktree가 메인 DB나 메인 Compose 스택을 가리키면 즉시 퓨즈를 내려 실행을 차단합니다 (`--unsafe-allow-primary-state` 명시 시에만 강한 경고와 함께 통과).
@@ -78,6 +78,9 @@ Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode 또는 Windsurf를
 
 6. **AI 코딩 에이전트를 위해 처음부터 설계**
    모든 라이프사이클 명령이 일관된 `--json` 출력을 지원합니다. 부작용 없는 완전 읽기 전용 `wtlane mcp` 서버는 `PGPASSWORD`, 시크릿 웹훅/자격 증명 URL, libpq `password=...`, API 토큰을 자동 마스킹해 주므로, 에이전트가 `localhost:3000`을 찍지 않고 정확한 차선 포트와 URL을 읽습니다.
+
+7. **내장 Web 컨트롤 타워 (`wtlane ui`) & 실시간 터미널 대시보드 (`wtlane top`)**
+   `wtlane ui`를 실행하면 외부 의존성 없는 멀티 레인 Web 컨트롤 타워(`http://wtlane.localhost:1355`)가 열려 실시간 SSE 포트 프로브, 클릭 가능한 `.localhost` 라우트, 마스킹된 프록시 트래픽, 읽기 전용 Doctor 진단, 안전한 레인 종료/GC를 한눈에 관리할 수 있습니다. 터미널에서는 `wtlane top`으로 모든 저장소의 레인을 실시간 모니터링하세요.
 
 ## 30초 빠른 시작
 
@@ -208,6 +211,8 @@ port_ref = "api"
 | `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 포트 할당, 상태 드라이버 기동, 라우트 등록, 격리 env 생성                                                                   |
 | `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | 격리 상태 정리, 라우트 해제, 포트 반환, env 파일 정리                                                                       |
 | `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | 워크스페이스, 포트, 상태 리소스, 프록시 백엔드, `.localhost` URL 조회                                                       |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | 활성 레인, 포트 헬스, 프록시 트래픽을 실시간 표시하는 무의존성 터미널 대시보드                                              |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | 내장 멀티 레인 Web 컨트롤 타워(`http://wtlane.localhost:1355`) 실행 또는 종료                                               |
 | `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 격리 환경 변수 출력 (`eval "$(wtlane env)"`)                                                                                |
 | `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 격리 환경 변수를 메모리에 주입해 임의의 명령 실행                                                                           |
 | `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | 로컬 HTTP/WS 리버스 프록시(`portless` 또는 내장 `:1355`) 제어                                                               |

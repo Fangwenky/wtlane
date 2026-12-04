@@ -21,6 +21,7 @@ export {
   SAFE_CONTROL_TOWER_URL_PATTERN,
   UiUrlSecurityError,
 } from "./open-browser.js";
+export { renderControlTowerPage } from "./page.js";
 export {
   DEFAULT_PROBE_CONCURRENCY,
   DEFAULT_PROBE_TIMEOUT_MS,
@@ -54,6 +55,7 @@ export {
   type EnsureControlTowerOptions,
   type EnsureControlTowerResult,
   ensureControlTowerRunning,
+  type ForegroundUiServerOptions,
   formatControlTowerUrl,
   parseUiPidMetadata,
   type RunningStandaloneUiServer,
@@ -62,6 +64,7 @@ export {
   type StandaloneUiServerOptions,
   type StopUiServerOptions,
   type StopUiServerResult,
+  startForegroundUiServer,
   startStandaloneUiServer,
   stopStandaloneUiServer,
   type UiHostingMode,

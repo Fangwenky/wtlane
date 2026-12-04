@@ -55,7 +55,7 @@ Un solo `wtlane.toml` declarativo + `wtlane exec -- pnpm dev`, y cada worktree s
 
 > **No es el 114.º gestor de worktrees**: es la capa que faltaba para que tus `wt`, `portless` y agentes de programación puedan correr en paralelo de verdad.
 
-## 6 razones por las que los devs se quedan con `wtlane`
+## 7 razones por las que los devs se quedan con `wtlane`
 
 1. **Fusible de Estado Principal (Primary-State Fuse)**
    Normaliza `localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, `search_path` de PostgreSQL, rutas relativas/symlinks de SQLite y `COMPOSE_PROJECT_NAME`. Si un worktree enlazado apunta por error a tu base principal o a tu stack Compose principal, `wtlane` dispara el fusible y detiene la ejecución (solo `--unsafe-allow-primary-state` permite saltarlo, siempre con advertencias explícitas).
@@ -78,6 +78,9 @@ Un solo `wtlane.toml` declarativo + `wtlane exec -- pnpm dev`, y cada worktree s
 
 6. **Diseñado de serie para agentes de programación con IA**
    Todos los comandos ofrecen salida `--json` uniforme y `wtlane mcp` levanta un servidor MCP stdio estrictamente de solo lectura que redacta automáticamente `PGPASSWORD`, URLs con credenciales o webhooks secretos, contraseñas libpq (`password=...`) y tokens de API—para que el agente lea el puerto y la URL exactos de su carril en lugar de adivinar `localhost:3000`.
+
+7. **Torre de Control Web integrada (`wtlane ui`) y monitor en terminal (`wtlane top`)**
+   Ejecuta `wtlane ui` para abrir la Torre de Control Web multi-carril sin dependencias (`http://wtlane.localhost:1355`) con sondas de puertos en vivo vía SSE, enlaces directos `.localhost`, tráfico de proxy saneado, diagnósticos Doctor de solo lectura y parada/GC seguros—o usa `wtlane top` para ver todos los carriles en tiempo real desde la terminal.
 
 ## Inicio rápido en 30 segundos
 
@@ -208,6 +211,8 @@ port_ref = "api"
 | `wtlane up [--worktree <path>] [--config <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Asigna puertos, levanta drivers de estado, registra rutas y genera env aislado                                                 |
 | `wtlane down [--worktree <path>] [--config <path>] [--keep-state] [--json]`                                                                | Desmonta estado aislado, elimina rutas, libera puertos y limpia env                                                            |
 | `wtlane status [--all] [--worktree <path>] [--config <path>] [--json]`                                                                     | Muestra workspaces, puertos, recursos de estado, proxy activo y URLs `.localhost`                                              |
+| `wtlane top [--interval <ms>] [--once] [--repo] [--json]`                                                                                  | Abre el panel en vivo de terminal sin dependencias para carriles activos, puertos y tráfico del proxy                          |
+| `wtlane ui [--port <n>] [--no-open] [--foreground] [--stop] [--json]`                                                                      | Inicia o detiene la Torre de Control Web multi-carril integrada (`http://wtlane.localhost:1355`)                               |
 | `wtlane env [--worktree <path>] [--config <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emite variables de entorno aisladas (`eval "$(wtlane env)"`)                                                                   |
 | `wtlane exec [--worktree <path>] [--config <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Ejecuta cualquier comando con el entorno aislado inyectado en memoria                                                          |
 | `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`                                | Gestiona el proxy inverso local HTTP/WS (`portless` o integrado `:1355`)                                                       |

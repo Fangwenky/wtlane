@@ -1068,4 +1068,320 @@ domain = "localhost"
     expect(envelope.data.hosting_mode).toBe("standalone");
     expect(await readUiPidMetadata(resolveUiPidPath({ stateDir }))).toBeNull();
   });
+
+  it("runs a full dual-worktree closed loop: live port probes, proxied traffic telemetry, doctor, down, gc/preview, and gc", async () => {
+    const root = await makeShortTempDir("wtl-loop-");
+    const stateDir = path.join(root, "st");
+    const repoDir = path.join(root, "app");
+    const alphaDir = path.join(root, "wt-alpha");
+    const betaDir = path.join(root, "wt-beta");
+    stateDirsToStop.push(stateDir);
+    await mkdir(repoDir, { recursive: true });
+
+    const proxyPort = await allocateFreePort();
+    await git(repoDir, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(repoDir, "wtlane.toml"),
+      `version = 1
+
+[project]
+name = "dual-lane-app"
+
+[ports]
+pool = [20000, 20999]
+slot_size = 10
+
+[ports.services]
+web = 0
+
+[env]
+output_mode = "file"
+target = ".env.wtlane"
+
+[proxy]
+mode = "builtin"
+port = ${proxyPort}
+domain = "localhost"
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+`,
+      "utf8",
+    );
+    await writeFile(path.join(repoDir, ".gitignore"), ".wtlane/\n.env.wtlane\n", "utf8");
+    await git(repoDir, ["add", "."]);
+    await git(repoDir, ["commit", "-m", "init"]);
+
+    await git(repoDir, ["worktree", "add", "-b", "feat/alpha", alphaDir]);
+    await git(repoDir, ["worktree", "add", "-b", "feat/beta", betaDir]);
+
+    const env = { ...process.env, WTLANE_STATE_DIR: stateDir };
+    const upAlpha = await runUp({ worktreePath: alphaDir, registry: { stateDir }, env });
+    const upBeta = await runUp({ worktreePath: betaDir, registry: { stateDir }, env });
+
+    const alphaPort = upAlpha.ports.web;
+    const betaPort = upBeta.ports.web;
+    expect(alphaPort).toBeDefined();
+    expect(betaPort).toBeDefined();
+    expect(alphaPort).not.toBe(betaPort);
+
+    const alphaSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("alpha-ok");
+    });
+    const betaSrv = http.createServer((_req, res) => {
+      res.writeHead(201, { "Content-Type": "text/plain" });
+      res.end("beta-ok");
+    });
+    upstreamServers.push(alphaSrv, betaSrv);
+    await Promise.all([
+      new Promise<void>((resolve) =>
+        alphaSrv.listen({ host: "127.0.0.1", port: alphaPort }, resolve),
+      ),
+      new Promise<void>((resolve) =>
+        betaSrv.listen({ host: "127.0.0.1", port: betaPort }, resolve),
+      ),
+    ]);
+
+    const ctHost = `wtlane.localhost:${proxyPort}`;
+
+    // 1. GET / -> verify CSP, rotating nonce, embedded CSRF token, and full Control Tower HTML
+    const rootRes = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/",
+      headers: { Host: ctHost },
+    });
+    expect(rootRes.statusCode).toBe(200);
+    expect(Buffer.byteLength(rootRes.body, "utf8")).toBeLessThan(25 * 1024);
+    expect(rootRes.body).toContain('viewBox="0 0 128 84"');
+    const csp = String(rootRes.headers["content-security-policy"] ?? "");
+    const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+    expect(nonceMatch?.[1]).toBeTruthy();
+    expect(rootRes.body).toContain(`<script nonce="${nonceMatch?.[1]}">`);
+    const csrfToken = extractCsrfTokenFromHtml(rootRes.body);
+
+    // 2. GET /api/snapshot -> both lanes report live listening ports with latency_ms
+    const snapBefore = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: { Host: ctHost },
+    });
+    expect(snapBefore.statusCode).toBe(200);
+    const snapBeforeJson = JSON.parse(snapBefore.body) as {
+      summary: { active_lanes: number; listening_ports: number };
+      lanes: Array<{
+        workspace_id: string;
+        ports: Array<{
+          service: string;
+          port: number;
+          listening: boolean;
+          latency_ms: number | null;
+        }>;
+      }>;
+    };
+    expect(snapBeforeJson.summary.active_lanes).toBe(2);
+    expect(snapBeforeJson.summary.listening_ports).toBe(2);
+    for (const id of [upAlpha.worktree.workspaceId, upBeta.worktree.workspaceId]) {
+      const lane = snapBeforeJson.lanes.find((l) => l.workspace_id === id);
+      expect(lane?.ports[0]?.listening).toBe(true);
+      expect(typeof lane?.ports[0]?.latency_ms).toBe("number");
+    }
+
+    // 3. Forward real traffic through the built-in proxy to both lanes
+    const alphaHost = `${upAlpha.routes.web?.hostname}:${proxyPort}`;
+    const betaHost = `${upBeta.routes.web?.hostname}:${proxyPort}`;
+    const alphaTraffic = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/alpha/orders?token=secret-alpha",
+      headers: { Host: alphaHost },
+    });
+    expect(alphaTraffic.statusCode).toBe(200);
+    expect(alphaTraffic.body).toBe("alpha-ok");
+
+    const betaTraffic = await sendHttp({
+      port: proxyPort,
+      method: "POST",
+      path: "/beta/checkout?key=secret-beta",
+      headers: { Host: betaHost },
+      body: "{}",
+    });
+    expect(betaTraffic.statusCode).toBe(201);
+    expect(betaTraffic.body).toBe("beta-ok");
+
+    // Verify sanitized requests appear in recent_requests and per-lane 60s counters
+    const snapAfterTraffic = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: { Host: ctHost },
+    });
+    expect(snapAfterTraffic.statusCode).toBe(200);
+    expect(snapAfterTraffic.body).not.toContain("secret-alpha");
+    expect(snapAfterTraffic.body).not.toContain("secret-beta");
+    const trafficSnap = JSON.parse(snapAfterTraffic.body) as {
+      lanes: Array<{ workspace_id: string; requests_60s: number }>;
+      recent_requests: Array<{ workspace_id: string; pathname: string; status: number }>;
+    };
+    expect(
+      trafficSnap.recent_requests.some(
+        (r) =>
+          r.workspace_id === upAlpha.worktree.workspaceId &&
+          r.pathname === "/alpha/orders" &&
+          r.status === 200,
+      ),
+    ).toBe(true);
+    expect(
+      trafficSnap.recent_requests.some(
+        (r) =>
+          r.workspace_id === upBeta.worktree.workspaceId &&
+          r.pathname === "/beta/checkout" &&
+          r.status === 201,
+      ),
+    ).toBe(true);
+    expect(
+      trafficSnap.lanes.find((l) => l.workspace_id === upAlpha.worktree.workspaceId)?.requests_60s,
+    ).toBeGreaterThanOrEqual(1);
+    expect(
+      trafficSnap.lanes.find((l) => l.workspace_id === upBeta.worktree.workspaceId)?.requests_60s,
+    ).toBeGreaterThanOrEqual(1);
+
+    const authHeaders = {
+      Host: ctHost,
+      "Content-Type": "application/json",
+      "Sec-Fetch-Site": "same-origin",
+      Origin: `http://${ctHost}`,
+      "X-Wtlane-Token": csrfToken,
+    };
+
+    // 4. POST /api/lanes/:id/doctor
+    const docRes = await sendHttp({
+      port: proxyPort,
+      method: "POST",
+      path: `/api/lanes/${upAlpha.worktree.workspaceId}/doctor`,
+      headers: authHeaders,
+      body: "{}",
+    });
+    expect(docRes.statusCode).toBe(200);
+    const docJson = JSON.parse(docRes.body) as { ok: boolean; checks: unknown[] };
+    expect(docJson.ok).toBe(true);
+    expect(docJson.checks.length).toBeGreaterThan(0);
+
+    // 5. POST /api/lanes/:id/down
+    const downRes = await sendHttp({
+      port: proxyPort,
+      method: "POST",
+      path: `/api/lanes/${upAlpha.worktree.workspaceId}/down`,
+      headers: authHeaders,
+      body: JSON.stringify({ keep_state: false }),
+    });
+    expect(downRes.statusCode).toBe(200);
+    expect((JSON.parse(downRes.body) as { ok: boolean; removed: boolean }).removed).toBe(true);
+
+    // 6. Orphan second lane -> GET /api/gc/preview -> POST /api/gc
+    await rm(betaDir, { recursive: true, force: true });
+    const previewRes = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/api/gc/preview",
+      headers: { Host: ctHost },
+    });
+    expect(previewRes.statusCode).toBe(200);
+    const previewJson = JSON.parse(previewRes.body) as {
+      ok: boolean;
+      orphan_count: number;
+      orphans: Array<{ workspace_id: string }>;
+    };
+    expect(previewJson.ok).toBe(true);
+    expect(previewJson.orphan_count).toBe(1);
+    expect(previewJson.orphans[0]?.workspace_id).toBe(upBeta.worktree.workspaceId);
+
+    const gcRes = await sendHttp({
+      port: proxyPort,
+      method: "POST",
+      path: "/api/gc",
+      headers: authHeaders,
+      body: "{}",
+    });
+    expect(gcRes.statusCode).toBe(200);
+    const gcJson = JSON.parse(gcRes.body) as { ok: boolean; cleaned_count: number };
+    expect(gcJson.ok).toBe(true);
+    expect(gcJson.cleaned_count).toBe(1);
+
+    const finalSnap = await sendHttp({
+      port: proxyPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: { Host: ctHost },
+    });
+    expect(finalSnap.statusCode).toBe(200);
+    expect((JSON.parse(finalSnap.body) as { lanes: unknown[] }).lanes).toHaveLength(0);
+  });
+
+  it("refuses `wtlane ui --foreground` when a background standalone UI daemon is already running and preserves ui.pid", async () => {
+    const root = await makeShortTempDir("wtl-fg-guard-");
+    const stateDir = path.join(root, "st");
+    const repoDir = path.join(root, "app");
+    stateDirsToStop.push(stateDir);
+    await mkdir(repoDir, { recursive: true });
+
+    const bgPort = await allocateFreePort();
+    const otherPort = await allocateFreePort();
+    const env = { ...process.env, WTLANE_STATE_DIR: stateDir };
+
+    // 1. Start a real background standalone UI daemon.
+    const startBg = await runCliJson(["ui", "--port", String(bgPort), "--no-open", "--json"], {
+      cwd: repoDir,
+      stateDir,
+      env,
+    });
+    expect(startBg.exitCode).toBe(EXIT_OK);
+    const bgData = startBg.envelope.data as { pid: number; port: number };
+    expect(bgData.port).toBe(bgPort);
+    expect(isProcessAlive(bgData.pid)).toBe(true);
+
+    const pidPath = resolveUiPidPath({ stateDir });
+    const pidContentBefore = await readFile(pidPath, "utf8");
+
+    // 2. Attempting `wtlane ui --foreground` (even on a different port) must fail cleanly without touching ui.pid.
+    const fgAttempt = await runCliJson(
+      ["ui", "--foreground", "--port", String(otherPort), "--no-open", "--json"],
+      {
+        cwd: repoDir,
+        stateDir,
+        env,
+      },
+    );
+    expect(fgAttempt.exitCode).not.toBe(EXIT_OK);
+    expect(fgAttempt.envelope.ok).toBe(false);
+    const errObj = fgAttempt.envelope.error as { code: string; message: string };
+    expect(errObj.code).toBe("UI_ALREADY_RUNNING");
+    expect(errObj.message).toContain("wtlane ui --stop");
+
+    // 3. Background daemon's ui.pid is completely intact and daemon still serves requests.
+    const pidContentAfter = await readFile(pidPath, "utf8");
+    expect(pidContentAfter).toBe(pidContentBefore);
+    expect(isProcessAlive(bgData.pid)).toBe(true);
+
+    const healthCheck = await sendHttp({
+      port: bgPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: { Host: `127.0.0.1:${bgPort}` },
+    });
+    expect(healthCheck.statusCode).toBe(200);
+
+    // 4. Clean stop via `wtlane ui --stop`.
+    const stopRes = await runCliJson(["ui", "--stop", "--json"], {
+      cwd: repoDir,
+      stateDir,
+      env,
+    });
+    expect(stopRes.exitCode).toBe(EXIT_OK);
+    expect((stopRes.envelope.data as { stopped: boolean }).stopped).toBe(true);
+    expect(isProcessAlive(bgData.pid)).toBe(false);
+  });
 });

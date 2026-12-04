@@ -212,6 +212,26 @@ wtlane proxy logs --lines 50
 wtlane proxy stop
 ```
 
+## Built-in Control Tower (`wtlane ui`) & Live Terminal Monitor (`wtlane top`)
+
+`wtlane` ships two zero-dependency observability surfaces for managing parallel lanes across repositories:
+
+- **`wtlane ui`** — local single-page Web Control Tower with live SSE port probes, clickable `.localhost` routes, sanitized proxy traffic stream, read-only Doctor drawer, controlled lane stop (`--keep-state`), and GC preview/reclaim.
+- **`wtlane top`** — live zero-dependency terminal dashboard (`wtlane top [--repo] [--once] [--interval <ms>] [--json]`).
+
+### `wtlane ui` Hosting Modes
+
+| Proxy Mode / Flags                            | Control Tower URL                    | Lifecycle & Notes                                                                                                                    |
+| --------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `builtin` (default fallback `:1355`)          | `http://wtlane.localhost:1355/`      | Embedded inside the built-in proxy with zero extra process and real-time traffic telemetry (`wtlane ui --stop` preserves the proxy). |
+| `portless`                                    | `http(s)://wtlane.localhost:<port>/` | Runs a detached loopback UI server + `portless alias wtlane <uiPort> --force`; degrades gracefully to `127.0.0.1` if alias fails.    |
+| `--port <n>`, `--foreground`, or `mode="off"` | `http://127.0.0.1:<uiPort>/`         | Strictly binds loopback `127.0.0.1`; `--foreground` refuses to overwrite a running background UI daemon until `wtlane ui --stop`.    |
+
+### Security Guardrails
+
+- Strictly loopback-only with a `Host` header whitelist (DNS-rebinding protection), per-request CSP script `nonce`, memory-only 256-bit CSRF token (`X-Wtlane-Token`), `Sec-Fetch-Site` + same-origin `Origin` checks, and zero external CDN dependencies.
+- All snapshots, telemetry records, and Doctor results strip query strings, headers, cookies, and database/API credentials before reaching the browser.
+
 ## Docker Compose (`!override`)
 
 `wtlane` never modifies your repository's `docker-compose.yml`. Instead, it:
