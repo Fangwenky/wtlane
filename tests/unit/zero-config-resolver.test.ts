@@ -6,11 +6,13 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildZeroConfig,
+  ConfigValidationError,
   detectProject,
   getDefaultGlobalConfig,
+  loadWtlaneConfig,
   resolveEffectiveConfig,
 } from "../../src/config/index.js";
-import { detectWorktree } from "../../src/core/index.js";
+import { detectWorktree, runInit } from "../../src/core/index.js";
 import {
   buildRepoKey,
   ensureRepoConfigsDir,
@@ -278,5 +280,81 @@ enabled = false
       code: "CONFIG_NOT_FOUND",
       message: expect.stringContaining("zero_config.enabled = false"),
     });
+  });
+
+  it("conservatively allocates only web = 0 when global ports.slot_size = 1 even with dual-service API signals, and wraps schema errors as ConfigValidationError", async () => {
+    const root = await makeTempDir("wtlane-slot-size-1-");
+    const configDir = path.join(root, "xdg-config");
+    await mkdir(configDir, { recursive: true });
+
+    // Repo with explicit dual-service signals (Express + API_PORT + NEXT_PUBLIC_API_URL)
+    const repoDir = await initRepo(path.join(root, "dual-signal-app"), {
+      "package.json": JSON.stringify({
+        name: "dual-signal-app",
+        dependencies: { express: "^5.0.0", next: "^15.0.0" },
+        scripts: { dev: "next dev", "dev:api": "node api.js" },
+      }),
+      ".env.example": "PORT=3000\nAPI_PORT=3001\nNEXT_PUBLIC_API_URL=http://localhost:3001\n",
+    });
+
+    await writeFile(
+      path.join(configDir, "config.toml"),
+      `
+version = 1
+
+[ports]
+pool = [35000, 35999]
+slot_size = 1
+`,
+      "utf8",
+    );
+
+    const slotOneGlobal = {
+      ...getDefaultGlobalConfig(),
+      ports: { pool: [35000, 35999] as [number, number], slot_size: 1 },
+    };
+
+    // 1. buildZeroConfig() succeeds without ZodError and allocates only web = 0
+    const zeroBuilt = await buildZeroConfig(repoDir, slotOneGlobal);
+    expect(zeroBuilt.config.ports.slot_size).toBe(1);
+    expect(zeroBuilt.config.ports.services).toEqual({ web: 0 });
+    expect(Object.keys(zeroBuilt.config.routes)).toEqual(["web"]);
+    expect(zeroBuilt.config.env.vars.API_PORT).toBeUndefined();
+    expect(zeroBuilt.config.env.vars.PORT).toBe("{{ports.web}}");
+    expect(zeroBuilt.config.env.vars.NEXT_PUBLIC_API_URL).toBe("{{routes.web.url}}");
+
+    // 2. resolveEffectiveConfig() succeeds in zero-config mode with global slot_size = 1
+    const wt = await detectWorktree(repoDir);
+    const resolved = await resolveEffectiveConfig(wt, {
+      env: { WTLANE_CONFIG_DIR: configDir },
+    });
+    expect(resolved.configSource).toBe("zero-config");
+    expect(resolved.config.ports.slot_size).toBe(1);
+    expect(resolved.config.ports.services).toEqual({ web: 0 });
+    expect(Object.keys(resolved.config.routes)).toEqual(["web"]);
+
+    // 3. wtlane init --global succeeds cleanly and writes schema-valid sidecar TOML with only web = 0
+    const initRes = await runInit({
+      cwd: repoDir,
+      global: true,
+      configDir,
+      env: { WTLANE_CONFIG_DIR: configDir },
+    });
+    expect(initRes.configSource).toBe("sidecar");
+    expect(initRes.detected.detectedServices).toEqual(["web"]);
+    const loadedSidecar = await loadWtlaneConfig(initRes.configPath);
+    expect(loadedSidecar.ports.slot_size).toBe(1);
+    expect(loadedSidecar.ports.services).toEqual({ web: 0 });
+    expect(Object.keys(loadedSidecar.routes)).toEqual(["web"]);
+    expect(loadedSidecar.env.vars.API_PORT).toBeUndefined();
+
+    // 4. buildZeroConfig() wraps any invalid schema input as ConfigValidationError (never raw ZodError)
+    const invalidGlobal = {
+      ...getDefaultGlobalConfig(),
+      ports: { pool: [20000, 19000] as [number, number], slot_size: 10 },
+    };
+    await expect(buildZeroConfig(repoDir, invalidGlobal)).rejects.toBeInstanceOf(
+      ConfigValidationError,
+    );
   });
 });

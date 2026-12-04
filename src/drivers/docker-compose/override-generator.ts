@@ -1,8 +1,13 @@
-import { access, chmod, mkdir, readFile, rm } from "node:fs/promises";
+import { access, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Document, Scalar, YAMLMap, YAMLSeq } from "yaml";
 import type { ArtifactStorage } from "../../config/constants.js";
 import { writeFileAtomic } from "../../utils/atomic-file.js";
+import {
+  ensureSecureArtifactRoot,
+  ensureSecureSubdirsInsideRoot,
+  XdgPathSecurityError,
+} from "../../utils/xdg.js";
 import { DriverError } from "../errors.js";
 import {
   assertSafeComposePathChars,
@@ -160,14 +165,25 @@ export async function writeComposeOverrideFile(
   const useStateDir = input.artifactStorage === "state-dir" && Boolean(input.workspaceArtifactDir);
 
   let resolvedPath: string;
+  let verifiedStateDirRoot: string | undefined;
   if (useStateDir && input.workspaceArtifactDir) {
     assertSafeComposePathChars(input.overrideFile, "override_file", input.stateName);
-    const stateDirRoot = path.resolve(input.workspaceArtifactDir);
-    await mkdir(stateDirRoot, { recursive: true, mode: 0o700 });
-    await chmod(stateDirRoot, 0o700);
+    try {
+      verifiedStateDirRoot = await ensureSecureArtifactRoot(input.workspaceArtifactDir);
+    } catch (error) {
+      if (error instanceof XdgPathSecurityError) {
+        throw new DriverError(
+          "COMPOSE_PATH_SECURITY",
+          "docker-compose",
+          `Docker Compose workspace artifact directory "${input.workspaceArtifactDir}" for state "${input.stateName}" failed security check: ${error.message}`,
+          { stateName: input.stateName, cause: error },
+        );
+      }
+      throw error;
+    }
     const filename = buildStateDirComposeOverrideFilename(input.stateName);
     resolvedPath = await resolveSafeComposePathInAllowedRoots(
-      [stateDirRoot, input.worktreePath],
+      [verifiedStateDirRoot, input.worktreePath],
       filename,
       "override_file",
       input.stateName,
@@ -199,19 +215,30 @@ export async function writeComposeOverrideFile(
     );
   }
 
-  if (useStateDir && input.workspaceArtifactDir) {
+  if (useStateDir && verifiedStateDirRoot) {
     const parentDir = path.dirname(resolvedPath);
-    await mkdir(parentDir, { recursive: true, mode: 0o700 });
-    await chmod(parentDir, 0o700);
+    try {
+      await ensureSecureSubdirsInsideRoot(verifiedStateDirRoot, parentDir, 0o700);
+    } catch (error) {
+      if (error instanceof XdgPathSecurityError) {
+        throw new DriverError(
+          "COMPOSE_PATH_SECURITY",
+          "docker-compose",
+          `Docker Compose override parent directory "${parentDir}" for state "${input.stateName}" failed security check: ${error.message}`,
+          { stateName: input.stateName, cause: error },
+        );
+      }
+      throw error;
+    }
   } else {
     await mkdir(path.dirname(resolvedPath), { recursive: true });
   }
 
   // Re-verify target containment after parent directory creation.
   const verifiedPath =
-    useStateDir && input.workspaceArtifactDir
+    useStateDir && verifiedStateDirRoot
       ? await resolveSafeComposePathInAllowedRoots(
-          [input.workspaceArtifactDir, input.worktreePath],
+          [verifiedStateDirRoot, input.worktreePath],
           buildStateDirComposeOverrideFilename(input.stateName),
           "override_file",
           input.stateName,

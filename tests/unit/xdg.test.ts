@@ -1,5 +1,15 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -219,5 +229,39 @@ describe("XDG state & config directory resolution", () => {
       XdgPathSecurityError,
     );
     expect((await stat(path.join(outsideDir, "keep.txt"))).isFile()).toBe(true);
+  });
+
+  it("refuses symlinks at <stateDir>/workspaces and <stateDir>/workspaces/<workspaceId> BEFORE any chmod or write", async () => {
+    const root = await makeTempDir("wtlane-xdg-symlink-guard-");
+    const validWorkspaceId = "b".repeat(64);
+
+    // Case 1: <stateDir>/workspaces is a pre-planted symlink pointing outside
+    const stateDir1 = path.join(root, "state-1");
+    const outside1 = path.join(root, "outside-1");
+    await mkdir(stateDir1, { recursive: true });
+    await mkdir(outside1, { recursive: true, mode: 0o755 });
+    await chmod(outside1, 0o755);
+    await symlink(outside1, path.join(stateDir1, "workspaces"));
+
+    await expect(
+      ensureWorkspaceArtifactDir(validWorkspaceId, { stateDir: stateDir1 }),
+    ).rejects.toThrow(XdgPathSecurityError);
+    // External directory permissions and contents must remain completely untouched!
+    expect((await stat(outside1)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside1)).toEqual([]);
+
+    // Case 2: <stateDir>/workspaces/<workspaceId> is a pre-planted symlink pointing outside
+    const stateDir2 = path.join(root, "state-2");
+    const outside2 = path.join(root, "outside-2");
+    await mkdir(path.join(stateDir2, "workspaces"), { recursive: true });
+    await mkdir(outside2, { recursive: true, mode: 0o755 });
+    await chmod(outside2, 0o755);
+    await symlink(outside2, path.join(stateDir2, "workspaces", validWorkspaceId));
+
+    await expect(
+      ensureWorkspaceArtifactDir(validWorkspaceId, { stateDir: stateDir2 }),
+    ).rejects.toThrow(XdgPathSecurityError);
+    expect((await stat(outside2)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside2)).toEqual([]);
   });
 });

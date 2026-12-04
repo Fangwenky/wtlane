@@ -748,9 +748,11 @@ export async function assertPrimaryFuse(
       (v) => !configuredDrivers.has(v.kind),
     );
     const hint =
-      input.configSource === "zero-config" || hasUnconfiguredStateViolation
-        ? PRIMARY_FUSE_SIDECAR_HINT
-        : PRIMARY_FUSE_REPO_HINT;
+      input.configSource === "repo"
+        ? PRIMARY_FUSE_REPO_HINT
+        : input.configSource === "zero-config" || hasUnconfiguredStateViolation
+          ? PRIMARY_FUSE_SIDECAR_HINT
+          : PRIMARY_FUSE_REPO_HINT;
     throw new PrimaryFuseError(result.violations, hint);
   }
   return result;

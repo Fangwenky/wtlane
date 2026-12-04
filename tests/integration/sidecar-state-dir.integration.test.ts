@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
 import {
   access,
+  chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -33,6 +35,7 @@ import {
   isComposeVersionSupported,
   parseComposeVersion,
   SqliteDriver,
+  writeComposeOverrideFile,
 } from "../../src/drivers/index.js";
 import {
   buildRepoKey,
@@ -474,6 +477,144 @@ mode = "off"
         workspaceArtifactDir: stateArtifactDir,
       }),
     ).rejects.toMatchObject({ code: "COMPOSE_PATH_SECURITY" });
+  });
+
+  it("refuses writes and chmod when <stateDir>/workspaces, <stateDir>/workspaces/<workspaceId>, or sqlite subdir is a symlink to an external directory", async () => {
+    const root = await makeTempDir("wtlane-driver-symlink-guard-");
+    const worktreeDir = path.join(root, "wt");
+    await mkdir(worktreeDir, { recursive: true });
+    const wsId = "c".repeat(64);
+    const sqliteDriver = new SqliteDriver();
+
+    // Case 1: <stateDir>/workspaces replaced with symlink -> external dir
+    const stateDir1 = path.join(root, "state-1");
+    const outside1 = path.join(root, "outside-1");
+    await mkdir(stateDir1, { recursive: true });
+    await mkdir(outside1, { recursive: true, mode: 0o755 });
+    await chmod(outside1, 0o755);
+    await symlink(outside1, path.join(stateDir1, "workspaces"));
+    const wsArtifactDir1 = resolveWorkspaceArtifactDir(wsId, { stateDir: stateDir1 });
+
+    await expect(
+      sqliteDriver.provision(
+        "local",
+        { driver: "sqlite", mode: "empty" },
+        {
+          projectName: "sym",
+          workspaceId: wsId,
+          slug: "main",
+          slot: 0,
+          worktreePath: worktreeDir,
+          primaryWorktreePath: worktreeDir,
+          repoCommonDir: path.join(worktreeDir, ".git"),
+          isPrimary: true,
+          baseVars: {},
+          hostEnv: {},
+          registry: createEmptyRegistry(),
+          artifactStorage: "state-dir",
+          workspaceArtifactDir: wsArtifactDir1,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "SQLITE_PATH_SECURITY" });
+
+    await expect(
+      writeComposeOverrideFile({
+        worktreePath: worktreeDir,
+        overrideFile: ".wtlane/docker-compose.override.yml",
+        stateName: "infra",
+        serviceNames: ["cache"],
+        managedPortsByService: {},
+        projectName: "wtlane_sym_main_cccc",
+        workspaceId: wsId,
+        artifactStorage: "state-dir",
+        workspaceArtifactDir: wsArtifactDir1,
+      }),
+    ).rejects.toMatchObject({ code: "COMPOSE_PATH_SECURITY" });
+
+    expect((await stat(outside1)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside1)).toEqual([]);
+
+    // Case 2: <stateDir>/workspaces/<workspaceId> replaced with symlink -> external dir
+    const stateDir2 = path.join(root, "state-2");
+    const outside2 = path.join(root, "outside-2");
+    await mkdir(path.join(stateDir2, "workspaces"), { recursive: true });
+    await mkdir(outside2, { recursive: true, mode: 0o755 });
+    await chmod(outside2, 0o755);
+    const wsArtifactDir2 = resolveWorkspaceArtifactDir(wsId, { stateDir: stateDir2 });
+    await symlink(outside2, wsArtifactDir2);
+
+    await expect(
+      sqliteDriver.provision(
+        "local",
+        { driver: "sqlite", mode: "empty" },
+        {
+          projectName: "sym",
+          workspaceId: wsId,
+          slug: "main",
+          slot: 0,
+          worktreePath: worktreeDir,
+          primaryWorktreePath: worktreeDir,
+          repoCommonDir: path.join(worktreeDir, ".git"),
+          isPrimary: true,
+          baseVars: {},
+          hostEnv: {},
+          registry: createEmptyRegistry(),
+          artifactStorage: "state-dir",
+          workspaceArtifactDir: wsArtifactDir2,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "SQLITE_PATH_SECURITY" });
+
+    await expect(
+      writeComposeOverrideFile({
+        worktreePath: worktreeDir,
+        overrideFile: ".wtlane/docker-compose.override.yml",
+        stateName: "infra",
+        serviceNames: ["cache"],
+        managedPortsByService: {},
+        projectName: "wtlane_sym_main_cccc",
+        workspaceId: wsId,
+        artifactStorage: "state-dir",
+        workspaceArtifactDir: wsArtifactDir2,
+      }),
+    ).rejects.toMatchObject({ code: "COMPOSE_PATH_SECURITY" });
+
+    expect((await stat(outside2)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside2)).toEqual([]);
+
+    // Case 3: <stateDir>/workspaces/<workspaceId>/sqlite replaced with symlink -> external dir
+    const stateDir3 = path.join(root, "state-3");
+    const outside3 = path.join(root, "outside-3");
+    const wsArtifactDir3 = resolveWorkspaceArtifactDir(wsId, { stateDir: stateDir3 });
+    await mkdir(wsArtifactDir3, { recursive: true });
+    await mkdir(outside3, { recursive: true, mode: 0o755 });
+    await chmod(outside3, 0o755);
+    await symlink(outside3, path.join(wsArtifactDir3, "sqlite"));
+
+    await expect(
+      sqliteDriver.provision(
+        "local",
+        { driver: "sqlite", mode: "empty" },
+        {
+          projectName: "sym",
+          workspaceId: wsId,
+          slug: "main",
+          slot: 0,
+          worktreePath: worktreeDir,
+          primaryWorktreePath: worktreeDir,
+          repoCommonDir: path.join(worktreeDir, ".git"),
+          isPrimary: true,
+          baseVars: {},
+          hostEnv: {},
+          registry: createEmptyRegistry(),
+          artifactStorage: "state-dir",
+          workspaceArtifactDir: wsArtifactDir3,
+        },
+      ),
+    ).rejects.toMatchObject({ code: "SQLITE_PATH_SECURITY" });
+
+    expect((await stat(outside3)).mode & 0o777).toBe(0o755);
+    expect(await readdir(outside3)).toEqual([]);
   });
 
   const dockerIt = DOCKER_STATUS.ok || REQUIRE_DOCKER_TESTS ? it : it.skip;

@@ -8,6 +8,8 @@ import {
   evaluatePrimaryFuse,
   normalizeLoopbackHost,
   normalizeSearchPathValue,
+  PRIMARY_FUSE_REPO_HINT,
+  PRIMARY_FUSE_SIDECAR_HINT,
   PrimaryFuseError,
   safeDecodeURIComponent,
   sanitizeUrlCredentials,
@@ -471,5 +473,69 @@ url_env = "DATABASE_URL"
     });
     expect(collisionRes.blocked).toBe(true);
     expect(collisionRes.violations[0]?.candidateKey).toBe("DATABASE_URL");
+  });
+
+  it("emits repo wtlane.toml guidance when configSource is repo and sidecar init --global guidance for zero-config or sidecar", async () => {
+    const sharedEnv = {
+      DATABASE_URL: "postgres://admin:secret@127.0.0.1:5432/prod_db",
+      REDIS_URL: "redis://127.0.0.1:6379/0",
+    };
+
+    // 1. configSource = "repo" with NO configured state drivers MUST emit PRIMARY_FUSE_REPO_HINT
+    //    and MUST NOT suggest `wtlane init --global` (which would be shadowed by repo wtlane.toml).
+    let repoErr: unknown;
+    try {
+      await assertPrimaryFuse({
+        config: defaultConfig,
+        isPrimary: false,
+        primaryWorktreePath: "/repo/main",
+        worktreePath: "/repo/wt-feat",
+        primaryEnv: sharedEnv,
+        candidateEnv: sharedEnv,
+        configSource: "repo",
+      });
+    } catch (error) {
+      repoErr = error;
+    }
+    expect(repoErr).toBeInstanceOf(PrimaryFuseError);
+    const repoFuseErr = repoErr as PrimaryFuseError;
+    expect(repoFuseErr.message).toContain(PRIMARY_FUSE_REPO_HINT);
+    expect(repoFuseErr.message).not.toContain("wtlane init --global");
+
+    // 2. configSource = "zero-config" MUST emit PRIMARY_FUSE_SIDECAR_HINT.
+    let zeroErr: unknown;
+    try {
+      await assertPrimaryFuse({
+        config: defaultConfig,
+        isPrimary: false,
+        primaryWorktreePath: "/repo/main",
+        worktreePath: "/repo/wt-feat",
+        primaryEnv: sharedEnv,
+        candidateEnv: sharedEnv,
+        configSource: "zero-config",
+      });
+    } catch (error) {
+      zeroErr = error;
+    }
+    expect(zeroErr).toBeInstanceOf(PrimaryFuseError);
+    expect((zeroErr as PrimaryFuseError).message).toContain(PRIMARY_FUSE_SIDECAR_HINT);
+
+    // 3. configSource = "sidecar" with unconfigured state driver MUST emit PRIMARY_FUSE_SIDECAR_HINT.
+    let sidecarErr: unknown;
+    try {
+      await assertPrimaryFuse({
+        config: defaultConfig,
+        isPrimary: false,
+        primaryWorktreePath: "/repo/main",
+        worktreePath: "/repo/wt-feat",
+        primaryEnv: sharedEnv,
+        candidateEnv: sharedEnv,
+        configSource: "sidecar",
+      });
+    } catch (error) {
+      sidecarErr = error;
+    }
+    expect(sidecarErr).toBeInstanceOf(PrimaryFuseError);
+    expect((sidecarErr as PrimaryFuseError).message).toContain(PRIMARY_FUSE_SIDECAR_HINT);
   });
 });

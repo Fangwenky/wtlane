@@ -3,6 +3,7 @@ import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { DEFAULT_PROXY_PORT, WTLANE_CONFIG_VERSION, WTLANE_DB_PREFIX } from "./constants.js";
 import { parseDotenv, resolvePathInsideRoot } from "./env-renderer.js";
+import { ConfigValidationError, extractZodIssues, formatZodError } from "./errors.js";
 import { type GlobalConfig, getDefaultGlobalConfig } from "./global-schema.js";
 import { type WtlaneConfig, wtlaneConfigSchema } from "./schema.js";
 
@@ -244,10 +245,14 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
  */
 export function buildDetectedEnvVars(
   detection: ProjectDetectionResult,
-  options: { readonly includeManualComposeProjectName: boolean },
+  options: {
+    readonly includeManualComposeProjectName: boolean;
+    readonly includeApiService?: boolean;
+  },
 ): Record<string, string> {
   const vars: Record<string, string> = {};
-  const { knownEnvKeys, hasApiService, composeFile, projectName } = detection;
+  const { knownEnvKeys, composeFile, projectName } = detection;
+  const includeApiService = options.includeApiService ?? detection.hasApiService;
 
   const hasWebPort = knownEnvKeys.has("WEB_PORT");
   const hasVitePort = knownEnvKeys.has("VITE_PORT");
@@ -263,7 +268,7 @@ export function buildDetectedEnvVars(
     vars.PORT = "{{ports.web}}";
   }
 
-  if (hasApiService) {
+  if (includeApiService) {
     const hasBackendPort = knownEnvKeys.has("BACKEND_PORT");
     const hasApiPort = knownEnvKeys.has("API_PORT");
     if (hasBackendPort) {
@@ -277,7 +282,7 @@ export function buildDetectedEnvVars(
   vars.APP_URL = "{{routes.web.url}}";
 
   // Only override well-known frontend API / CORS variables if already present in `.env` or `.env.example`.
-  const apiUrlTemplate = hasApiService ? "{{routes.api.url}}" : "{{routes.web.url}}";
+  const apiUrlTemplate = includeApiService ? "{{routes.api.url}}" : "{{routes.web.url}}";
   if (knownEnvKeys.has("NEXT_PUBLIC_API_URL")) {
     vars.NEXT_PUBLIC_API_URL = apiUrlTemplate;
   }
@@ -301,6 +306,7 @@ export function buildDetectedEnvVars(
  * without `wtlane.toml` or a sidecar config.
  * - Conservative by default: `env.output_mode = "none"`, `env.protect_main_db = true`.
  * - Never auto-enables `docker-compose` driver unless `globalConfig.zero_config.auto_compose === true`.
+ * - Conservatively allocates only `web = 0` when `globalConfig.ports.slot_size < 2`.
  */
 export async function buildZeroConfig(
   primaryWorktreePath: string,
@@ -308,14 +314,16 @@ export async function buildZeroConfig(
 ): Promise<{ readonly config: WtlaneConfig; readonly detection: ProjectDetectionResult }> {
   const detection = await detectProject(primaryWorktreePath);
   const autoCompose = Boolean(detection.composeFile && globalConfig.zero_config.auto_compose);
+  const includeApiService = detection.hasApiService && globalConfig.ports.slot_size >= 2;
 
   const services: Record<string, number> = { web: 0 };
-  if (detection.hasApiService) {
+  if (includeApiService) {
     services.api = 1;
   }
 
   const vars = buildDetectedEnvVars(detection, {
     includeManualComposeProjectName: !autoCompose,
+    includeApiService,
   });
 
   const routes: Record<string, { subdomain: string; port_ref: string }> = {
@@ -324,7 +332,7 @@ export async function buildZeroConfig(
       port_ref: "web",
     },
   };
-  if (detection.hasApiService) {
+  if (includeApiService) {
     routes.api = {
       subdomain: "api-{{worktree.slug}}",
       port_ref: "api",
@@ -341,7 +349,7 @@ export async function buildZeroConfig(
     };
   }
 
-  const config = wtlaneConfigSchema.parse({
+  const parsed = wtlaneConfigSchema.safeParse({
     version: WTLANE_CONFIG_VERSION,
     project: {
       name: detection.projectName,
@@ -367,7 +375,11 @@ export async function buildZeroConfig(
     routes,
   });
 
-  return { config, detection };
+  if (!parsed.success) {
+    throw new ConfigValidationError(formatZodError(parsed.error), extractZodIssues(parsed.error));
+  }
+
+  return { config: parsed.data, detection };
 }
 
 /**
@@ -381,11 +393,21 @@ export function renderInitConfigToml(
   const isGlobal = Boolean(options.global);
   const globalConfig = options.globalConfig ?? getDefaultGlobalConfig();
   const prefixSegment = sanitizePrefixSegment(detection.projectName);
-  const vars = buildDetectedEnvVars(detection, { includeManualComposeProjectName: true });
 
   const poolStart = isGlobal ? globalConfig.ports.pool[0] : 40000;
   const poolEnd = isGlobal ? globalConfig.ports.pool[1] : 59999;
-  const slotSize = isGlobal ? globalConfig.ports.slot_size : 10;
+  const slotSize = isGlobal
+    ? globalConfig.ports.slot_size
+    : options.globalConfig
+      ? options.globalConfig.ports.slot_size
+      : 10;
+  const includeApiService = detection.hasApiService && slotSize >= 2;
+
+  const vars = buildDetectedEnvVars(detection, {
+    includeManualComposeProjectName: true,
+    includeApiService,
+  });
+
   const proxyMode = isGlobal ? globalConfig.proxy.mode : "auto";
   const proxyPort = isGlobal ? globalConfig.proxy.port : DEFAULT_PROXY_PORT;
   const proxyDomain = isGlobal ? globalConfig.proxy.domain : "localhost";
@@ -407,7 +429,7 @@ export function renderInitConfigToml(
     "web = 0",
   ];
 
-  if (detection.hasApiService) {
+  if (includeApiService) {
     lines.push("api = 1");
   }
 
@@ -473,7 +495,7 @@ export function renderInitConfigToml(
     'port_ref = "web"',
   );
 
-  if (detection.hasApiService) {
+  if (includeApiService) {
     lines.push("", "[routes.api]", 'subdomain = "api-{{worktree.slug}}"', 'port_ref = "api"');
   }
 

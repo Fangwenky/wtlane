@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { access, chmod, copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ArtifactStorage } from "../config/constants.js";
@@ -12,6 +12,11 @@ import {
 import type { SqliteStateConfig } from "../config/schema.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { canonicalizePath } from "../core/worktree.js";
+import {
+  ensureSecureArtifactRoot,
+  ensureSecureSubdirsInsideRoot,
+  XdgPathSecurityError,
+} from "../utils/xdg.js";
 import { DriverError, formatSanitizedError } from "./errors.js";
 import type {
   DriverContext,
@@ -416,13 +421,27 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
 
     const strategy = resolveSqliteStrategy(config);
     const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
+    let verifiedStateDirRoot: string | undefined;
     if (useStateDir && ctx.workspaceArtifactDir) {
-      const stateDirRoot = path.resolve(ctx.workspaceArtifactDir);
-      await mkdir(stateDirRoot, { recursive: true, mode: 0o700 });
-      await chmod(stateDirRoot, 0o700);
+      try {
+        verifiedStateDirRoot = await ensureSecureArtifactRoot(ctx.workspaceArtifactDir);
+      } catch (error) {
+        if (error instanceof XdgPathSecurityError) {
+          throw new DriverError(
+            "SQLITE_PATH_SECURITY",
+            "sqlite",
+            `SQLite workspace artifact directory "${ctx.workspaceArtifactDir}" for state "${name}" failed security check: ${error.message}`,
+            { stateName: name, cause: error },
+          );
+        }
+        throw error;
+      }
     }
 
-    const targetPath = await resolveSqliteTargetPath(name, config, ctx);
+    const effectiveCtx: DriverContext = verifiedStateDirRoot
+      ? { ...ctx, workspaceArtifactDir: verifiedStateDirRoot }
+      : ctx;
+    const targetPath = await resolveSqliteTargetPath(name, config, effectiveCtx);
 
     let sourcePath: string | undefined;
     if (strategy === "copy") {
@@ -469,15 +488,33 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       };
     }
 
-    // Ensure parent directory exists inside allowed root and re-verify target containment.
+    // Ensure parent directory exists inside allowed root (strictly rejecting symlinks
+    // before any chmod or write) and re-verify target containment.
     const parentDir = path.dirname(targetPath);
-    if (useStateDir) {
-      await mkdir(parentDir, { recursive: true, mode: 0o700 });
-      await chmod(parentDir, 0o700);
+    if (useStateDir && verifiedStateDirRoot) {
+      const targetInStateDir =
+        parentDir === verifiedStateDirRoot || isInsideRoot(verifiedStateDirRoot, parentDir);
+      if (targetInStateDir) {
+        try {
+          await ensureSecureSubdirsInsideRoot(verifiedStateDirRoot, parentDir, 0o700);
+        } catch (error) {
+          if (error instanceof XdgPathSecurityError) {
+            throw new DriverError(
+              "SQLITE_PATH_SECURITY",
+              "sqlite",
+              `SQLite target parent directory "${parentDir}" for state "${name}" failed security check: ${error.message}`,
+              { stateName: name, cause: error },
+            );
+          }
+          throw error;
+        }
+      } else {
+        await mkdir(parentDir, { recursive: true });
+      }
     } else {
       await mkdir(parentDir, { recursive: true });
     }
-    const verifiedTargetPath = await resolveSqliteTargetPath(name, config, ctx);
+    const verifiedTargetPath = await resolveSqliteTargetPath(name, config, effectiveCtx);
 
     const tempDestPath = path.join(
       path.dirname(verifiedTargetPath),

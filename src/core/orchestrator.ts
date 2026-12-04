@@ -1627,6 +1627,9 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     await ensureRepoConfigsDir(configPathOpts);
     await writeFileAtomic(configPath, tomlContent, { mode: 0o600 });
 
+    const effectiveServices =
+      loadedGlobal.config.ports.slot_size < 2 ? ["web"] : detection.detectedServices;
+
     return {
       configPath,
       configSource: "sidecar",
@@ -1638,7 +1641,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
         hasPackageJson: detection.hasPackageJson,
         hasEnvExample: detection.hasEnvExample,
         composeFile: detection.composeFile,
-        detectedServices: detection.detectedServices,
+        detectedServices: effectiveServices,
       },
       gitignoreSuggestions: [],
       wtHooksSnippet: options.withWt ? WORKTRUNK_HOOKS_SNIPPET : null,
