@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_모든 Git worktree를 위한 독립 실행 레인 — 명령 한 번으로 포트, 데이터베이스, Docker 컨테이너, 전용 .localhost URL을 완벽 격리합니다._
+_AI Native 시대의 멀티레인 런타임 — 하나의 저장소, N개의 병렬 에이전트, 충돌 제로._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

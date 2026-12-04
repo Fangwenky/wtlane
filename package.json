@@ -1,7 +1,7 @@
 {
   "name": "wtlane",
   "version": "0.2.0",
-  "description": "Declarative runtime resource, port, database & Docker Compose isolation orchestrator for parallel git worktrees and coding agents",
+  "description": "Multi-lane runtime for the AI-Native era. One repo, N parallel agents, zero collisions.",
   "type": "module",
   "license": "MIT",
   "keywords": [
