@@ -19,6 +19,7 @@ import {
 import { type ProxyPidMetadata, readProxyPidMetadata } from "./daemon.js";
 import { ProxyError } from "./errors.js";
 import type { ProxyMemoryRoute } from "./server.js";
+import type { ProxyTelemetryRecord, ProxyTelemetrySnapshot } from "./telemetry.js";
 import {
   assertValidSubdomain,
   assertValidUnixSocketPath,
@@ -51,6 +52,10 @@ export interface ProxyRoutesResponse {
   readonly ok: boolean;
   readonly count: number;
   readonly routes: readonly ProxyMemoryRoute[];
+}
+
+export interface ProxyTelemetryResponse extends ProxyTelemetrySnapshot {
+  readonly ok?: boolean;
 }
 
 export interface ProxyReloadResponse {
@@ -177,6 +182,102 @@ export async function queryBuiltinProxyRoutes(
   } catch {
     return null;
   }
+}
+
+function isValidTelemetryRecord(value: unknown): value is ProxyTelemetryRecord {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.ts === "string" &&
+    typeof obj.workspace_id === "string" &&
+    typeof obj.slug === "string" &&
+    typeof obj.service === "string" &&
+    typeof obj.method === "string" &&
+    typeof obj.pathname === "string" &&
+    typeof obj.status === "number" &&
+    typeof obj.duration_ms === "number" &&
+    (obj.protocol === "http" || obj.protocol === "ws")
+  );
+}
+
+/**
+ * Queries `GET /telemetry` from a running built-in proxy daemon via UDS.
+ * Gracefully returns `null` when the daemon is not running, unreachable, or
+ * an older daemon version responds with 404.
+ */
+export async function queryBuiltinProxyTelemetry(
+  sockPath: string,
+  timeoutMs = 1_500,
+): Promise<ProxyTelemetrySnapshot | null> {
+  try {
+    const res = await requestProxyUds<ProxyTelemetryResponse>(
+      sockPath,
+      "GET",
+      "/telemetry",
+      timeoutMs,
+    );
+    if (res.statusCode !== 200 || !res.body) {
+      return null;
+    }
+    const body = res.body as unknown as Record<string, unknown>;
+    if (
+      !Array.isArray(body.recent) ||
+      typeof body.total_requests_60s !== "number" ||
+      typeof body.started_at !== "string" ||
+      typeof body.per_lane_counts_60s !== "object" ||
+      body.per_lane_counts_60s === null ||
+      Array.isArray(body.per_lane_counts_60s)
+    ) {
+      return null;
+    }
+
+    const recent: ProxyTelemetryRecord[] = [];
+    for (const item of body.recent) {
+      if (isValidTelemetryRecord(item)) {
+        recent.push({
+          ts: item.ts,
+          workspace_id: item.workspace_id,
+          slug: item.slug,
+          service: item.service,
+          method: item.method,
+          pathname: item.pathname,
+          status: item.status,
+          duration_ms: item.duration_ms,
+          protocol: item.protocol,
+        });
+      }
+    }
+
+    const perLaneCounts: Record<string, number> = {};
+    for (const [k, v] of Object.entries(body.per_lane_counts_60s as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        perLaneCounts[k] = v;
+      }
+    }
+
+    return {
+      recent,
+      per_lane_counts_60s: perLaneCounts,
+      total_requests_60s: body.total_requests_60s,
+      started_at: body.started_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getBuiltinProxyTelemetry(
+  ctx: ProxyContext = {},
+  timeoutMs = 1_500,
+): Promise<ProxyTelemetrySnapshot | null> {
+  const stateDir = resolveStateDir({ stateDir: ctx.stateDir, env: ctx.env });
+  const sockPath = resolveProxySockPath({ stateDir });
+  if (!(await fileExists(sockPath))) {
+    return null;
+  }
+  return queryBuiltinProxyTelemetry(sockPath, timeoutMs);
 }
 
 /**
@@ -699,6 +800,13 @@ export class BuiltinProxyBackend implements ProxyBackend {
       },
       { timeoutMs: 10_000 },
     );
+  }
+
+  async getTelemetry(
+    ctx: ProxyContext = {},
+    timeoutMs = 1_500,
+  ): Promise<ProxyTelemetrySnapshot | null> {
+    return getBuiltinProxyTelemetry(ctx, timeoutMs);
   }
 
   async status(config?: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyBackendStatus> {

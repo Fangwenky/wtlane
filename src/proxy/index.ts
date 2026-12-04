@@ -1,12 +1,15 @@
 export {
   BuiltinProxyBackend,
+  getBuiltinProxyTelemetry,
   type ProxyHealthResponse,
   type ProxyReloadResponse,
   type ProxyRoutesResponse,
   type ProxyShutdownResponse,
   type ProxyStopResult,
+  type ProxyTelemetryResponse,
   queryBuiltinProxyHealth,
   queryBuiltinProxyRoutes,
+  queryBuiltinProxyTelemetry,
   readProxyLogs,
   reloadBuiltinProxyIfRunning,
   requestProxyUds,
@@ -56,6 +59,22 @@ export {
   sanitizeHeaderValue,
   wantsJsonResponse,
 } from "./server.js";
+export {
+  DEFAULT_TELEMETRY_GLOBAL_LIMIT,
+  DEFAULT_TELEMETRY_PER_LANE_LIMIT,
+  DEFAULT_TELEMETRY_WINDOW_MS,
+  MAX_TELEMETRY_PATHNAME_LENGTH,
+  type ProxyTelemetryCounts60s,
+  type ProxyTelemetryListener,
+  type ProxyTelemetryProtocol,
+  type ProxyTelemetryRecord,
+  type ProxyTelemetrySnapshot,
+  ProxyTelemetryStore,
+  type ProxyTelemetryStoreOptions,
+  type RecordTelemetryInput,
+  sanitizeTelemetryPathname,
+  stripAnsiAndControlChars,
+} from "./telemetry.js";
 export {
   assertValidSubdomain,
   assertValidUnixSocketPath,

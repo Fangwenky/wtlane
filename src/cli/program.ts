@@ -47,6 +47,7 @@ import {
   formatJsonEnvelope,
   type JsonWorkspaceInfo,
 } from "./output.js";
+import { DEFAULT_TOP_INTERVAL_MS, executeTopCommand } from "./top.js";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -116,6 +117,11 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     name: "wt",
     description: "Create or remove git worktrees with automatic wtlane up / down lifecycle",
   },
+  {
+    name: "top",
+    description:
+      "Live terminal control tower for active worktree lanes, port health, and proxy traffic",
+  },
 ] as const;
 
 export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
@@ -128,6 +134,7 @@ export interface CreateProgramOptions {
   env?: NodeJS.ProcessEnv;
   stateDir?: string;
   homeDir?: string;
+  isTTY?: boolean;
   setupCliRunner?: SetupCliRunner;
   hookStdin?: string;
 }
@@ -1672,6 +1679,59 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           setExitCode(EXIT_OK);
         } catch (error) {
           handleCommandError("wt remove", asJson, error);
+        }
+      },
+    );
+
+  // 15. top
+  program
+    .command("top")
+    .description(getSubcommandDescription("top"))
+    .option(
+      "--interval <ms>",
+      "Refresh interval in milliseconds (minimum: 500)",
+      String(DEFAULT_TOP_INTERVAL_MS),
+    )
+    .option("--once", "Render a single snapshot without entering live terminal mode")
+    .option("--repo", "Filter lanes to the current git repository")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: { interval?: string; once?: boolean; repo?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const isTTY = options.isTTY ?? (options.stdout ? false : Boolean(process.stdout.isTTY));
+          const result = await executeTopCommand({
+            cwd: baseCwd,
+            env: baseEnv,
+            ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+            ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+            interval: cmdOpts.interval,
+            once: Boolean(cmdOpts.once),
+            repo: Boolean(cmdOpts.repo),
+            json: asJson,
+            isTTY,
+            stdin: process.stdin,
+            stdout: process.stdout,
+            writeStdout,
+          });
+
+          if (result.mode === "json" && result.snapshot) {
+            const currentLane = result.snapshot.lanes.find((lane) => lane.is_current);
+            const workspace: JsonWorkspaceInfo | null = currentLane
+              ? {
+                  workspace_id: currentLane.workspace_id,
+                  slug: currentLane.slug,
+                  path: currentLane.worktree_path,
+                  is_primary: currentLane.is_primary,
+                  ...(currentLane.branch ? { branch: currentLane.branch } : {}),
+                }
+              : null;
+            const envelope = createSuccessEnvelope("top", workspace, result.snapshot);
+            writeStdout(formatJsonEnvelope(envelope));
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("top", asJson, error);
         }
       },
     );
