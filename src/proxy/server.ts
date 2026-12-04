@@ -1,7 +1,9 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import net from "node:net";
+import { performance } from "node:perf_hooks";
 import { readRegistry } from "../core/registry.js";
 import type { Registry } from "../core/registry-schema.js";
+import { type ProxyTelemetrySnapshot, ProxyTelemetryStore } from "./telemetry.js";
 import { formatRouteUrl, type ProxyBackendKind } from "./types.js";
 
 export interface ProxyMemoryRoute {
@@ -564,6 +566,8 @@ export interface BuiltinProxyServerOptions {
   readonly port: number;
   readonly connectTimeoutMs?: number;
   readonly log?: (message: string) => void;
+  readonly telemetry?: ProxyTelemetryStore;
+  readonly startedAt?: string;
 }
 
 export class BuiltinProxyServer {
@@ -571,6 +575,7 @@ export class BuiltinProxyServer {
   private readonly port: number;
   private readonly connectTimeoutMs: number;
   private readonly log: (message: string) => void;
+  private readonly telemetry: ProxyTelemetryStore;
   private readonly server: http.Server;
   private routesByHost = new Map<string, ProxyMemoryRoute[]>();
   private readonly activeUpgradeSockets = new Set<net.Socket>();
@@ -582,6 +587,9 @@ export class BuiltinProxyServer {
     this.actualPort = options.port;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
     this.log = options.log ?? (() => {});
+    this.telemetry =
+      options.telemetry ??
+      new ProxyTelemetryStore(options.startedAt ? { startedAt: options.startedAt } : {});
 
     this.server = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res);
@@ -593,6 +601,14 @@ export class BuiltinProxyServer {
 
   get listeningPort(): number {
     return this.actualPort;
+  }
+
+  getTelemetryStore(): ProxyTelemetryStore {
+    return this.telemetry;
+  }
+
+  getTelemetrySnapshot(now?: number): ProxyTelemetrySnapshot {
+    return this.telemetry.getSnapshot(now);
   }
 
   getRoutesSnapshot(): ProxyMemoryRoute[] {
@@ -715,6 +731,7 @@ export class BuiltinProxyServer {
       destroyUpstream();
     });
 
+    const startedAt = performance.now();
     const rawHost =
       typeof req.headers.host === "string" ? sanitizeHeaderValue(req.headers.host) : "";
     const { hostname, route } = this.lookupRoute(req);
@@ -729,6 +746,24 @@ export class BuiltinProxyServer {
       writeDiagnosticResponse(res, diag);
       return;
     }
+
+    let telemetryRecorded = false;
+    const recordHttpTelemetry = (status: number): void => {
+      if (telemetryRecorded) {
+        return;
+      }
+      telemetryRecorded = true;
+      this.telemetry.record({
+        workspace_id: route.workspaceId,
+        slug: route.slug,
+        service: route.service,
+        method: req.method ?? "GET",
+        rawUrl: req.url ?? "/",
+        status,
+        duration_ms: Math.max(0, Math.round(performance.now() - startedAt)),
+        protocol: "http",
+      });
+    };
 
     let upstreamSocket: net.Socket;
     try {
@@ -745,6 +780,7 @@ export class BuiltinProxyServer {
         });
         writeDiagnosticResponse(res, diag);
       }
+      recordHttpTelemetry(502);
       return;
     }
 
@@ -767,6 +803,7 @@ export class BuiltinProxyServer {
         accept: req.headers.accept,
       });
       writeDiagnosticResponse(res, diag);
+      recordHttpTelemetry(502);
       return;
     }
 
@@ -786,6 +823,7 @@ export class BuiltinProxyServer {
         createConnection: () => upstreamSocket,
       },
       (proxyRes) => {
+        const responseStatus = proxyRes.statusCode ?? 502;
         const cleanupUpstreamSocket = (): void => {
           if (!upstreamSocket.destroyed) {
             upstreamSocket.destroy();
@@ -799,14 +837,22 @@ export class BuiltinProxyServer {
           if (!res.destroyed) {
             res.destroy();
           }
+          recordHttpTelemetry(responseStatus);
         });
 
         if (res.writableEnded || res.destroyed) {
           proxyRes.resume();
           cleanupUpstreamSocket();
+          recordHttpTelemetry(responseStatus);
           return;
         }
-        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, proxyRes.headers);
+        res.once("finish", () => {
+          recordHttpTelemetry(responseStatus);
+        });
+        res.once("close", () => {
+          recordHttpTelemetry(responseStatus);
+        });
+        res.writeHead(responseStatus, proxyRes.statusMessage, proxyRes.headers);
         proxyRes.pipe(res);
       },
     );
@@ -829,6 +875,7 @@ export class BuiltinProxyServer {
       } else if (!res.destroyed) {
         res.destroy();
       }
+      recordHttpTelemetry(502);
     });
 
     // Safe to drop temporary connect error guard now that `proxyReq` owns `upstreamSocket`.
@@ -860,6 +907,7 @@ export class BuiltinProxyServer {
       clientSocket.destroy();
     });
 
+    const startedAt = performance.now();
     const { hostname, route } = this.lookupRoute(req);
     if (!route) {
       if (!clientSocket.destroyed) {
@@ -874,6 +922,24 @@ export class BuiltinProxyServer {
       }
       return;
     }
+
+    let telemetryRecorded = false;
+    const recordWsTelemetry = (status: number): void => {
+      if (telemetryRecorded) {
+        return;
+      }
+      telemetryRecorded = true;
+      this.telemetry.record({
+        workspace_id: route.workspaceId,
+        slug: route.slug,
+        service: route.service,
+        method: req.method ?? "GET",
+        rawUrl: req.url ?? "/",
+        status,
+        duration_ms: Math.max(0, Math.round(performance.now() - startedAt)),
+        protocol: "ws",
+      });
+    };
 
     let upstreamSocket: net.Socket;
     try {
@@ -891,10 +957,14 @@ export class BuiltinProxyServer {
         );
         clientSocket.destroy();
       }
+      recordWsTelemetry(502);
       return;
     }
 
     if (clientSocket.destroyed || upstreamSocket.destroyed) {
+      if (upstreamSocket.destroyed && !clientSocket.destroyed) {
+        recordWsTelemetry(502);
+      }
       if (!upstreamSocket.destroyed) {
         upstreamSocket.destroy();
       }
@@ -908,6 +978,7 @@ export class BuiltinProxyServer {
     this.activeUpgradeSockets.add(upstreamSocket);
     upstreamSocket.once("close", () => {
       this.activeUpgradeSockets.delete(upstreamSocket);
+      recordWsTelemetry(502);
       if (!clientSocket.destroyed) {
         clientSocket.destroy();
       }
@@ -919,6 +990,7 @@ export class BuiltinProxyServer {
     });
 
     upstreamSocket.on("error", () => {
+      recordWsTelemetry(502);
       if (!clientSocket.destroyed) {
         clientSocket.destroy();
       }
@@ -939,7 +1011,28 @@ export class BuiltinProxyServer {
       upstreamSocket.write(head);
     }
 
+    // Observe only the initial HTTP upgrade response status line (e.g. `HTTP/1.1 101`)
+    // without touching forwarded bytes, then immediately detach.
+    let statusPrefix = "";
+    const onUpgradeResponseData = (chunk: Buffer): void => {
+      if (telemetryRecorded) {
+        upstreamSocket.off("data", onUpgradeResponseData);
+        return;
+      }
+      statusPrefix += chunk.toString("latin1", 0, Math.min(chunk.length, 64));
+      const match = /^HTTP\/\d+\.\d+\s+(\d{3})/i.exec(statusPrefix);
+      if (match) {
+        const parsedStatus = Number.parseInt(match[1] ?? "101", 10);
+        upstreamSocket.off("data", onUpgradeResponseData);
+        recordWsTelemetry(Number.isInteger(parsedStatus) ? parsedStatus : 101);
+      } else if (statusPrefix.length >= 64 || statusPrefix.includes("\n")) {
+        upstreamSocket.off("data", onUpgradeResponseData);
+        recordWsTelemetry(101);
+      }
+    };
+
     upstreamSocket.pipe(clientSocket);
+    upstreamSocket.on("data", onUpgradeResponseData);
     clientSocket.pipe(upstreamSocket);
   }
 }

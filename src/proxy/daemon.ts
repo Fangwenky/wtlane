@@ -131,6 +131,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     stateDir,
     port: options.port,
     log,
+    startedAt,
   });
 
   await dataServer.reloadFromRegistry().catch((error) => {
@@ -174,6 +175,18 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
         ok: true,
         count: routes.length,
         routes,
+      });
+      return;
+    }
+
+    if (method === "GET" && pathname === "/telemetry") {
+      const snapshot = dataServer.getTelemetrySnapshot();
+      writeJsonResponse(res, 200, {
+        ok: true,
+        recent: snapshot.recent,
+        per_lane_counts_60s: snapshot.per_lane_counts_60s,
+        total_requests_60s: snapshot.total_requests_60s,
+        started_at: snapshot.started_at,
       });
       return;
     }
