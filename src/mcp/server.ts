@@ -1,3 +1,5 @@
+import { stat } from "node:fs/promises";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import pkg from "../../package.json" with { type: "json" };
 import { classifyCliError } from "../cli/output.js";
@@ -6,13 +8,15 @@ import {
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
 } from "../config/constants.js";
+import type { RenderedRoute } from "../config/env-renderer.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { runDoctor } from "../core/doctor.js";
-import { runEnv, runStatus } from "../core/orchestrator.js";
-import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
+import { runEnv, runStatus, runUp } from "../core/orchestrator.js";
+import { PrimaryFuseError, sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import type { RegistryOptions } from "../core/registry.js";
+import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree } from "../core/worktree.js";
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
 import { resolveGlobalConfigPath } from "../utils/xdg.js";
@@ -219,13 +223,21 @@ export function redactEnvMap(vars: Readonly<Record<string, string>>): {
 }
 
 export interface McpToolAnnotations {
-  readonly readOnlyHint: true;
+  readonly readOnlyHint: boolean;
   readonly destructiveHint: false;
   readonly idempotentHint: true;
 }
 
+export type McpReadOnlyToolName =
+  | "wtlane_status"
+  | "wtlane_env"
+  | "wtlane_routes"
+  | "wtlane_doctor";
+
+export type McpToolName = McpReadOnlyToolName | "wtlane_ensure";
+
 export interface McpToolDefinition {
-  readonly name: "wtlane_status" | "wtlane_env" | "wtlane_routes" | "wtlane_doctor";
+  readonly name: McpToolName;
   readonly description: string;
   readonly inputSchema: {
     readonly type: "object";
@@ -241,18 +253,31 @@ const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
   idempotentHint: true,
 };
 
+const ENSURE_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+};
+
+const CWD_PROPERTY_SCHEMA = {
+  type: "string",
+  description:
+    "Optional target Git repository or worktree directory path. Defaults to the directory where the MCP server was started.",
+} as const;
+
 export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "wtlane_status",
     description:
-      "Read-only summary of registered git worktree workspaces, allocated ports, sanitized state resources, routes, and health status.",
+      "Read-only summary of registered git worktree workspaces, allocated ports, sanitized state resources, routes, config source, artifact storage, and health status.",
     inputSchema: {
       type: "object",
       properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
         all: {
           type: "boolean",
           description:
-            "When true, list workspaces across all repositories on this machine; otherwise scope to the current repository.",
+            "When true, list workspaces across all repositories on this machine; otherwise scope to the target repository.",
         },
       },
       additionalProperties: false,
@@ -262,10 +287,12 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
   {
     name: "wtlane_env",
     description:
-      "Read-only preview of isolated environment variables for the current git worktree, with all sensitive keys, tokens, and credential-bearing URIs strictly redacted.",
+      "Read-only preview of isolated environment variables, deterministic ports, and routes for the target git worktree, with all sensitive keys, tokens, and credential-bearing URIs strictly redacted.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+      },
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -277,10 +304,11 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
         all: {
           type: "boolean",
           description:
-            "When true, include routes from all repositories on this machine; otherwise scope to the current repository.",
+            "When true, include routes from all repositories on this machine; otherwise scope to the target repository.",
         },
       },
       additionalProperties: false,
@@ -293,15 +321,41 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
       "Read-only environment diagnostics across git ignore protection, Docker Compose static analysis, hardcoded script ports, state drivers, proxy readiness, and loopback networking (never modifies files).",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+      },
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
 ] as const;
 
+export const MCP_ENSURE_TOOL_DEFINITION: McpToolDefinition = {
+  name: "wtlane_ensure",
+  description:
+    "Idempotently ensure isolated ports, state resources, and routes for the target git worktree (equivalent to wtlane up with Primary-State Fuse strictly enforced; never allows bypassing primary database protection).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      cwd: CWD_PROPERTY_SCHEMA,
+      no_proxy: {
+        type: "boolean",
+        description:
+          "When true, skip starting/registering reverse proxy routes and fall back to http://127.0.0.1:<port> URLs.",
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: ENSURE_ANNOTATIONS,
+} as const;
+
+export function getMcpToolDefinitions(allowUp = false): readonly McpToolDefinition[] {
+  return allowUp ? [...MCP_TOOL_DEFINITIONS, MCP_ENSURE_TOOL_DEFINITION] : MCP_TOOL_DEFINITIONS;
+}
+
 export interface McpServerOptions {
   readonly cwd?: string;
+  readonly allowUp?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly stateDir?: string;
   readonly input?: Readable;
@@ -385,6 +439,199 @@ function makeToolResult(
   };
 }
 
+type CwdValidationResult =
+  | { readonly ok: true; readonly cwd: string }
+  | { readonly ok: false; readonly message: string };
+
+const ALLOWED_ENSURE_ARG_KEYS = new Set(["cwd", "no_proxy"]);
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function resolveValidatedCwd(
+  baseCwd: string,
+  args: Record<string, unknown>,
+  toolName: string,
+): Promise<CwdValidationResult> {
+  if (!Object.hasOwn(args, "cwd") || args.cwd === undefined) {
+    return { ok: true, cwd: baseCwd };
+  }
+
+  const rawCwd = args.cwd;
+  if (typeof rawCwd !== "string") {
+    return {
+      ok: false,
+      message: `Invalid params for ${toolName}: "cwd" must be a non-empty string`,
+    };
+  }
+
+  if (hasAsciiControlChar(rawCwd)) {
+    return {
+      ok: false,
+      message: `Invalid params for ${toolName}: "cwd" must not contain NUL or ASCII control characters`,
+    };
+  }
+
+  if (rawCwd.trim().length === 0) {
+    return {
+      ok: false,
+      message: `Invalid params for ${toolName}: "cwd" must not be empty or whitespace-only`,
+    };
+  }
+
+  const resolved = path.resolve(baseCwd, rawCwd);
+  let info: Awaited<ReturnType<typeof stat>>;
+  try {
+    info = await stat(resolved);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : undefined;
+    const reason =
+      code === "ENOENT"
+        ? "directory does not exist"
+        : code === "EACCES" || code === "EPERM"
+          ? "directory is not accessible"
+          : code === "ENOTDIR"
+            ? "path is not a directory"
+            : "directory does not exist or is inaccessible";
+    return {
+      ok: false,
+      message: `Invalid params for ${toolName}: "cwd" ${reason}: ${resolved}`,
+    };
+  }
+
+  if (!info.isDirectory()) {
+    return {
+      ok: false,
+      message: `Invalid params for ${toolName}: "cwd" must point to an existing directory, not a file: ${resolved}`,
+    };
+  }
+
+  return { ok: true, cwd: resolved };
+}
+
+function sanitizeResourceValue(value: unknown, keyHint?: string): unknown {
+  if (typeof value === "string") {
+    return redactEnvValue(keyHint ?? "VALUE", value).value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeResourceValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = sanitizeResourceValue(entry, key);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeResourcesMap(
+  resources: Readonly<Record<string, ResourceMetadata>>,
+): Record<string, Record<string, unknown>> {
+  const out: Record<string, Record<string, unknown>> = {};
+  for (const [name, meta] of Object.entries(resources)) {
+    out[name] = sanitizeResourceValue(meta) as Record<string, unknown>;
+  }
+  return out;
+}
+
+function formatRenderedRoutesForMcp(routes: Readonly<Record<string, RenderedRoute>>): Record<
+  string,
+  {
+    readonly name: string;
+    readonly service: string;
+    readonly host: string;
+    readonly hostname: string;
+    readonly protocol: string;
+    readonly path: string;
+    readonly upstream_port: number;
+    readonly proxy_port: number;
+    readonly proxy_mode: string;
+    readonly url: string;
+  }
+> {
+  const formatted: Record<
+    string,
+    {
+      readonly name: string;
+      readonly service: string;
+      readonly host: string;
+      readonly hostname: string;
+      readonly protocol: string;
+      readonly path: string;
+      readonly upstream_port: number;
+      readonly proxy_port: number;
+      readonly proxy_mode: string;
+      readonly url: string;
+    }
+  > = {};
+  for (const [routeName, route] of Object.entries(routes)) {
+    formatted[routeName] = {
+      name: route.name,
+      service: route.service,
+      host: route.host,
+      hostname: route.hostname,
+      protocol: route.protocol,
+      path: route.path,
+      upstream_port: route.port,
+      proxy_port: route.proxyPort,
+      proxy_mode: route.proxyMode,
+      url: route.url,
+    };
+  }
+  return formatted;
+}
+
+function buildToolErrorPayload(error: unknown): {
+  readonly ok: false;
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+    readonly remediation?: string;
+    readonly details?: unknown;
+  };
+} {
+  const classified = classifyCliError(error);
+  if (error instanceof PrimaryFuseError) {
+    return {
+      ok: false,
+      error: {
+        code: classified.code,
+        message: sanitizeDiagnosticText(classified.message),
+        remediation:
+          'Run "wtlane init --global" to generate a zero-pollution sidecar isolation config, or configure isolated state drivers in wtlane.toml.',
+        details: {
+          violations: error.violations.map((violation) => ({
+            kind: violation.kind,
+            candidateKey: violation.candidateKey,
+            primaryKey: violation.primaryKey,
+            target: sanitizeDiagnosticText(violation.target),
+            message: sanitizeDiagnosticText(violation.message),
+          })),
+        },
+      },
+    };
+  }
+  return {
+    ok: false,
+    error: {
+      code: classified.code,
+      message: sanitizeDiagnosticText(classified.message),
+    },
+  };
+}
+
 async function resolveProxyConfigReadOnly(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -410,23 +657,29 @@ async function resolveProxyConfigReadOnly(
 
 export class WtlaneMcpServer {
   private readonly cwd: string;
+  private readonly allowUp: boolean;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly stateDir?: string;
   private readonly registryOptions: RegistryOptions;
   private readonly proxyManager: ProxyManager;
-  private readonly proxyCtx: ProxyContext;
 
   constructor(options: McpServerOptions = {}) {
     this.cwd = options.cwd ?? process.cwd();
+    this.allowUp = Boolean(options.allowUp);
     this.env = options.env ?? process.env;
+    this.stateDir = options.stateDir;
     this.registryOptions = {
       env: this.env,
       ...(options.stateDir ? { stateDir: options.stateDir } : {}),
     };
     this.proxyManager = options.proxyManager ?? createDefaultProxyManager();
-    this.proxyCtx = {
-      cwd: this.cwd,
+  }
+
+  private createProxyContext(targetCwd: string): ProxyContext {
+    return {
+      cwd: targetCwd,
       env: this.env,
-      ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+      ...(this.stateDir ? { stateDir: this.stateDir } : {}),
     };
   }
 
@@ -522,7 +775,7 @@ export class WtlaneMcpServer {
 
       case "tools/list":
         return makeSuccessResponse(responseId, {
-          tools: MCP_TOOL_DEFINITIONS,
+          tools: getMcpToolDefinitions(this.allowUp),
         });
 
       case "tools/call":
@@ -565,11 +818,16 @@ export class WtlaneMcpServer {
       case "wtlane_status":
         return this.executeStatusTool(id, args);
       case "wtlane_env":
-        return this.executeEnvTool(id);
+        return this.executeEnvTool(id, args);
       case "wtlane_routes":
         return this.executeRoutesTool(id, args);
       case "wtlane_doctor":
-        return this.executeDoctorTool(id);
+        return this.executeDoctorTool(id, args);
+      case "wtlane_ensure":
+        if (!this.allowUp) {
+          return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
+        }
+        return this.executeEnsureTool(id, args);
       default:
         return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
     }
@@ -587,16 +845,29 @@ export class WtlaneMcpServer {
       );
     }
 
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_status");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
     try {
       const result = await runStatus({
         all: Boolean(args.all),
-        worktreePath: this.cwd,
+        worktreePath: cwdCheck.cwd,
         registry: this.registryOptions,
         env: this.env,
         proxyManager: this.proxyManager,
       });
 
       const currentEntry = result.workspaces.find((w) => w.is_current);
+      const workspaces = result.workspaces.map((ws) => ({
+        ...ws,
+        resources: sanitizeResourcesMap(ws.resources),
+        ...(ws.proxy_fallback_reason
+          ? { proxy_fallback_reason: sanitizeDiagnosticText(ws.proxy_fallback_reason) }
+          : {}),
+      }));
+
       return makeSuccessResponse(
         id,
         makeToolResult({
@@ -614,34 +885,30 @@ export class WtlaneMcpServer {
                   result.currentWorktree.branch ?? result.currentWorktree.shortHead ?? undefined,
               }
             : null,
-          workspaces: result.workspaces,
+          workspaces,
         }),
       );
     } catch (error) {
-      const classified = classifyCliError(error);
-      return makeSuccessResponse(
-        id,
-        makeToolResult(
-          {
-            ok: false,
-            error: {
-              code: classified.code,
-              message: classified.message,
-            },
-          },
-          true,
-        ),
-      );
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
     }
   }
 
-  private async executeEnvTool(id: JsonRpcId): Promise<JsonRpcResponse> {
+  private async executeEnvTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_env");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
     try {
       const result = await runEnv({
-        worktreePath: this.cwd,
+        worktreePath: cwdCheck.cwd,
         registry: this.registryOptions,
         env: this.env,
         proxyManager: this.proxyManager,
+        unsafeAllowPrimaryState: false,
       });
 
       const { env: redactedEnv, redactedKeys } = redactEnvMap(result.rendered.mergedVars);
@@ -650,6 +917,8 @@ export class WtlaneMcpServer {
         id,
         makeToolResult({
           ok: true,
+          config_source: result.configSource,
+          artifact_storage: result.artifactStorage,
           workspace: {
             workspace_id: result.worktree.workspaceId,
             slug: result.slug,
@@ -660,26 +929,14 @@ export class WtlaneMcpServer {
           registered: result.registered,
           slot: result.slot,
           ports: result.ports,
+          routes: formatRenderedRoutesForMcp(result.rendered.routes),
           redacted_keys: redactedKeys,
           env: redactedEnv,
           warnings: result.warnings.map(sanitizeDiagnosticText),
         }),
       );
     } catch (error) {
-      const classified = classifyCliError(error);
-      return makeSuccessResponse(
-        id,
-        makeToolResult(
-          {
-            ok: false,
-            error: {
-              code: classified.code,
-              message: classified.message,
-            },
-          },
-          true,
-        ),
-      );
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
     }
   }
 
@@ -695,17 +952,24 @@ export class WtlaneMcpServer {
       );
     }
 
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_routes");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
     try {
-      const proxyConfig = await resolveProxyConfigReadOnly(this.cwd, this.env);
+      const targetCwd = cwdCheck.cwd;
+      const proxyConfig = await resolveProxyConfigReadOnly(targetCwd, this.env);
+      const proxyCtx = this.createProxyContext(targetCwd);
       const [statusResult, proxyStatus] = await Promise.all([
         runStatus({
           all: Boolean(args.all),
-          worktreePath: this.cwd,
+          worktreePath: targetCwd,
           registry: this.registryOptions,
           env: this.env,
           proxyManager: this.proxyManager,
         }),
-        this.proxyManager.status(proxyConfig, this.proxyCtx),
+        this.proxyManager.status(proxyConfig, proxyCtx),
       ]);
 
       const routes: Array<{
@@ -751,6 +1015,8 @@ export class WtlaneMcpServer {
         makeToolResult({
           ok: true,
           scope: statusResult.scope,
+          config_source: statusResult.configSource,
+          artifact_storage: statusResult.artifactStorage,
           proxy: {
             mode: proxyStatus.mode,
             backend: proxyStatus.backend,
@@ -767,28 +1033,23 @@ export class WtlaneMcpServer {
         }),
       );
     } catch (error) {
-      const classified = classifyCliError(error);
-      return makeSuccessResponse(
-        id,
-        makeToolResult(
-          {
-            ok: false,
-            error: {
-              code: classified.code,
-              message: classified.message,
-            },
-          },
-          true,
-        ),
-      );
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
     }
   }
 
-  private async executeDoctorTool(id: JsonRpcId): Promise<JsonRpcResponse> {
+  private async executeDoctorTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_doctor");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
     try {
       // Strictly read-only: always hardcode `fix: false` regardless of any caller input.
       const result = await runDoctor({
-        worktreePath: this.cwd,
+        worktreePath: cwdCheck.cwd,
         fix: false,
         registry: this.registryOptions,
         env: this.env,
@@ -816,22 +1077,85 @@ export class WtlaneMcpServer {
         }),
       );
     } catch (error) {
-      const classified = classifyCliError(error);
-      return makeSuccessResponse(
-        id,
-        makeToolResult(
-          {
-            ok: false,
-            error: {
-              code: classified.code,
-              message: classified.message,
-            },
-          },
-          true,
-        ),
-      );
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
     }
   }
+
+  private async executeEnsureTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_ENSURE_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_ensure: unsupported argument(s): ${unknownKeys.join(", ")}`,
+      );
+    }
+
+    if (args.no_proxy !== undefined && typeof args.no_proxy !== "boolean") {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_ensure: "no_proxy" must be a boolean',
+      );
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_ensure");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      // Hardcode safety invariants: never allow primary-state bypass, destructive reset, or force terminate.
+      const result = await runUp({
+        worktreePath: cwdCheck.cwd,
+        registry: this.registryOptions,
+        env: this.env,
+        proxyManager: this.proxyManager,
+        noProxy: Boolean(args.no_proxy),
+        resetState: false,
+        forceTerminate: false,
+        unsafeAllowPrimaryState: false,
+      });
+
+      return makeSuccessResponse(
+        id,
+        makeToolResult({
+          ok: true,
+          config_source: result.configSource,
+          artifact_storage: result.artifactStorage,
+          workspace: {
+            workspace_id: result.worktree.workspaceId,
+            slug: result.slug,
+            path: result.worktree.path,
+            is_primary: result.worktree.isPrimary,
+            branch: result.worktree.branch ?? result.worktree.shortHead ?? undefined,
+          },
+          state: "active",
+          slot: result.slot,
+          reused_slot: result.reusedSlot,
+          ports: result.ports,
+          resources: sanitizeResourcesMap(result.resources),
+          routes: formatRenderedRoutesForMcp(result.routes),
+          proxy_backend: result.proxyBackend,
+          proxy_protocol: result.proxyProtocol,
+          proxy_port: result.proxyPort,
+          ...(result.proxyFallbackReason
+            ? { proxy_fallback_reason: sanitizeDiagnosticText(result.proxyFallbackReason) }
+            : {}),
+          warnings: result.warnings.map(sanitizeDiagnosticText),
+        }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+}
+
+export function createMcpServer(options: McpServerOptions = {}): WtlaneMcpServer {
+  return new WtlaneMcpServer(options);
 }
 
 function decodeLineBuffer(chunks: readonly Buffer[], totalBytes: number): string {
@@ -854,7 +1178,7 @@ export async function runMcpStdioServer(options: McpServerOptions = {}): Promise
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const writeStderr = options.stderr ?? ((msg: string) => process.stderr.write(msg));
-  const server = new WtlaneMcpServer(options);
+  const server = createMcpServer(options);
 
   // Serialize message handling so responses are emitted in strict request order
   // and uncaught errors can never terminate the stdio loop.

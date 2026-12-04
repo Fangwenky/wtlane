@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { build } from "tsup";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import pkg from "../../package.json" with { type: "json" };
+import { runInit, runUp } from "../../src/core/orchestrator.js";
 import {
   JSONRPC_INVALID_PARAMS,
   JSONRPC_INVALID_REQUEST,
@@ -54,8 +55,13 @@ class McpTestClient {
   private readonly bufferedLines: string[] = [];
   private stderrBuf = "";
 
-  constructor(cliPath: string, cwd: string, env: NodeJS.ProcessEnv) {
-    this.child = spawn(process.execPath, [cliPath, "mcp"], {
+  constructor(
+    cliPath: string,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    extraArgs: readonly string[] = [],
+  ) {
+    this.child = spawn(process.execPath, [cliPath, "mcp", ...extraArgs], {
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -561,5 +567,750 @@ port_ref = "web"
     // Confirm nothing was written in repoDir during the entire read-only MCP session.
     expect(await fileExists(path.join(repoDir, ".gitignore"))).toBe(false);
     expect(await readFile(path.join(repoDir, "README.md"), "utf8")).toBe("# mcp-test\n");
+  });
+
+  it("serves multiple repos (repo, sidecar, zero-config linked worktree) from a non-Git dir with strict read-only and redaction guarantees", async () => {
+    const nonGitDir = await makeTempDir("wtlane-mcp-nongit-");
+    const stateDir = await makeTempDir("wtlane-mcp-global-state-");
+    const configDir = await makeTempDir("wtlane-mcp-global-config-");
+
+    const sharedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      WTLANE_STATE_DIR: stateDir,
+      WTLANE_CONFIG_DIR: configDir,
+    };
+
+    // 1. Repo with local wtlane.toml (`config_source: "repo"`, `artifact_storage: "worktree"`)
+    const repoWithToml = await makeTempDir("wtlane-mcp-repo-toml-");
+    await git(repoWithToml, ["init", "-b", "main"]);
+    await writeFile(path.join(repoWithToml, "README.md"), "# repo-toml\n", "utf8");
+    await writeFile(
+      path.join(repoWithToml, ".env"),
+      [
+        "PGPASSWORD=repo-secret-pgpass",
+        "DBPASSWORD=repo-secret-dbpass",
+        "CLIENTSECRET=repo-secret-client",
+        "DATABASE_URL=postgres://repo_user:repo_db_secret@127.0.0.1:5432/repo_app",
+        "REDIS_URL=redis://:repo_redis_secret@127.0.0.1:6379/1",
+        "S3_URL=https://bucket.example.com/item?X-Amz-Signature=repo_sig_secret&X-Amz-Expires=60",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      path.join(repoWithToml, "wtlane.toml"),
+      `version = 1
+
+[project]
+name = "repo-toml-app"
+
+[ports]
+pool = [46000, 46999]
+slot_size = 10
+
+[ports.services]
+web = 0
+api = 1
+
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+
+[env.vars]
+PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+APP_URL = "{{routes.web.url}}"
+
+[proxy]
+mode = "builtin"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+`,
+      "utf8",
+    );
+    await git(repoWithToml, ["add", "README.md", "wtlane.toml"]);
+    await git(repoWithToml, ["commit", "-m", "init repo with toml"]);
+
+    // 2. Repo configured via global sidecar (`config_source: "sidecar"`, `artifact_storage: "state-dir"`)
+    const sidecarRepo = await makeTempDir("wtlane-mcp-sidecar-");
+    await git(sidecarRepo, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(sidecarRepo, "package.json"),
+      JSON.stringify({ name: "sidecar-app", dependencies: { express: "^5.0.0" } }, null, 2),
+      "utf8",
+    );
+    await writeFile(
+      path.join(sidecarRepo, ".env"),
+      [
+        "PGPASSWORD=sidecar-secret-pg",
+        "DATABASE_URL=postgres://sidecar_user:sidecar_pass@127.0.0.1:5432/sidecar_db",
+        'PG_DSN="host=127.0.0.1 user=sidecar password=sidecar_kv_secret dbname=sidecar_db"',
+      ].join("\n"),
+      "utf8",
+    );
+    await git(sidecarRepo, ["add", "package.json"]);
+    await git(sidecarRepo, ["commit", "-m", "init sidecar repo"]);
+    await writeFile(path.join(sidecarRepo, ".gitignore"), ".env\n", "utf8");
+    await git(sidecarRepo, ["add", ".gitignore"]);
+    await git(sidecarRepo, ["commit", "-m", "ignore env"]);
+
+    const sidecarInit = await runInit({
+      cwd: sidecarRepo,
+      global: true,
+      env: sharedEnv,
+    });
+    expect(sidecarInit.configSource).toBe("sidecar");
+    expect(sidecarInit.artifactStorage).toBe("state-dir");
+    expect(await git(sidecarRepo, ["status", "--porcelain"])).toBe("");
+
+    // 3. Bare Git repo with NO wtlane.toml and a linked worktree (`config_source: "zero-config"`, `artifact_storage: "state-dir"`)
+    const zeroConfigMain = await makeTempDir("wtlane-mcp-zero-main-");
+    const zeroConfigParent = await makeTempDir("wtlane-mcp-zero-wt-");
+    const zeroConfigLinked = path.join(zeroConfigParent, "feat-zero");
+    await git(zeroConfigMain, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(zeroConfigMain, "package.json"),
+      JSON.stringify({ name: "zero-app", scripts: { dev: "vite" } }, null, 2),
+      "utf8",
+    );
+    await writeFile(path.join(zeroConfigMain, ".gitignore"), ".env\n", "utf8");
+    await git(zeroConfigMain, ["add", "package.json", ".gitignore"]);
+    await git(zeroConfigMain, ["commit", "-m", "init zero-config repo"]);
+    await writeFile(
+      path.join(zeroConfigMain, ".env"),
+      [
+        "CLIENTSECRET=zero-client-secret",
+        "PGPASSWORD=zero-pg-secret",
+        "SIGNED_DOWNLOAD=https://cdn.example.com/a?X-Amz-Signature=zero_amz_secret&v=1",
+        "PUBLIC_FLAG=enabled",
+      ].join("\n"),
+      "utf8",
+    );
+    await git(zeroConfigMain, ["worktree", "add", "-b", "feat/zero", zeroConfigLinked]);
+    expect(await git(zeroConfigMain, ["status", "--porcelain"])).toBe("");
+    expect(await git(zeroConfigLinked, ["status", "--porcelain"])).toBe("");
+
+    // Start ONE global `wtlane mcp` server inside the non-Git directory!
+    const client = new McpTestClient(cliBundlePath, nonGitDir, sharedEnv);
+
+    try {
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "vitest-multi-repo", version: "1.0.0" },
+        },
+      });
+      const initRes = await client.nextResponse();
+      expect(initRes.id).toBe(1);
+
+      // Default tools/list exposes ONLY the 4 read-only tools, each accepting `cwd`
+      client.sendJson({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+      const listRes = await client.nextResponse();
+      const tools = (
+        listRes.result as {
+          tools: Array<{
+            name: string;
+            inputSchema: { properties: Record<string, unknown> };
+            annotations: unknown;
+          }>;
+        }
+      ).tools;
+      expect(tools.map((t) => t.name)).toEqual([
+        "wtlane_status",
+        "wtlane_env",
+        "wtlane_routes",
+        "wtlane_doctor",
+      ]);
+      for (const tool of tools) {
+        expect(tool.inputSchema.properties).toHaveProperty("cwd");
+        expect(tool.annotations).toEqual({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+        });
+      }
+
+      // Calling wtlane_ensure without --allow-up MUST be rejected with zero side effects
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "wtlane_ensure", arguments: { cwd: zeroConfigLinked, no_proxy: true } },
+      });
+      const ensureDenied = await client.nextResponse();
+      expect((ensureDenied.error as { code: number; message: string }).code).toBe(
+        JSONRPC_INVALID_PARAMS,
+      );
+      expect((ensureDenied.error as { message: string }).message).toContain(
+        "Unknown tool: wtlane_ensure",
+      );
+
+      // Global `all: true` queries work directly from non-Git directory without passing `cwd`
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { all: true } },
+      });
+      const allStatusRes = await client.nextResponse();
+      const allStatusPayload = JSON.parse(
+        (allStatusRes.result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; scope: string; current_workspace: unknown; workspaces: unknown[] };
+      expect(allStatusPayload.ok).toBe(true);
+      expect(allStatusPayload.scope).toBe("all");
+      expect(allStatusPayload.current_workspace).toBeNull();
+      expect(allStatusPayload.workspaces).toEqual([]);
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "wtlane_routes", arguments: { all: true } },
+      });
+      const allRoutesRes = await client.nextResponse();
+      const allRoutesPayload = JSON.parse(
+        (allRoutesRes.result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; scope: string; proxy: { running: boolean }; routes: unknown[] };
+      expect(allRoutesPayload.ok).toBe(true);
+      expect(allRoutesPayload.scope).toBe("all");
+      expect(allRoutesPayload.proxy.running).toBe(false);
+      expect(allRoutesPayload.routes).toEqual([]);
+
+      // Query Repo 1 (wtlane.toml): status, env, routes, doctor
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { cwd: repoWithToml } },
+      });
+      const repo1Status = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; config_source: string; artifact_storage: string };
+      expect(repo1Status.ok).toBe(true);
+      expect(repo1Status.config_source).toBe("repo");
+      expect(repo1Status.artifact_storage).toBe("worktree");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "wtlane_env", arguments: { cwd: repoWithToml } },
+      });
+      const repo1EnvRaw = ((await client.nextResponse()).result as { content: [{ text: string }] })
+        .content[0].text;
+      for (const secret of [
+        "repo-secret-pgpass",
+        "repo-secret-dbpass",
+        "repo-secret-client",
+        "repo_db_secret",
+        "repo_redis_secret",
+        "repo_sig_secret",
+      ]) {
+        expect(repo1EnvRaw).not.toContain(secret);
+      }
+      const repo1Env = JSON.parse(repo1EnvRaw) as {
+        ok: boolean;
+        config_source: string;
+        artifact_storage: string;
+        ports: Record<string, number>;
+        routes: Record<string, { url: string }>;
+        env: Record<string, string>;
+      };
+      expect(repo1Env.ok).toBe(true);
+      expect(repo1Env.config_source).toBe("repo");
+      expect(repo1Env.artifact_storage).toBe("worktree");
+      const repo1WebPort = repo1Env.ports.web;
+      expect(repo1WebPort).toBeDefined();
+      expect(repo1WebPort ?? 0).toBeGreaterThanOrEqual(46000);
+      expect(repo1Env.ports.api).toBe((repo1WebPort ?? 0) + 1);
+      expect(repo1Env.routes.web?.url).toContain(".localhost");
+      expect(repo1Env.env.PGPASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(repo1Env.env.DBPASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(repo1Env.env.CLIENTSECRET).toBe(REDACTED_PLACEHOLDER);
+      expect(repo1Env.env.DATABASE_URL).toBe("postgres://***:***@127.0.0.1:5432/repo_app");
+      expect(repo1Env.env.REDIS_URL).toBe("redis://***:***@127.0.0.1:6379/1");
+      expect(repo1Env.env.S3_URL).toContain("X-Amz-Signature=***");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "wtlane_routes", arguments: { cwd: repoWithToml } },
+      });
+      const repo1Routes = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; config_source: string; artifact_storage: string };
+      expect(repo1Routes.ok).toBe(true);
+      expect(repo1Routes.config_source).toBe("repo");
+      expect(repo1Routes.artifact_storage).toBe("worktree");
+
+      // Query Repo 2 (global sidecar): status, env, doctor
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { cwd: sidecarRepo } },
+      });
+      const repo2Status = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; config_source: string; artifact_storage: string };
+      expect(repo2Status.ok).toBe(true);
+      expect(repo2Status.config_source).toBe("sidecar");
+      expect(repo2Status.artifact_storage).toBe("state-dir");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "wtlane_env", arguments: { cwd: sidecarRepo } },
+      });
+      const repo2EnvRaw = ((await client.nextResponse()).result as { content: [{ text: string }] })
+        .content[0].text;
+      for (const secret of ["sidecar-secret-pg", "sidecar_pass", "sidecar_kv_secret"]) {
+        expect(repo2EnvRaw).not.toContain(secret);
+      }
+      const repo2Env = JSON.parse(repo2EnvRaw) as {
+        ok: boolean;
+        config_source: string;
+        artifact_storage: string;
+        ports: Record<string, number>;
+        routes: Record<string, { url: string }>;
+        env: Record<string, string>;
+      };
+      expect(repo2Env.ok).toBe(true);
+      expect(repo2Env.config_source).toBe("sidecar");
+      expect(repo2Env.artifact_storage).toBe("state-dir");
+      expect(typeof repo2Env.ports.web).toBe("number");
+      expect(typeof repo2Env.ports.api).toBe("number");
+      expect(repo2Env.routes.web?.url).toBeTruthy();
+      expect(repo2Env.env.PGPASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(repo2Env.env.DATABASE_URL).toBe("postgres://***:***@127.0.0.1:5432/sidecar_db");
+      expect(repo2Env.env.PG_DSN).toBe(
+        "host=127.0.0.1 user=sidecar password=*** dbname=sidecar_db",
+      );
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "wtlane_doctor", arguments: { cwd: sidecarRepo } },
+      });
+      const repo2Doctor = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { config_source: string; artifact_storage: string; summary: { fixed: number } };
+      expect(repo2Doctor.config_source).toBe("sidecar");
+      expect(repo2Doctor.artifact_storage).toBe("state-dir");
+      expect(repo2Doctor.summary.fixed).toBe(0);
+
+      // Query Repo 3 (zero-config linked worktree): status, env, routes, doctor
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 30,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { cwd: zeroConfigLinked } },
+      });
+      const repo3Status = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as {
+        ok: boolean;
+        config_source: string;
+        artifact_storage: string;
+        current_workspace: { is_primary: boolean; branch: string };
+      };
+      expect(repo3Status.ok).toBe(true);
+      expect(repo3Status.config_source).toBe("zero-config");
+      expect(repo3Status.artifact_storage).toBe("state-dir");
+      expect(repo3Status.current_workspace.is_primary).toBe(false);
+      expect(repo3Status.current_workspace.branch).toBe("feat/zero");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 31,
+        method: "tools/call",
+        params: { name: "wtlane_env", arguments: { cwd: zeroConfigLinked } },
+      });
+      const repo3EnvRaw = ((await client.nextResponse()).result as { content: [{ text: string }] })
+        .content[0].text;
+      for (const secret of ["zero-client-secret", "zero-pg-secret", "zero_amz_secret"]) {
+        expect(repo3EnvRaw).not.toContain(secret);
+      }
+      const repo3Env = JSON.parse(repo3EnvRaw) as {
+        ok: boolean;
+        config_source: string;
+        artifact_storage: string;
+        ports: Record<string, number>;
+        routes: Record<string, { url: string }>;
+        env: Record<string, string>;
+      };
+      expect(repo3Env.ok).toBe(true);
+      expect(repo3Env.config_source).toBe("zero-config");
+      expect(repo3Env.artifact_storage).toBe("state-dir");
+      expect(typeof repo3Env.ports.web).toBe("number");
+      expect(repo3Env.routes.web?.url).toBeTruthy();
+      expect(repo3Env.env.CLIENTSECRET).toBe(REDACTED_PLACEHOLDER);
+      expect(repo3Env.env.PGPASSWORD).toBe(REDACTED_PLACEHOLDER);
+      expect(repo3Env.env.SIGNED_DOWNLOAD).toContain("X-Amz-Signature=***");
+      expect(repo3Env.env.PUBLIC_FLAG).toBe("enabled");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: { name: "wtlane_routes", arguments: { cwd: zeroConfigLinked } },
+      });
+      const repo3Routes = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; config_source: string; artifact_storage: string };
+      expect(repo3Routes.ok).toBe(true);
+      expect(repo3Routes.config_source).toBe("zero-config");
+      expect(repo3Routes.artifact_storage).toBe("state-dir");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 33,
+        method: "tools/call",
+        params: { name: "wtlane_doctor", arguments: { cwd: zeroConfigLinked } },
+      });
+      const repo3Doctor = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { config_source: string; artifact_storage: string; summary: { fixed: number } };
+      expect(repo3Doctor.config_source).toBe("zero-config");
+      expect(repo3Doctor.artifact_storage).toBe("state-dir");
+      expect(repo3Doctor.summary.fixed).toBe(0);
+
+      // Zero write side effects across all 4 read-only tools!
+      expect(await fileExists(path.join(stateDir, "registry.json"))).toBe(false);
+      expect(await fileExists(path.join(stateDir, "proxy.pid"))).toBe(false);
+      expect(await fileExists(path.join(repoWithToml, ".env.wtlane"))).toBe(false);
+
+      // Now register Repo 1 & Repo 2 via runUp (noProxy) and confirm global `all: true` from non-Git dir sees both!
+      await runUp({ worktreePath: repoWithToml, noProxy: true, env: sharedEnv });
+      await runUp({ worktreePath: sidecarRepo, noProxy: true, env: sharedEnv });
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 40,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { all: true } },
+      });
+      const globalStatusAfterUp = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as {
+        ok: boolean;
+        workspaces: Array<{ path: string; config_source: string; artifact_storage: string }>;
+      };
+      expect(globalStatusAfterUp.ok).toBe(true);
+      expect(globalStatusAfterUp.workspaces).toHaveLength(2);
+      expect(
+        globalStatusAfterUp.workspaces.find((w) => w.path === repoWithToml)?.config_source,
+      ).toBe("repo");
+      expect(
+        globalStatusAfterUp.workspaces.find((w) => w.path === sidecarRepo)?.config_source,
+      ).toBe("sidecar");
+
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 41,
+        method: "tools/call",
+        params: { name: "wtlane_routes", arguments: { all: true } },
+      });
+      const globalRoutesAfterUp = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; routes: Array<{ worktree_path: string; url: string }> };
+      expect(globalRoutesAfterUp.ok).toBe(true);
+      expect(globalRoutesAfterUp.routes.some((r) => r.worktree_path === repoWithToml)).toBe(true);
+      expect(globalRoutesAfterUp.routes.some((r) => r.worktree_path === sidecarRepo)).toBe(true);
+    } finally {
+      const closed = await client.close();
+      expect(closed.code).toBe(0);
+    }
+
+    // Sidecar and zero-config repos must have zero untracked/modified files throughout!
+    expect(await git(sidecarRepo, ["status", "--porcelain"])).toBe("");
+    expect(await git(zeroConfigMain, ["status", "--porcelain"])).toBe("");
+    expect(await git(zeroConfigLinked, ["status", "--porcelain"])).toBe("");
+  });
+
+  it("strictly validates cwd arguments and keeps the stdio loop alive on invalid inputs", async () => {
+    const nonGitDir = await makeTempDir("wtlane-mcp-cwd-valid-");
+    const stateDir = await makeTempDir("wtlane-mcp-cwd-state-");
+    const plainFile = path.join(nonGitDir, "not-a-dir.txt");
+    await writeFile(plainFile, "hello\n", "utf8");
+
+    const validRepo = await makeTempDir("wtlane-mcp-cwd-repo-");
+    await git(validRepo, ["init", "-b", "main"]);
+    await writeFile(path.join(validRepo, "README.md"), "# ok\n", "utf8");
+    await git(validRepo, ["add", "README.md"]);
+    await git(validRepo, ["commit", "-m", "init"]);
+
+    const client = new McpTestClient(cliBundlePath, nonGitDir, {
+      ...process.env,
+      WTLANE_STATE_DIR: stateDir,
+    });
+
+    try {
+      const invalidCwds: Array<{ label: string; cwd: unknown }> = [
+        { label: "empty string", cwd: "" },
+        { label: "whitespace only", cwd: "   " },
+        { label: "number", cwd: 12345 },
+        { label: "null", cwd: null },
+        { label: "array", cwd: ["/tmp"] },
+        { label: "NUL byte", cwd: `${validRepo}\0extra` },
+        { label: "newline control char", cwd: `${validRepo}\n` },
+        { label: "DEL control char", cwd: `${validRepo}\x7f` },
+        { label: "regular file", cwd: plainFile },
+        { label: "nonexistent path", cwd: path.join(nonGitDir, "missing-dir-xyz") },
+      ];
+
+      let reqId = 100;
+      for (const testCase of invalidCwds) {
+        reqId += 1;
+        client.sendJson({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: "wtlane_status", arguments: { cwd: testCase.cwd } },
+        });
+        const res = await client.nextResponse();
+        expect(res.id).toBe(reqId);
+        expect(res.error, `Expected invalid params for ${testCase.label}`).toBeDefined();
+        expect((res.error as { code: number }).code).toBe(JSONRPC_INVALID_PARAMS);
+      }
+
+      // Also verify invalid cwd is rejected on wtlane_env, wtlane_routes, and wtlane_doctor
+      for (const toolName of ["wtlane_env", "wtlane_routes", "wtlane_doctor"]) {
+        reqId += 1;
+        client.sendJson({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: toolName, arguments: { cwd: plainFile } },
+        });
+        const res = await client.nextResponse();
+        expect((res.error as { code: number }).code).toBe(JSONRPC_INVALID_PARAMS);
+      }
+
+      // Stdio loop MUST remain healthy and serve subsequent valid requests!
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 999,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { cwd: validRepo } },
+      });
+      const okRes = await client.nextResponse();
+      const okPayload = JSON.parse(
+        (okRes.result as { content: [{ text: string }] }).content[0].text,
+      ) as { ok: boolean; config_source: string; artifact_storage: string };
+      expect(okPayload.ok).toBe(true);
+      expect(okPayload.config_source).toBe("zero-config");
+      expect(okPayload.artifact_storage).toBe("state-dir");
+    } finally {
+      const closed = await client.close();
+      expect(closed.code).toBe(0);
+    }
+  });
+
+  it("supports opt-in --allow-up with idempotent wtlane_ensure and unbypassable Primary-State Fuse", async () => {
+    const nonGitDir = await makeTempDir("wtlane-mcp-allowup-nongit-");
+    const stateDir = await makeTempDir("wtlane-mcp-allowup-state-");
+    const configDir = await makeTempDir("wtlane-mcp-allowup-config-");
+
+    const sharedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      WTLANE_STATE_DIR: stateDir,
+      WTLANE_CONFIG_DIR: configDir,
+    };
+
+    // Repo A: zero-config repo with a clean linked worktree (no primary DB conflict)
+    const cleanMain = await makeTempDir("wtlane-mcp-allowup-clean-main-");
+    const cleanWtParent = await makeTempDir("wtlane-mcp-allowup-clean-wt-");
+    const cleanLinked = path.join(cleanWtParent, "feat-ensure");
+    await git(cleanMain, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(cleanMain, "package.json"),
+      JSON.stringify({ name: "ensure-clean-app", scripts: { dev: "vite" } }, null, 2),
+      "utf8",
+    );
+    await writeFile(path.join(cleanMain, ".gitignore"), ".env\n", "utf8");
+    await git(cleanMain, ["add", "package.json", ".gitignore"]);
+    await git(cleanMain, ["commit", "-m", "init clean repo"]);
+    await writeFile(path.join(cleanMain, ".env"), "API_KEY=ensure-secret-token-123\n", "utf8");
+    await git(cleanMain, ["worktree", "add", "-b", "feat/ensure", cleanLinked]);
+
+    // Repo B: zero-config repo whose primary .env points at a local Postgres & Redis DB -> linked worktree MUST trip Primary-State Fuse!
+    const dbMain = await makeTempDir("wtlane-mcp-allowup-db-main-");
+    const dbWtParent = await makeTempDir("wtlane-mcp-allowup-db-wt-");
+    const dbLinked = path.join(dbWtParent, "feat-db-conflict");
+    await git(dbMain, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(dbMain, "package.json"),
+      JSON.stringify({ name: "ensure-db-app" }, null, 2),
+      "utf8",
+    );
+    await writeFile(path.join(dbMain, ".gitignore"), ".env\n", "utf8");
+    await git(dbMain, ["add", "package.json", ".gitignore"]);
+    await git(dbMain, ["commit", "-m", "init db repo"]);
+    await writeFile(
+      path.join(dbMain, ".env"),
+      [
+        "DATABASE_URL=postgres://admin:super_secret_pg_99@127.0.0.1:5432/primary_app",
+        "REDIS_URL=redis://:super_secret_redis_88@127.0.0.1:6379/0",
+      ].join("\n"),
+      "utf8",
+    );
+    await git(dbMain, ["worktree", "add", "-b", "feat/db-conflict", dbLinked]);
+
+    const client = new McpTestClient(cliBundlePath, nonGitDir, sharedEnv, ["--allow-up"]);
+
+    try {
+      // 1. tools/list includes wtlane_ensure with exact annotations and restricted schema
+      client.sendJson({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+      const listRes = await client.nextResponse();
+      const tools = (
+        listRes.result as {
+          tools: Array<{
+            name: string;
+            inputSchema: { properties: Record<string, unknown>; additionalProperties: boolean };
+            annotations: unknown;
+          }>;
+        }
+      ).tools;
+      expect(tools.map((t) => t.name)).toEqual([
+        "wtlane_status",
+        "wtlane_env",
+        "wtlane_routes",
+        "wtlane_doctor",
+        "wtlane_ensure",
+      ]);
+
+      const ensureTool = tools.find((t) => t.name === "wtlane_ensure");
+      expect(ensureTool?.annotations).toEqual({
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+      });
+      expect(Object.keys(ensureTool?.inputSchema.properties ?? {}).sort()).toEqual([
+        "cwd",
+        "no_proxy",
+      ]);
+      expect(ensureTool?.inputSchema.additionalProperties).toBe(false);
+
+      // 2. Reject any undeclared / bypass parameters on wtlane_ensure
+      for (const badArgs of [
+        { cwd: dbLinked, unsafe_allow_primary_state: true },
+        { cwd: dbLinked, unsafeAllowPrimaryState: true },
+        { cwd: cleanLinked, reset_state: true },
+        { cwd: cleanLinked, force_terminate: true },
+        { cwd: cleanLinked, no_proxy: "true" },
+      ]) {
+        client.sendJson({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "wtlane_ensure", arguments: badArgs },
+        });
+        const rejected = await client.nextResponse();
+        expect((rejected.error as { code: number }).code).toBe(JSONRPC_INVALID_PARAMS);
+      }
+
+      // 3. Idempotent wtlane_ensure on clean linked worktree
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "wtlane_ensure", arguments: { cwd: cleanLinked, no_proxy: true } },
+      });
+      const firstRaw = ((await client.nextResponse()).result as { content: [{ text: string }] })
+        .content[0].text;
+      expect(firstRaw).not.toContain("ensure-secret-token-123");
+      const firstEnsure = JSON.parse(firstRaw) as {
+        ok: boolean;
+        state: string;
+        config_source: string;
+        artifact_storage: string;
+        slot: number;
+        reused_slot: boolean;
+        ports: Record<string, number>;
+        routes: Record<string, { url: string }>;
+        proxy_backend: string;
+        warnings: string[];
+      };
+      expect(firstEnsure.ok).toBe(true);
+      expect(firstEnsure.state).toBe("active");
+      expect(firstEnsure.config_source).toBe("zero-config");
+      expect(firstEnsure.artifact_storage).toBe("state-dir");
+      expect(firstEnsure.reused_slot).toBe(false);
+      expect(firstEnsure.proxy_backend).toBe("off");
+      expect(typeof firstEnsure.ports.web).toBe("number");
+      expect(firstEnsure.routes.web?.url).toContain(`127.0.0.1:${firstEnsure.ports.web}`);
+
+      // Second call MUST be idempotent and reuse the exact same slot & ports
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "wtlane_ensure", arguments: { cwd: cleanLinked, no_proxy: true } },
+      });
+      const secondEnsure = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as {
+        ok: boolean;
+        slot: number;
+        reused_slot: boolean;
+        ports: Record<string, number>;
+      };
+      expect(secondEnsure.ok).toBe(true);
+      expect(secondEnsure.reused_slot).toBe(true);
+      expect(secondEnsure.slot).toBe(firstEnsure.slot);
+      expect(secondEnsure.ports).toEqual(firstEnsure.ports);
+
+      // Zero git status pollution in zero-config repo!
+      expect(await git(cleanMain, ["status", "--porcelain"])).toBe("");
+      expect(await git(cleanLinked, ["status", "--porcelain"])).toBe("");
+
+      // 4. Primary-State Fuse MUST block linked worktree pointing to primary DB with sanitized guidance
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "wtlane_ensure", arguments: { cwd: dbLinked, no_proxy: true } },
+      });
+      const fuseRes = await client.nextResponse();
+      const fuseResult = fuseRes.result as { content: [{ text: string }]; isError: boolean };
+      expect(fuseResult.isError).toBe(true);
+      const fuseRaw = fuseResult.content[0].text;
+      expect(fuseRaw).not.toContain("super_secret_pg_99");
+      expect(fuseRaw).not.toContain("super_secret_redis_88");
+      const fusePayload = JSON.parse(fuseRaw) as {
+        ok: boolean;
+        error: { code: string; message: string; remediation?: string };
+      };
+      expect(fusePayload.ok).toBe(false);
+      expect(fusePayload.error.code).toBe("PRIMARY_DB_FUSE");
+      expect(fusePayload.error.message).toContain("wtlane init --global");
+      expect(fusePayload.error.remediation).toContain("wtlane init --global");
+
+      // Confirm blocked workspace was rolled back and only the clean workspace is registered
+      client.sendJson({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "wtlane_status", arguments: { all: true } },
+      });
+      const finalStatus = JSON.parse(
+        ((await client.nextResponse()).result as { content: [{ text: string }] }).content[0].text,
+      ) as { workspaces: Array<{ path: string }> };
+      expect(finalStatus.workspaces.map((w) => w.path)).toEqual([cleanLinked]);
+    } finally {
+      const closed = await client.close();
+      expect(closed.code).toBe(0);
+    }
   });
 });

@@ -1146,15 +1146,20 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 10. mcp (read-only JSON-RPC 2.0 stdio server)
+  // 10. mcp (read-only JSON-RPC 2.0 stdio server, opt-in --allow-up for wtlane_ensure)
   program
     .command("mcp")
     .description(getSubcommandDescription("mcp"))
     .option("--worktree <path>", "Target git worktree directory")
-    .action(async (cmdOpts: { worktree?: string }) => {
+    .option(
+      "--allow-up",
+      "Additionally expose the idempotent wtlane_ensure tool (Primary-State Fuse remains strictly enforced)",
+    )
+    .action(async (cmdOpts: { worktree?: string; allowUp?: boolean }) => {
       try {
         await runMcpStdioServer({
           cwd: cmdOpts.worktree ?? baseCwd,
+          allowUp: Boolean(cmdOpts.allowUp),
           env: baseEnv,
           ...(options.stateDir ? { stateDir: options.stateDir } : {}),
           stderr: writeStderr,

@@ -1,5 +1,10 @@
 export { type AtomicWriteOptions, writeFileAtomic } from "./atomic-file.js";
 export {
+  BUNDLED_SKILL_NAME,
+  BUNDLED_SKILL_RELATIVE_PATH,
+  resolveBundledSkillPath,
+} from "./skill.js";
+export {
   assertValidRepoKey,
   assertValidWorkspaceId,
   buildRepoKey,

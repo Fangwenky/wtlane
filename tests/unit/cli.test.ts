@@ -115,6 +115,9 @@ describe("wtlane CLI skeleton", () => {
     const configShowRes = await runCliBinary(cliBundlePath, ["config", "show", "--help"]);
     expect(configShowRes.code).toBe(0);
     expect(configShowRes.stdout).toContain("Usage: wtlane config show");
+    const mcpHelpRes = await runCliBinary(cliBundlePath, ["mcp", "--help"]);
+    expect(mcpHelpRes.code).toBe(0);
+    expect(mcpHelpRes.stdout).toContain("--allow-up");
   });
 
   it("returns EXIT_ERROR (1) on unknown subcommands", async () => {
