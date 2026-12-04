@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_Git worktrees isolate your code. `wtlane` isolates everything that actually breaks._
+_Isolated runtime lanes for every Git worktree — dedicated ports, databases, Docker stacks, and .localhost URLs in one command._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
@@ -31,7 +31,7 @@ Read https://github.com/Fangwenky/wtlane (docs/quickstart.md and docs/configurat
 
 ## Why `wtlane`?
 
-Running multiple branches or AI coding agents in parallel sounds great—until your local stack collides with itself.
+`git worktree` isolates your code, not your runtime—running multiple branches or AI coding agents in parallel sounds great until ports, databases, Docker containers, and cookies collide. `wtlane` isolates everything that actually breaks.
 
 | Without `wtlane`                                                                                                           | With `wtlane`                                                                                                                                             |
 | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -1,6 +1,6 @@
 # Quickstart Guide
 
-_Git worktrees isolate your code. `wtlane` isolates everything that actually breaks._
+_Isolated runtime lanes for every Git worktree — dedicated ports, databases, Docker stacks, and .localhost URLs in one command._
 
 Get parallel git worktrees running with isolated ports, databases, Docker Compose stacks, and `.localhost` URLs in under a minute.
 

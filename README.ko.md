@@ -8,7 +8,7 @@
 
 <h1>wtlane</h1>
 
-_`git worktree`는 코드만 격리합니다. 매일 터지는 포트·DB·컨테이너·쿠키는 `wtlane`이 격리합니다._
+_모든 Git worktree를 위한 독립 실행 레인 — 명령 한 번으로 포트, 데이터베이스, Docker 컨테이너, 전용 .localhost URL을 완벽 격리합니다._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
@@ -31,7 +31,7 @@ https://github.com/Fangwenky/wtlane 의 docs/quickstart.md 와 docs/configuratio
 
 ## 왜 `wtlane`인가요?
 
-브랜치 여러 개와 AI 코딩 에이전트를 병렬로 돌리는 건 멋져 보입니다—로컬 런타임끼리 정면충돌하기 전까지는요.
+브랜치 여러 개와 AI 코딩 에이전트를 병렬로 돌리는 건 멋져 보입니다—하지만 `git worktree`는 코드 파일만 격리할 뿐, 로컬 런타임끼리는 정면충돌합니다. 매번 부딪히는 포트, 데이터베이스, Docker 컨테이너, 쿠키/도메인까지 격리하는 것이 바로 `wtlane`입니다.
 
 | `wtlane` 없이                                                                                                           | `wtlane`과 함께                                                                                                                 |
 | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
