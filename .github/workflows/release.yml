@@ -135,7 +135,10 @@ jobs:
             npm publish --provenance --access public
           elif [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
             echo "No NPM_TOKEN secret set; attempting npm OIDC trusted publishing."
-            npm publish --provenance --access public
+            unset NPM_CONFIG_USERCONFIG NODE_AUTH_TOKEN
+            npm install -g npm@latest
+            npm --version
+            npm publish --provenance --access public --registry https://registry.npmjs.org
           else
             echo "Neither NPM_TOKEN nor GitHub OIDC token is available; skipping npm publish." >&2
             exit 1
