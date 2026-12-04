@@ -654,17 +654,28 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
         isolatedEnv.DATABASE_URL = templateVars.url;
       }
 
-      const execRecord = await executeDriverLifecycleCommand({
-        driver: "sqlite",
-        stateName: name,
-        step: "migrate_cmd",
-        command: config.migrate_cmd,
-        cwd: ctx.worktreePath,
-        env: isolatedEnv,
-        errorCode: "SQLITE_LIFECYCLE_CMD_FAILED",
-        runner: this.commandRunner,
-      });
-      lifecycleCommands = [execRecord];
+      try {
+        const execRecord = await executeDriverLifecycleCommand({
+          driver: "sqlite",
+          stateName: name,
+          step: "migrate_cmd",
+          command: config.migrate_cmd,
+          cwd: ctx.worktreePath,
+          env: isolatedEnv,
+          errorCode: "SQLITE_LIFECYCLE_CMD_FAILED",
+          runner: this.commandRunner,
+        });
+        lifecycleCommands = [execRecord];
+      } catch (error) {
+        // Best-effort rollback of the freshly created isolated SQLite file (+WAL/SHM)
+        // through teardown guardrails so failed migrations never leak orphans or
+        // cause subsequent retries to skip migrate_cmd.
+        await this.teardown(name, config, meta, {
+          ...effectiveCtx,
+          existingMeta: meta,
+        }).catch(() => {});
+        throw error;
+      }
     }
 
     return {

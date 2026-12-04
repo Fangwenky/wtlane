@@ -890,8 +890,19 @@ function classifyExecutableTokens(
       if (tok === "--") {
         break;
       }
-      if (tok === "-f" || tok === "-C" || tok === "-d" || tok === "--justfile" || tok === "-j") {
+      if (
+        tok === "-f" ||
+        tok === "-C" ||
+        tok === "--justfile" ||
+        (firstBase === "just" && tok === "-d")
+      ) {
         i += 1;
+        continue;
+      }
+      if ((firstBase === "make" || firstBase === "gmake") && tok === "-j") {
+        if (/^\d+$/.test(rawTokens[i + 1] ?? "")) {
+          i += 1;
+        }
         continue;
       }
       if (tok.startsWith("-") || ENV_ASSIGNMENT_PATTERN.test(tok)) {

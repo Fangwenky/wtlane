@@ -766,15 +766,26 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         : await this.provisionTemplateDatabase(name, config, conn, ctx);
 
     if (result.created && (config.migrate_cmd || config.seed_cmd)) {
-      const lifecycleCommands = await this.runPostCreateCommands(
-        name,
-        config,
-        result.meta,
-        result.templateVars as Record<string, string>,
-        ctx,
-      );
-      if (lifecycleCommands.length > 0) {
-        return { ...result, lifecycleCommands };
+      try {
+        const lifecycleCommands = await this.runPostCreateCommands(
+          name,
+          config,
+          result.meta,
+          result.templateVars as Record<string, string>,
+          ctx,
+        );
+        if (lifecycleCommands.length > 0) {
+          return { ...result, lifecycleCommands };
+        }
+      } catch (error) {
+        // Best-effort rollback of the freshly created isolated DB/schema through
+        // teardown guardrails so failed migrations never leak orphans or cause
+        // subsequent retries to skip migrate_cmd/seed_cmd.
+        await this.teardown(name, config, result.meta, {
+          ...ctx,
+          existingMeta: result.meta,
+        }).catch(() => {});
+        throw error;
       }
     }
 

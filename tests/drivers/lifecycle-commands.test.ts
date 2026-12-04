@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -132,7 +132,8 @@ seed_cmd = "echo seed"
     expect(afterReset.created).toBe(true);
     expect(calls.map((c) => c.command)).toEqual(["echo migrate", "echo seed"]);
 
-    // 4. Failing migrate_cmd throws structured error, redacts credentials, and NEVER runs seed_cmd
+    // 4. Failing migrate_cmd rolls back the newly created schema, redacts credentials, and NEVER runs seed_cmd;
+    //    subsequent retry after fixing migration sees created === true and runs both migrate_cmd and seed_cmd.
     schemaExists = false;
     calls.length = 0;
     failMigrate = true;
@@ -151,6 +152,113 @@ seed_cmd = "echo seed"
     expect(err.message).toContain("syntax error");
     expect(err.message).not.toContain("SuperSecretPgPass");
     expect(calls.map((c) => c.command)).toEqual(["echo migrate"]);
+    expect(schemaExists).toBe(false);
+
+    // Retry after fixing migrate_cmd must treat schema as newly created and run both hooks!
+    failMigrate = false;
+    calls.length = 0;
+    const recoveredSchema = await driver.provision("db", cfg, ctx);
+    expect(recoveredSchema.created).toBe(true);
+    expect(schemaExists).toBe(true);
+    expect(recoveredSchema.lifecycleCommands?.map((c) => c.step)).toEqual([
+      "migrate_cmd",
+      "seed_cmd",
+    ]);
+    expect(calls.map((c) => c.command)).toEqual(["echo migrate", "echo seed"]);
+  });
+
+  it("rolls back freshly created Postgres template DB and schema when migrate_cmd or seed_cmd fails so retries re-run hooks cleanly", async () => {
+    const root = await makeTempDir("wtlane-pg-tpl-rollback-");
+    const wtDir = path.join(root, "wt-feat");
+    await mkdir(wtDir, { recursive: true });
+
+    const tplCfg = parseWtlaneConfig(`
+version = 1
+[project]
+name = "acme"
+[state.db]
+driver = "postgres"
+strategy = "template"
+migrate_cmd = "echo migrate-tpl"
+seed_cmd = "echo seed-tpl"
+`).state.db;
+    if (tplCfg?.driver !== "postgres") {
+      throw new Error("Expected postgres template config");
+    }
+
+    let dbExists = false;
+    const executedSql: string[] = [];
+    const calls: LifecycleCommandRunOptions[] = [];
+    let failStep: "migrate_cmd" | "seed_cmd" | null = "seed_cmd";
+
+    const driver = new PostgresDriver({
+      clientFactory: () => ({
+        connect: async () => {},
+        query: async (sql: string) => {
+          executedSql.push(sql);
+          if (sql === "SHOW server_version_num") {
+            return { rows: [{ server_version_num: "160004" }], rowCount: 1 };
+          }
+          if (sql.includes("FROM pg_database WHERE datname")) {
+            return { rows: dbExists ? [{ "?column?": 1 }] : [], rowCount: dbExists ? 1 : 0 };
+          }
+          if (sql.startsWith("CREATE DATABASE")) {
+            dbExists = true;
+            return { rows: [], rowCount: 0 };
+          }
+          if (sql.startsWith("DROP DATABASE")) {
+            dbExists = false;
+            return { rows: [], rowCount: 0 };
+          }
+          return { rows: [], rowCount: 0 };
+        },
+        end: async () => {},
+      }),
+      commandRunner: async (opts) => {
+        calls.push(opts);
+        if (
+          (failStep === "migrate_cmd" && opts.command === "echo migrate-tpl") ||
+          (failStep === "seed_cmd" && opts.command === "echo seed-tpl")
+        ) {
+          return { exitCode: 1, stdout: "", stderr: `failed at ${failStep}` };
+        }
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+
+    const ctx: DriverContext = {
+      projectName: "acme",
+      workspaceId: "d".repeat(64),
+      slug: "feat-tpl-rb",
+      slot: 1,
+      worktreePath: wtDir,
+      primaryWorktreePath: path.join(root, "main"),
+      repoCommonDir: path.join(root, "main", ".git"),
+      isPrimary: false,
+      baseVars: { DATABASE_URL: "postgres://admin:pw@127.0.0.1:5432/main_dev" },
+      hostEnv: {},
+      registry: createEmptyRegistry(),
+    };
+
+    // 1. seed_cmd fails after DB was created -> isolated DB MUST be dropped via teardown guardrail (never main_dev!)
+    await expect(driver.provision("db", tplCfg, ctx)).rejects.toMatchObject({
+      code: "PG_LIFECYCLE_CMD_FAILED",
+      message: expect.stringContaining("seed_cmd"),
+    });
+    expect(dbExists).toBe(false);
+    const dropSql = executedSql.find((s) => s.startsWith("DROP DATABASE"));
+    expect(dropSql).toBeDefined();
+    expect(dropSql).toContain("wtlane_");
+    expect(dropSql).not.toContain("main_dev");
+
+    // 2. Fix seed_cmd and retry -> creates fresh DB (`created === true`) and runs both migrate_cmd + seed_cmd
+    failStep = null;
+    calls.length = 0;
+    const recovered = await driver.provision("db", tplCfg, ctx);
+    expect(recovered.created).toBe(true);
+    expect(dbExists).toBe(true);
+    expect(recovered.lifecycleCommands?.map((c) => c.step)).toEqual(["migrate_cmd", "seed_cmd"]);
+    expect(calls.map((c) => c.command)).toEqual(["echo migrate-tpl", "echo seed-tpl"]);
   });
 
   it("executes real SQLite migrate_cmd in worktree cwd against isolated SQLite file only (idempotent + reset + error handling)", async () => {
@@ -254,16 +362,60 @@ migrate_cmd = "${process.execPath.replace(/\\/g, "\\\\")} migrate.mjs"
     expect(resetRes.created).toBe(true);
     expect(resetRes.lifecycleCommands?.map((c) => c.step)).toEqual(["migrate_cmd"]);
 
-    // 4. Failing migrate_cmd returns structured SQLITE_LIFECYCLE_CMD_FAILED error
+    // 4. Failing migrate_cmd rolls back the newly created SQLite file (+ -wal/-shm sidecars),
+    //    leaves primary source untouched, and lets a subsequent retry re-run migrate_cmd as newly created.
+    const failingTargetRel = ".wtlane/failing.db";
+    const failingTargetAbs = path.join(wtDir, failingTargetRel);
+    const failScriptPath = path.join(wtDir, "fail-migrate.mjs");
+    await writeFile(
+      failScriptPath,
+      `
+import { writeFileSync } from "node:fs";
+const dbPath = process.env.WTLANE_SQLITE_PATH;
+writeFileSync(dbPath + "-wal", "partial-wal");
+writeFileSync(dbPath + "-shm", "partial-shm");
+console.error("boom-sqlite-migrate");
+process.exit(4);
+`,
+      "utf8",
+    );
     const failingCfg = {
       ...cfg,
-      target: ".wtlane/failing.db",
-      migrate_cmd: `${process.execPath} -e "console.error('boom-sqlite-migrate'); process.exit(4)"`,
+      target: failingTargetRel,
+      migrate_cmd: `${process.execPath.replace(/\\/g, "\\\\")} fail-migrate.mjs`,
     };
     await expect(driver.provision("local", failingCfg, ctx)).rejects.toMatchObject({
       code: "SQLITE_LIFECYCLE_CMD_FAILED",
       message: expect.stringContaining("boom-sqlite-migrate"),
     });
+
+    // Newly created isolated SQLite file and its -wal/-shm sidecars MUST be rolled back!
+    await expect(access(failingTargetAbs)).rejects.toThrow();
+    await expect(access(`${failingTargetAbs}-wal`)).rejects.toThrow();
+    await expect(access(`${failingTargetAbs}-shm`)).rejects.toThrow();
+
+    // Primary SQLite DB MUST still be untouched!
+    const primaryStillIntact = new DatabaseSync(primaryDbPath, { readOnly: true });
+    expect(primaryStillIntact.prepare("SELECT name FROM items ORDER BY id").all()).toEqual([
+      { name: "primary-only" },
+    ]);
+    primaryStillIntact.close();
+
+    // Retry with fixed migrate_cmd on the SAME target path sees `created === true` and runs migrate_cmd!
+    const fixedCfg = {
+      ...cfg,
+      target: failingTargetRel,
+      migrate_cmd: `${process.execPath.replace(/\\/g, "\\\\")} migrate.mjs`,
+    };
+    const retried = await driver.provision("local", fixedCfg, ctx);
+    expect(retried.created).toBe(true);
+    expect(retried.lifecycleCommands?.map((c) => c.step)).toEqual(["migrate_cmd"]);
+    const retriedDb = new DatabaseSync(retried.meta.path, { readOnly: true });
+    expect(retriedDb.prepare("SELECT name FROM items ORDER BY id").all()).toEqual([
+      { name: "primary-only" },
+      { name: "migrated-in-isolated-db" },
+    ]);
+    retriedDb.close();
   });
 
   it("honestly rejects unimplemented Redis modes (key-prefix / instance) with DRIVER_NOT_IMPLEMENTED", () => {
