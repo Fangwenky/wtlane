@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { STATE_DRIVERS } from "../config/constants.js";
+import { ARTIFACT_STORAGES, CONFIG_SOURCES, STATE_DRIVERS } from "../config/constants.js";
 import { portSchema } from "../config/schema.js";
 
 export const REGISTRY_VERSION = 1 as const;
@@ -339,6 +339,8 @@ export const workspaceRegistryEntrySchema = z
     proxy_backend: z.enum(["portless", "builtin", "off"]).optional(),
     proxy_fallback_reason: z.string().min(1).optional(),
     aliases: z.array(safeDnsSubdomainSchema).optional(),
+    config_source: z.enum(CONFIG_SOURCES).optional(),
+    artifact_storage: z.enum(ARTIFACT_STORAGES).optional(),
     updated_at: isoDateTimeSchema,
   })
   .strict();

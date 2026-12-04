@@ -1,9 +1,14 @@
 export const WTLANE_NAME = "wtlane" as const;
 export const WTLANE_CONFIG_FILENAME = "wtlane.toml" as const;
 export const WTLANE_CONFIG_VERSION = 1 as const;
+export const GLOBAL_CONFIG_FILENAME = "config.toml" as const;
+export const REPO_CONFIGS_DIRNAME = "repos" as const;
+export const WORKSPACES_ARTIFACTS_DIRNAME = "workspaces" as const;
 
 export const WTLANE_STATE_DIR_ENV = "WTLANE_STATE_DIR" as const;
 export const XDG_STATE_HOME_ENV = "XDG_STATE_HOME" as const;
+export const WTLANE_CONFIG_DIR_ENV = "WTLANE_CONFIG_DIR" as const;
+export const XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME" as const;
 
 /**
  * Mandatory safety prefix for database names, schemas, and key namespaces
@@ -26,6 +31,15 @@ export type ProxyMode = (typeof PROXY_MODES)[number];
 
 export const ENV_OUTPUT_MODES = ["file", "managed-block", "none"] as const;
 export type EnvOutputMode = (typeof ENV_OUTPUT_MODES)[number];
+
+export const HOOK_MODES = ["advise", "enforce"] as const;
+export type HookMode = (typeof HOOK_MODES)[number];
+
+export const CONFIG_SOURCES = ["repo", "sidecar", "zero-config"] as const;
+export type ConfigSource = (typeof CONFIG_SOURCES)[number];
+
+export const ARTIFACT_STORAGES = ["worktree", "state-dir"] as const;
+export type ArtifactStorage = (typeof ARTIFACT_STORAGES)[number];
 
 /**
  * Strict POSIX-safe environment variable identifier pattern used across

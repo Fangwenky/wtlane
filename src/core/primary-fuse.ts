@@ -1,8 +1,15 @@
 import path from "node:path";
+import type { ConfigSource } from "../config/constants.js";
 import type { WtlaneConfig } from "../config/schema.js";
 import { canonicalizePath } from "./worktree.js";
 
 export type PrimaryFuseViolationKind = "postgres" | "redis" | "sqlite" | "docker-compose";
+
+export const PRIMARY_FUSE_SIDECAR_HINT =
+  'Run "wtlane init --global" to create a zero-pollution sidecar config with isolated Postgres/Redis, or pass --unsafe-allow-primary-state if intentionally sharing.' as const;
+
+export const PRIMARY_FUSE_REPO_HINT =
+  "Isolate these resources in wtlane.toml [env.vars], or pass --unsafe-allow-primary-state to bypass this safeguard." as const;
 
 export interface PrimaryFuseViolation {
   readonly kind: PrimaryFuseViolationKind;
@@ -16,11 +23,10 @@ export interface PrimaryFuseViolation {
 export class PrimaryFuseError extends Error {
   readonly violations: readonly PrimaryFuseViolation[];
 
-  constructor(violations: readonly PrimaryFuseViolation[]) {
+  constructor(violations: readonly PrimaryFuseViolation[], hint: string = PRIMARY_FUSE_REPO_HINT) {
     const details = violations.map((v) => `  - [${v.kind}] ${v.message}`).join("\n");
     super(
-      `Primary database safety fuse tripped: linked worktree environment points to primary worktree state:\n${details}\n` +
-        "Isolate these resources in wtlane.toml [env.vars], or pass --unsafe-allow-primary-state to bypass this safeguard.",
+      `Primary database safety fuse tripped: linked worktree environment points to primary worktree state:\n${details}\n${hint}`,
     );
     this.name = "PrimaryFuseError";
     this.violations = violations;
@@ -35,6 +41,7 @@ export interface EvaluatePrimaryFuseInput {
   readonly primaryEnv: Readonly<Record<string, string>>;
   readonly candidateEnv: Readonly<Record<string, string>>;
   readonly allowPrimaryState?: boolean;
+  readonly configSource?: ConfigSource;
 }
 
 export interface PrimaryFuseResult {
@@ -736,7 +743,17 @@ export async function assertPrimaryFuse(
 ): Promise<PrimaryFuseResult> {
   const result = await evaluatePrimaryFuse(input);
   if (result.blocked) {
-    throw new PrimaryFuseError(result.violations);
+    const configuredDrivers = new Set(Object.values(input.config.state).map((s) => s.driver));
+    const hasUnconfiguredStateViolation = result.violations.some(
+      (v) => !configuredDrivers.has(v.kind),
+    );
+    const hint =
+      input.configSource === "repo"
+        ? PRIMARY_FUSE_REPO_HINT
+        : input.configSource === "zero-config" || hasUnconfiguredStateViolation
+          ? PRIMARY_FUSE_SIDECAR_HINT
+          : PRIMARY_FUSE_REPO_HINT;
+    throw new PrimaryFuseError(result.violations, hint);
   }
   return result;
 }

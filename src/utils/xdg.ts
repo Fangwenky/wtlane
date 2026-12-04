@@ -1,7 +1,18 @@
-import { chmod, mkdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { WTLANE_NAME, WTLANE_STATE_DIR_ENV, XDG_STATE_HOME_ENV } from "../config/constants.js";
+import {
+  GLOBAL_CONFIG_FILENAME,
+  REPO_CONFIGS_DIRNAME,
+  WORKSPACES_ARTIFACTS_DIRNAME,
+  WTLANE_CONFIG_DIR_ENV,
+  WTLANE_NAME,
+  WTLANE_STATE_DIR_ENV,
+  XDG_CONFIG_HOME_ENV,
+  XDG_STATE_HOME_ENV,
+} from "../config/constants.js";
 
 export const REGISTRY_FILENAME = "registry.json" as const;
 export const REGISTRY_LOCK_FILENAME = "registry.lock" as const;
@@ -11,10 +22,68 @@ export const PROXY_LOG_FILENAME = "proxy.log" as const;
 export const PROXY_LOCK_FILENAME = "proxy.lock" as const;
 export const PROXY_META_FILENAME = "proxy-meta.json" as const;
 
+export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
+
+export class XdgPathSecurityError extends Error {
+  readonly target: string;
+
+  constructor(target: string, message: string) {
+    super(message);
+    this.name = "XdgPathSecurityError";
+    this.target = target;
+  }
+}
+
 export interface StatePathOptions {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   stateDir?: string;
+}
+
+export interface ConfigPathOptions {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  configDir?: string;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+/**
+ * Synchronously canonicalizes `targetPath` via `realpathSync`, falling back to
+ * canonicalizing the deepest existing ancestor when the leaf does not exist
+ * (consistent with async `canonicalizePath`, including macOS `/var` -> `/private/var`).
+ */
+function canonicalizePathSync(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch (error) {
+    if (!isErrnoException(error) || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) {
+      return resolved;
+    }
+  }
+
+  const tailSegments: string[] = [];
+  let cursor = resolved;
+  while (true) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return resolved;
+    }
+    tailSegments.unshift(path.basename(cursor));
+    cursor = parent;
+    try {
+      const realAncestor = realpathSync(cursor);
+      return path.join(realAncestor, ...tailSegments);
+    } catch (error) {
+      if (!isErrnoException(error) || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) {
+        return resolved;
+      }
+    }
+  }
 }
 
 /**
@@ -45,6 +114,148 @@ export function resolveStateDir(options: StatePathOptions = {}): string {
   return path.resolve(homeDir, ".local", "state", WTLANE_NAME);
 }
 
+/**
+ * Resolves the wtlane config directory with strict precedence:
+ * 1. options.configDir (if non-empty)
+ * 2. $WTLANE_CONFIG_DIR (if non-empty)
+ * 3. $XDG_CONFIG_HOME/wtlane (if $XDG_CONFIG_HOME is non-empty)
+ * 4. ~/.config/wtlane
+ */
+export function resolveConfigDir(options: ConfigPathOptions = {}): string {
+  const explicit = options.configDir?.trim();
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+
+  const env = options.env ?? process.env;
+
+  const wtlaneConfigDir = env[WTLANE_CONFIG_DIR_ENV]?.trim();
+  if (wtlaneConfigDir) {
+    return path.resolve(wtlaneConfigDir);
+  }
+
+  const xdgConfigHome = env[XDG_CONFIG_HOME_ENV]?.trim();
+  if (xdgConfigHome) {
+    return path.resolve(xdgConfigHome, WTLANE_NAME);
+  }
+
+  const homeDir = options.homeDir ?? os.homedir();
+  return path.resolve(homeDir, ".config", WTLANE_NAME);
+}
+
+export function resolveGlobalConfigPath(options: ConfigPathOptions = {}): string {
+  return path.join(resolveConfigDir(options), GLOBAL_CONFIG_FILENAME);
+}
+
+export function resolveRepoConfigsDir(options: ConfigPathOptions = {}): string {
+  return path.join(resolveConfigDir(options), REPO_CONFIGS_DIRNAME);
+}
+
+/**
+ * Computes a deterministic, filesystem-safe `<repoKey>` from `gitCommonDir`:
+ * 1. Canonicalizes `gitCommonDir` (matching `realpath` normalization).
+ * 2. Extracts the repository name (parent dir name if ending in `.git`, or
+ *    basename with trailing `.git` stripped for bare repositories).
+ * 3. Sanitizes the name to lowercase `[a-z0-9-]` (falling back to `"repo"`).
+ * 4. Appends `-${sha256(canonicalGitCommonDir).slice(0, 8)}`.
+ */
+export function buildRepoKey(gitCommonDir: string): string {
+  if (!gitCommonDir || gitCommonDir.trim().length === 0) {
+    throw new XdgPathSecurityError(gitCommonDir, "gitCommonDir must not be empty");
+  }
+
+  const canonical = canonicalizePathSync(gitCommonDir);
+  const base = path.basename(canonical);
+  let rawName: string;
+  if (base === ".git") {
+    rawName = path.basename(path.dirname(canonical));
+  } else if (base.endsWith(".git") && base.length > 4) {
+    rawName = base.slice(0, -4);
+  } else {
+    rawName = base;
+  }
+
+  const sanitized = rawName
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+
+  const safeName = sanitized.length > 0 ? sanitized : "repo";
+  const hash8 = createHash("sha256").update(canonical).digest("hex").slice(0, 8);
+  return `${safeName}-${hash8}`;
+}
+
+export function assertValidRepoKey(repoKey: string): string {
+  if (
+    !repoKey ||
+    repoKey.includes("/") ||
+    repoKey.includes("\\") ||
+    repoKey.includes("..") ||
+    !REPO_KEY_PATTERN.test(repoKey)
+  ) {
+    throw new XdgPathSecurityError(
+      repoKey,
+      `Invalid repoKey ${JSON.stringify(repoKey)}: must match ${REPO_KEY_PATTERN.toString()} without path traversal`,
+    );
+  }
+  return repoKey;
+}
+
+export function assertValidWorkspaceId(workspaceId: string): string {
+  if (
+    !workspaceId ||
+    workspaceId.includes("/") ||
+    workspaceId.includes("\\") ||
+    workspaceId.includes("..") ||
+    !WORKSPACE_ID_PATTERN.test(workspaceId)
+  ) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Invalid workspaceId ${JSON.stringify(workspaceId)}: must be a 64-character lowercase hex SHA-256 digest`,
+    );
+  }
+  return workspaceId;
+}
+
+export function resolveRepoSidecarConfigPath(
+  repoKey: string,
+  options: ConfigPathOptions = {},
+): string {
+  const validKey = assertValidRepoKey(repoKey);
+  const reposDir = resolveRepoConfigsDir(options);
+  const target = path.resolve(reposDir, `${validKey}.toml`);
+  if (path.dirname(target) !== reposDir) {
+    throw new XdgPathSecurityError(
+      repoKey,
+      `Sidecar config path for "${repoKey}" escapes "${reposDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspacesArtifactsRoot(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), WORKSPACES_ARTIFACTS_DIRNAME);
+}
+
+export function resolveWorkspaceArtifactDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const validId = assertValidWorkspaceId(workspaceId);
+  const workspacesRoot = resolveWorkspacesArtifactsRoot(options);
+  const target = path.resolve(workspacesRoot, validId);
+  if (path.dirname(target) !== workspacesRoot) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace artifact directory for "${workspaceId}" escapes "${workspacesRoot}"`,
+    );
+  }
+  return target;
+}
+
 export function resolveRegistryPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), REGISTRY_FILENAME);
 }
@@ -73,9 +284,303 @@ export function resolveProxyMetaPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), PROXY_META_FILENAME);
 }
 
+async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<string> {
+  const resolved = path.resolve(dirPath);
+  let entry: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    entry = await lstat(resolved);
+  } catch (error) {
+    if (!(isErrnoException(error) && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+
+  if (entry) {
+    if (entry.isSymbolicLink()) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": path is a symbolic link`,
+      );
+    }
+    if (!entry.isDirectory()) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": path exists and is not a directory`,
+      );
+    }
+  } else {
+    await mkdir(resolved, { recursive: true, mode });
+    const created = await lstat(resolved);
+    if (created.isSymbolicLink() || !created.isDirectory()) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": path is a symbolic link or not a directory`,
+      );
+    }
+  }
+
+  const realDir = await realpath(resolved);
+  await chmod(realDir, mode);
+  return realDir;
+}
+
+/**
+ * Ensures a single direct child subdirectory `childName` inside an already
+ * canonicalized `parentRealDir`, explicitly rejecting symlinks via `lstat`
+ * BEFORE any `mkdir`/`chmod`, verifying `realpath` ownership against
+ * `parentRealDir`, and applying `chmod(mode)` only after verification succeeds.
+ */
+export async function ensureSecureNonSymlinkSubdir(
+  parentRealDir: string,
+  childName: string,
+  mode = 0o700,
+): Promise<string> {
+  if (
+    !childName ||
+    childName === "." ||
+    childName === ".." ||
+    childName.includes("/") ||
+    childName.includes("\\") ||
+    childName.includes("\0")
+  ) {
+    throw new XdgPathSecurityError(
+      childName,
+      `Invalid directory segment ${JSON.stringify(childName)}`,
+    );
+  }
+
+  const realParent = await realpath(path.resolve(parentRealDir));
+  const targetPath = path.join(realParent, childName);
+
+  let entry: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    entry = await lstat(targetPath);
+  } catch (error) {
+    if (!(isErrnoException(error) && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+
+  if (entry) {
+    if (entry.isSymbolicLink()) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": path is a symbolic link`,
+      );
+    }
+    if (!entry.isDirectory()) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+  } else {
+    try {
+      await mkdir(targetPath, { mode });
+    } catch (error) {
+      if (!(isErrnoException(error) && error.code === "EEXIST")) {
+        throw error;
+      }
+    }
+    const postStat = await lstat(targetPath);
+    if (postStat.isSymbolicLink()) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": path is a symbolic link`,
+      );
+    }
+    if (!postStat.isDirectory()) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+  }
+
+  const realTarget = await realpath(targetPath);
+  if (path.dirname(realTarget) !== realParent || path.basename(realTarget) !== childName) {
+    throw new XdgPathSecurityError(
+      targetPath,
+      `Refusing to use directory "${targetPath}": resolved path "${realTarget}" escapes "${realParent}"`,
+    );
+  }
+
+  await chmod(realTarget, mode);
+  return realTarget;
+}
+
 export async function ensureStateDir(stateDir: string): Promise<string> {
-  const resolved = path.resolve(stateDir);
-  await mkdir(resolved, { recursive: true, mode: 0o700 });
-  await chmod(resolved, 0o700);
-  return resolved;
+  return ensureSecureLeafDir(stateDir, 0o700);
+}
+
+export async function ensureConfigDir(configDir: string): Promise<string> {
+  return ensureSecureLeafDir(configDir, 0o700);
+}
+
+export async function ensureRepoConfigsDir(options: ConfigPathOptions = {}): Promise<string> {
+  const realConfigDir = await ensureConfigDir(resolveConfigDir(options));
+  return ensureSecureNonSymlinkSubdir(realConfigDir, REPO_CONFIGS_DIRNAME, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/workspaces/<workspaceId>` (`0o700`),
+ * explicitly rejecting symlinks at `workspaces` and `<workspaceId>` via `lstat`
+ * and verifying `realpath` ownership strictly under `<stateDir>/workspaces/`
+ * BEFORE any `chmod(0o700)` or file write.
+ */
+export async function ensureWorkspaceArtifactDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<string> {
+  const validId = assertValidWorkspaceId(workspaceId);
+  const realStateDir = await ensureStateDir(resolveStateDir(options));
+  const realWorkspacesRoot = await ensureSecureNonSymlinkSubdir(
+    realStateDir,
+    WORKSPACES_ARTIFACTS_DIRNAME,
+    0o700,
+  );
+  return ensureSecureNonSymlinkSubdir(realWorkspacesRoot, validId, 0o700);
+}
+
+/**
+ * Safely ensures a workspace artifact root directory (delegating directly to
+ * `ensureWorkspaceArtifactDir` whenever the path has the canonical
+ * `<stateDir>/workspaces/<workspaceId>` structure, and enforcing non-symlink +
+ * `realpath` ownership checks otherwise) before any `chmod(0o700)` or write.
+ */
+export async function ensureSecureArtifactRoot(workspaceArtifactDir: string): Promise<string> {
+  const resolved = path.resolve(workspaceArtifactDir);
+  const parentDir = path.dirname(resolved);
+  const leafName = path.basename(resolved);
+
+  if (
+    path.basename(parentDir) === WORKSPACES_ARTIFACTS_DIRNAME &&
+    WORKSPACE_ID_PATTERN.test(leafName)
+  ) {
+    return ensureWorkspaceArtifactDir(leafName, { stateDir: path.dirname(parentDir) });
+  }
+
+  let existing: Awaited<ReturnType<typeof lstat>> | null = null;
+  try {
+    existing = await lstat(resolved);
+  } catch (error) {
+    if (!(isErrnoException(error) && error.code === "ENOENT")) {
+      throw error;
+    }
+  }
+  if (existing?.isSymbolicLink()) {
+    throw new XdgPathSecurityError(
+      resolved,
+      `Refusing to use workspace artifact directory "${resolved}": path is a symbolic link`,
+    );
+  }
+
+  await mkdir(parentDir, { recursive: true });
+  const realParent = await realpath(parentDir);
+  return ensureSecureNonSymlinkSubdir(realParent, leafName, 0o700);
+}
+
+/**
+ * Safely creates/verifies all subdirectories between an already verified
+ * canonical `rootDir` and `targetDir` segment-by-segment, rejecting any
+ * symlink intermediate directory BEFORE any `chmod` or write.
+ */
+export async function ensureSecureSubdirsInsideRoot(
+  rootDir: string,
+  targetDir: string,
+  mode = 0o700,
+): Promise<string> {
+  const realRoot = await realpath(path.resolve(rootDir));
+  const resolvedTarget = path.resolve(targetDir);
+  if (resolvedTarget === realRoot) {
+    return realRoot;
+  }
+
+  const rel = path.relative(realRoot, resolvedTarget);
+  if (rel === "" || rel === ".") {
+    return realRoot;
+  }
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new XdgPathSecurityError(
+      targetDir,
+      `Subdirectory "${targetDir}" escapes allowed root "${realRoot}"`,
+    );
+  }
+
+  const segments = rel.split(path.sep).filter((segment) => segment.length > 0);
+  let cursor = realRoot;
+  for (const segment of segments) {
+    cursor = await ensureSecureNonSymlinkSubdir(cursor, segment, mode);
+  }
+  return cursor;
+}
+
+/**
+ * Safely deletes `<stateDir>/workspaces/<workspaceId>` after verifying:
+ * 1. `workspaceId` strictly matches 64-char hex SHA-256 format.
+ * 2. Neither `<stateDir>/workspaces` nor `<stateDir>/workspaces/<workspaceId>` is a symlink.
+ * 3. Canonical `realpath` ownership matches `<stateDir>/workspaces/<workspaceId>`.
+ */
+export async function removeWorkspaceArtifactDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<boolean> {
+  const validId = assertValidWorkspaceId(workspaceId);
+  const stateDir = resolveStateDir(options);
+  const workspacesRoot = resolveWorkspacesArtifactsRoot(options);
+  const targetDir = resolveWorkspaceArtifactDir(validId, options);
+
+  let rootStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    rootStat = await lstat(workspacesRoot);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+
+  if (rootStat.isSymbolicLink()) {
+    throw new XdgPathSecurityError(
+      workspacesRoot,
+      `Refusing to remove workspace artifact directory "${targetDir}": "${workspacesRoot}" is a symbolic link`,
+    );
+  }
+
+  let entryStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    entryStat = await lstat(targetDir);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+
+  if (entryStat.isSymbolicLink()) {
+    throw new XdgPathSecurityError(
+      targetDir,
+      `Refusing to remove workspace artifact directory "${targetDir}": target is a symbolic link`,
+    );
+  }
+
+  const [realStateDir, realRoot, realTarget] = await Promise.all([
+    realpath(stateDir),
+    realpath(workspacesRoot),
+    realpath(targetDir),
+  ]);
+  if (
+    path.dirname(realRoot) !== realStateDir ||
+    path.basename(realRoot) !== WORKSPACES_ARTIFACTS_DIRNAME ||
+    path.dirname(realTarget) !== realRoot ||
+    path.basename(realTarget) !== validId
+  ) {
+    throw new XdgPathSecurityError(
+      targetDir,
+      `Refusing to remove workspace artifact directory "${targetDir}": resolved path escapes "${realRoot}"`,
+    );
+  }
+
+  await rm(realTarget, { recursive: true, force: true });
+  return true;
 }

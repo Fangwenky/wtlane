@@ -1,9 +1,20 @@
-import { access, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { access, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Document, Scalar, YAMLMap, YAMLSeq } from "yaml";
+import type { ArtifactStorage } from "../../config/constants.js";
 import { writeFileAtomic } from "../../utils/atomic-file.js";
+import {
+  ensureSecureArtifactRoot,
+  ensureSecureSubdirsInsideRoot,
+  XdgPathSecurityError,
+} from "../../utils/xdg.js";
 import { DriverError } from "../errors.js";
-import { assertSafeComposePathChars, resolveSafeComposePath } from "./analyzer.js";
+import {
+  assertSafeComposePathChars,
+  buildStateDirComposeOverrideFilename,
+  resolveSafeComposePath,
+  resolveSafeComposePathInAllowedRoots,
+} from "./analyzer.js";
 
 export const COMPOSE_OVERRIDE_HEADER = "# Managed by wtlane — DO NOT EDIT" as const;
 export const COMPOSE_OVERRIDE_HEADER_PREFIX = "# Managed by wtlane" as const;
@@ -26,6 +37,8 @@ export interface WriteComposeOverrideInput extends RenderComposeOverrideInput {
   readonly worktreePath: string;
   readonly overrideFile: string;
   readonly stateName: string;
+  readonly artifactStorage?: ArtifactStorage;
+  readonly workspaceArtifactDir?: string;
 }
 
 export interface WriteComposeOverrideResult {
@@ -37,6 +50,8 @@ export interface CleanupComposeOverrideInput {
   readonly worktreePath: string;
   readonly overrideFile: string;
   readonly stateName?: string;
+  readonly artifactStorage?: ArtifactStorage;
+  readonly workspaceArtifactDir?: string;
 }
 
 export interface CleanupComposeOverrideResult {
@@ -140,18 +155,47 @@ export function renderComposeOverrideYaml(input: RenderComposeOverrideInput): st
 
 /**
  * Safely generates and atomically writes the wtlane-managed Docker Compose
- * override file inside `worktreePath`. Refuses to overwrite an existing file
- * lacking the `# Managed by wtlane` header.
+ * override file inside `worktreePath` (worktree mode) or `<workspaceArtifactDir>`
+ * (state-dir zero-pollution mode, `0o700` directory permissions).
+ * Refuses to overwrite an existing file lacking the `# Managed by wtlane` header.
  */
 export async function writeComposeOverrideFile(
   input: WriteComposeOverrideInput,
 ): Promise<WriteComposeOverrideResult> {
-  const resolvedPath = await resolveSafeComposePath(
-    input.worktreePath,
-    input.overrideFile,
-    "override_file",
-    input.stateName,
-  );
+  const useStateDir = input.artifactStorage === "state-dir" && Boolean(input.workspaceArtifactDir);
+
+  let resolvedPath: string;
+  let verifiedStateDirRoot: string | undefined;
+  if (useStateDir && input.workspaceArtifactDir) {
+    assertSafeComposePathChars(input.overrideFile, "override_file", input.stateName);
+    try {
+      verifiedStateDirRoot = await ensureSecureArtifactRoot(input.workspaceArtifactDir);
+    } catch (error) {
+      if (error instanceof XdgPathSecurityError) {
+        throw new DriverError(
+          "COMPOSE_PATH_SECURITY",
+          "docker-compose",
+          `Docker Compose workspace artifact directory "${input.workspaceArtifactDir}" for state "${input.stateName}" failed security check: ${error.message}`,
+          { stateName: input.stateName, cause: error },
+        );
+      }
+      throw error;
+    }
+    const filename = buildStateDirComposeOverrideFilename(input.stateName);
+    resolvedPath = await resolveSafeComposePathInAllowedRoots(
+      [verifiedStateDirRoot, input.worktreePath],
+      filename,
+      "override_file",
+      input.stateName,
+    );
+  } else {
+    resolvedPath = await resolveSafeComposePath(
+      input.worktreePath,
+      input.overrideFile,
+      "override_file",
+      input.stateName,
+    );
+  }
 
   let existingContent: string | null = null;
   try {
@@ -171,18 +215,43 @@ export async function writeComposeOverrideFile(
     );
   }
 
-  await mkdir(path.dirname(resolvedPath), { recursive: true });
+  if (useStateDir && verifiedStateDirRoot) {
+    const parentDir = path.dirname(resolvedPath);
+    try {
+      await ensureSecureSubdirsInsideRoot(verifiedStateDirRoot, parentDir, 0o700);
+    } catch (error) {
+      if (error instanceof XdgPathSecurityError) {
+        throw new DriverError(
+          "COMPOSE_PATH_SECURITY",
+          "docker-compose",
+          `Docker Compose override parent directory "${parentDir}" for state "${input.stateName}" failed security check: ${error.message}`,
+          { stateName: input.stateName, cause: error },
+        );
+      }
+      throw error;
+    }
+  } else {
+    await mkdir(path.dirname(resolvedPath), { recursive: true });
+  }
 
   // Re-verify target containment after parent directory creation.
-  const verifiedPath = await resolveSafeComposePath(
-    input.worktreePath,
-    input.overrideFile,
-    "override_file",
-    input.stateName,
-  );
+  const verifiedPath =
+    useStateDir && verifiedStateDirRoot
+      ? await resolveSafeComposePathInAllowedRoots(
+          [verifiedStateDirRoot, input.worktreePath],
+          buildStateDirComposeOverrideFilename(input.stateName),
+          "override_file",
+          input.stateName,
+        )
+      : await resolveSafeComposePath(
+          input.worktreePath,
+          input.overrideFile,
+          "override_file",
+          input.stateName,
+        );
 
   const content = renderComposeOverrideYaml(input);
-  await writeFileAtomic(verifiedPath, content, { mode: 0o644 });
+  await writeFileAtomic(verifiedPath, content, { mode: useStateDir ? 0o600 : 0o644 });
 
   return {
     path: verifiedPath,
@@ -192,43 +261,39 @@ export async function writeComposeOverrideFile(
 
 /**
  * Safely deletes a wtlane-managed Docker Compose override file during teardown.
- * - If the worktree directory or override file no longer exists, succeeds silently.
+ * - Enforces multi-root containment whitelist (`[worktreePath]` in worktree mode,
+ *   `[worktreePath, workspaceArtifactDir]` in state-dir mode).
+ * - If no allowed root or override file exists, succeeds silently.
  * - If the file exists without `# Managed by wtlane`, skips deletion with a warning.
  */
 export async function cleanupComposeOverrideFile(
   input: CleanupComposeOverrideInput,
 ): Promise<CleanupComposeOverrideResult> {
-  const { worktreePath, overrideFile, stateName } = input;
-
-  if (!(await pathExists(worktreePath))) {
-    return { cleaned: false, skipped: false, path: null, warnings: [] };
-  }
+  const { worktreePath, overrideFile, stateName, artifactStorage, workspaceArtifactDir } = input;
 
   assertSafeComposePathChars(overrideFile, "override_file", stateName);
 
-  const realWorktree = await realpath(path.resolve(worktreePath));
-  let relPath = overrideFile;
-  if (path.isAbsolute(overrideFile)) {
-    relPath = path.relative(realWorktree, overrideFile);
-    if (
-      relPath === "" ||
-      relPath === "." ||
-      relPath === ".." ||
-      relPath.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relPath)
-    ) {
-      throw new DriverError(
-        "COMPOSE_PATH_SECURITY",
-        "docker-compose",
-        `Refusing to clean up Docker Compose override file "${overrideFile}": path is outside worktree "${realWorktree}"`,
-        { stateName },
-      );
+  const allowedRoots =
+    artifactStorage === "state-dir" && workspaceArtifactDir
+      ? [worktreePath, workspaceArtifactDir]
+      : [worktreePath];
+
+  if (!path.isAbsolute(overrideFile)) {
+    if (!(await pathExists(worktreePath))) {
+      return { cleaned: false, skipped: false, path: null, warnings: [] };
+    }
+  } else {
+    const anyRootExists = (await Promise.all(allowedRoots.map((root) => pathExists(root)))).some(
+      Boolean,
+    );
+    if (!anyRootExists) {
+      return { cleaned: false, skipped: false, path: null, warnings: [] };
     }
   }
 
-  const verifiedPath = await resolveSafeComposePath(
-    realWorktree,
-    relPath,
+  const verifiedPath = await resolveSafeComposePathInAllowedRoots(
+    allowedRoots,
+    overrideFile,
     "override_file",
     stateName,
   );

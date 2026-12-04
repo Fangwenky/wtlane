@@ -1,7 +1,8 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { WTLANE_CONFIG_FILENAME } from "../config/constants.js";
+import { type ArtifactStorage, WTLANE_CONFIG_FILENAME } from "../config/constants.js";
 import { loadBaseEnvFiles } from "../config/env-renderer.js";
+import { loadGlobalConfig } from "../config/global-schema.js";
 import { loadWtlaneConfig } from "../config/loader.js";
 import type { WtlaneConfig } from "../config/schema.js";
 import {
@@ -17,6 +18,14 @@ import {
   type ProxyManager,
   reloadBuiltinProxyIfRunning,
 } from "../proxy/index.js";
+import {
+  buildRepoKey,
+  removeWorkspaceArtifactDir,
+  resolveGlobalConfigPath,
+  resolveRepoSidecarConfigPath,
+  resolveWorkspaceArtifactDir,
+  WORKSPACE_ID_PATTERN,
+} from "../utils/xdg.js";
 import { sanitizeDiagnosticText } from "./primary-fuse.js";
 import { type RegistryOptions, readRegistryLocked, updateRegistry } from "./registry.js";
 import type {
@@ -179,30 +188,59 @@ function inferProxyBackend(entry: WorkspaceRegistryEntry): ProxyBackendKind {
 
 async function tryLoadPrimaryConfigAndBaseVars(
   primaryWorktreePath: string,
+  repoCommonDir: string,
+  hostEnv: NodeJS.ProcessEnv,
   checker: PathAccessChecker,
 ): Promise<{
   readonly config: WtlaneConfig | undefined;
   readonly baseVars: Record<string, string>;
+  readonly artifactStorage: ArtifactStorage;
 }> {
-  if (!(await pathExists(primaryWorktreePath, checker))) {
-    return { config: undefined, baseVars: {} };
-  }
-  const configPath = path.join(primaryWorktreePath, WTLANE_CONFIG_FILENAME);
-  if (!(await pathExists(configPath, checker))) {
-    return { config: undefined, baseVars: {} };
-  }
+  let globalDefaults: Awaited<ReturnType<typeof loadGlobalConfig>>["config"] | undefined;
   try {
-    const config = await loadWtlaneConfig(configPath);
-    let baseVars: Record<string, string> = {};
+    globalDefaults = (await loadGlobalConfig(resolveGlobalConfigPath({ env: hostEnv }))).config;
+  } catch {
+    globalDefaults = undefined;
+  }
+
+  let config: WtlaneConfig | undefined;
+  let artifactStorage: ArtifactStorage = "worktree";
+
+  if (await pathExists(primaryWorktreePath, checker)) {
+    const configPath = path.join(primaryWorktreePath, WTLANE_CONFIG_FILENAME);
+    if (await pathExists(configPath, checker)) {
+      try {
+        config = await loadWtlaneConfig(configPath, globalDefaults);
+        artifactStorage = "worktree";
+      } catch {
+        config = undefined;
+      }
+    }
+  }
+
+  if (!config) {
+    try {
+      const repoKey = buildRepoKey(repoCommonDir);
+      const sidecarPath = resolveRepoSidecarConfigPath(repoKey, { env: hostEnv });
+      if (await pathExists(sidecarPath, checker)) {
+        config = await loadWtlaneConfig(sidecarPath, globalDefaults);
+        artifactStorage = "state-dir";
+      }
+    } catch {
+      config = undefined;
+    }
+  }
+
+  let baseVars: Record<string, string> = {};
+  if (config && (await pathExists(primaryWorktreePath, checker))) {
     try {
       baseVars = await loadBaseEnvFiles(primaryWorktreePath, config.env.base_files);
     } catch {
       baseVars = {};
     }
-    return { config, baseVars };
-  } catch {
-    return { config: undefined, baseVars: {} };
   }
+
+  return { config, baseVars, artifactStorage };
 }
 
 export async function runGc(options: GcOptions = {}): Promise<GcResult> {
@@ -389,7 +427,11 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
   // Unlocked external teardown phase.
   const primaryConfigCache = new Map<
     string,
-    { readonly config: WtlaneConfig | undefined; readonly baseVars: Record<string, string> }
+    {
+      readonly config: WtlaneConfig | undefined;
+      readonly baseVars: Record<string, string>;
+      readonly artifactStorage: ArtifactStorage;
+    }
   >();
 
   const cleanedWorkspaces: GcCleanedWorkspace[] = [];
@@ -412,13 +454,25 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       orphan;
     snapshotUpdatedAtById.set(entry.workspace_id, snapshotUpdatedAt);
 
-    let cachedPrimary = primaryConfigCache.get(primaryWorktreePath);
+    const cacheKey = `${primaryWorktreePath}\0${entry.repo_common_dir}`;
+    let cachedPrimary = primaryConfigCache.get(cacheKey);
     if (!cachedPrimary) {
-      cachedPrimary = await tryLoadPrimaryConfigAndBaseVars(primaryWorktreePath, pathChecker);
-      primaryConfigCache.set(primaryWorktreePath, cachedPrimary);
+      cachedPrimary = await tryLoadPrimaryConfigAndBaseVars(
+        primaryWorktreePath,
+        entry.repo_common_dir,
+        hostEnv,
+        pathChecker,
+      );
+      primaryConfigCache.set(cacheKey, cachedPrimary);
     }
 
     const { config, baseVars } = cachedPrimary;
+    const effectiveArtifactStorage: ArtifactStorage =
+      entry.artifact_storage ?? cachedPrimary.artifactStorage;
+    const workspaceArtifactDir =
+      effectiveArtifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(entry.workspace_id)
+        ? resolveWorkspaceArtifactDir(entry.workspace_id, registryOptions)
+        : undefined;
     const isPrimary = canonicalWorktreePath === (await canonicalizePath(primaryWorktreePath));
 
     const entryCleanedResources: Record<string, ResourceMetadata> = {};
@@ -451,6 +505,8 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
           hostEnv,
           registry: registrySnapshot,
           existingMeta: resMeta,
+          artifactStorage: effectiveArtifactStorage,
+          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
         const teardownRes = await driver.teardown(resName, stateConfig, resMeta, driverCtx);
         if (teardownRes?.warnings?.length) {
@@ -603,6 +659,22 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     casSkippedIds.size > 0
       ? cleanedWorkspaces.filter((w) => !casSkippedIds.has(w.workspace_id))
       : cleanedWorkspaces;
+
+  // Safely delete `<stateDir>/workspaces/<workspaceId>` for every orphan whose
+  // registry removal committed (never deleting CAS-skipped or partially failed entries).
+  for (const cleaned of finalCleanedWorkspaces) {
+    if (WORKSPACE_ID_PATTERN.test(cleaned.workspace_id)) {
+      try {
+        await removeWorkspaceArtifactDir(cleaned.workspace_id, registryOptions);
+      } catch (error) {
+        warnings.push(
+          `Failed to remove workspace artifact directory for "${cleaned.slug}" (${cleaned.workspace_id}): ${sanitizeDiagnosticText(
+            error instanceof Error ? error.message : String(error),
+          )}`,
+        );
+      }
+    }
+  }
 
   // Notify running built-in proxy so dropped orphan routes disappear immediately.
   let proxyReloaded = false;

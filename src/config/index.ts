@@ -1,4 +1,18 @@
 export {
+  buildDetectedEnvVars,
+  buildZeroConfig,
+  detectProject,
+  type ProjectDetectionResult,
+  type RenderInitTomlOptions,
+  renderInitConfigToml,
+  sanitizePrefixSegment,
+  sanitizeProjectIdentifier,
+} from "./auto-detect.js";
+export {
+  ARTIFACT_STORAGES,
+  type ArtifactStorage,
+  CONFIG_SOURCES,
+  type ConfigSource,
   DEFAULT_PORT_POOL,
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
@@ -7,15 +21,22 @@ export {
   ENV_OUTPUT_MODES,
   ENV_VAR_NAME_PATTERN,
   type EnvOutputMode,
+  GLOBAL_CONFIG_FILENAME,
+  HOOK_MODES,
+  type HookMode,
   PROXY_MODES,
   type ProxyMode,
+  REPO_CONFIGS_DIRNAME,
   STATE_DRIVERS,
   type StateDriverKind,
+  WORKSPACES_ARTIFACTS_DIRNAME,
+  WTLANE_CONFIG_DIR_ENV,
   WTLANE_CONFIG_FILENAME,
   WTLANE_CONFIG_VERSION,
   WTLANE_DB_PREFIX,
   WTLANE_NAME,
   WTLANE_STATE_DIR_ENV,
+  XDG_CONFIG_HOME_ENV,
   XDG_STATE_HOME_ENV,
 } from "./constants.js";
 export {
@@ -48,7 +69,9 @@ export {
   renderDotenvFileContent,
   renderEnv,
   renderRoutes,
+  resolvePathInsideAllowedRoots,
   resolvePathInsideRoot,
+  resolvePathInsideRootOrFuture,
   serializeDotenvEntries,
   UnmanagedEnvFileError,
   type WorktreeTemplateContext,
@@ -62,7 +85,35 @@ export {
   formatTomlError,
   formatZodError,
 } from "./errors.js";
-export { loadWtlaneConfig, parseWtlaneConfig } from "./loader.js";
+export {
+  dnsDomainSchema,
+  type GlobalConfig,
+  type GlobalConfigInput,
+  type GlobalHooksConfig,
+  type GlobalPortsConfig,
+  type GlobalProxyConfig,
+  type GlobalZeroConfig,
+  getDefaultGlobalConfig,
+  globalConfigSchema,
+  globalHooksConfigSchema,
+  globalPortsConfigSchema,
+  globalProxyConfigSchema,
+  globalZeroConfigSchema,
+  type LoadedGlobalConfig,
+  loadGlobalConfig,
+  parseGlobalConfig,
+} from "./global-schema.js";
+export {
+  loadWtlaneConfig,
+  mergeGlobalDefaultsIntoRawConfig,
+  parseWtlaneConfig,
+} from "./loader.js";
+export {
+  type EffectiveConfigResolution,
+  type ResolveConfigWorktreeInput,
+  type ResolveEffectiveConfigOptions,
+  resolveEffectiveConfig,
+} from "./resolver.js";
 export {
   type DockerComposePortMappingConfig,
   type DockerComposeServiceConfig,

@@ -1,21 +1,28 @@
-import { access, readFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "../cli/output.js";
-import { DEFAULT_PROXY_PORT, WTLANE_CONFIG_FILENAME } from "../config/constants.js";
+import { detectProject, renderInitConfigToml } from "../config/auto-detect.js";
+import {
+  type ArtifactStorage,
+  type ConfigSource,
+  DEFAULT_PROXY_PORT,
+  WTLANE_CONFIG_FILENAME,
+} from "../config/constants.js";
 import {
   type CleanupEnvResult,
   cleanupEnvFile,
   type DeliverEnvResult,
   deliverEnvFile,
   loadBaseEnvFiles,
-  parseDotenv,
   type RenderEnvResult,
   type RenderedRoute,
   type RouteProxyResolution,
   renderEnv,
   type WorktreeTemplateContext,
 } from "../config/env-renderer.js";
+import { loadGlobalConfig } from "../config/global-schema.js";
 import { loadWtlaneConfig, parseWtlaneConfig } from "../config/loader.js";
+import { type EffectiveConfigResolution, resolveEffectiveConfig } from "../config/resolver.js";
 import type { StateDriverConfig, WtlaneConfig } from "../config/schema.js";
 import {
   allocateRedisDbIndex,
@@ -41,6 +48,15 @@ import {
   reloadBuiltinProxyIfRunning,
 } from "../proxy/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
+import {
+  buildRepoKey,
+  ensureRepoConfigsDir,
+  removeWorkspaceArtifactDir,
+  resolveGlobalConfigPath,
+  resolveRepoSidecarConfigPath,
+  resolveWorkspaceArtifactDir,
+  WORKSPACE_ID_PATTERN,
+} from "../utils/xdg.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
 import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
 import {
@@ -67,6 +83,9 @@ import {
 
 export interface CommonWorkflowOptions {
   readonly worktreePath?: string;
+  readonly configPath?: string;
+  readonly configDir?: string;
+  readonly homeDir?: string;
   readonly registry?: RegistryOptions;
   readonly env?: NodeJS.ProcessEnv;
   readonly driverRegistry?: DriverRegistry;
@@ -109,22 +128,28 @@ export async function findAndLoadConfig(
   );
 }
 
-async function tryFindAndLoadConfig(
-  worktreePath: string,
-  primaryWorktreePath?: string,
-): Promise<LoadedWorktreeConfig | null> {
-  const candidates = [path.join(worktreePath, WTLANE_CONFIG_FILENAME)];
-  if (primaryWorktreePath && primaryWorktreePath !== worktreePath) {
-    candidates.push(path.join(primaryWorktreePath, WTLANE_CONFIG_FILENAME));
+async function tryResolveEffectiveConfig(
+  worktree: WorktreeInfo,
+  options: CommonWorkflowOptions,
+  hostEnv: NodeJS.ProcessEnv,
+): Promise<EffectiveConfigResolution | null> {
+  if (options.configPath?.trim()) {
+    return resolveEffectiveConfig(worktree, {
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      env: hostEnv,
+    });
   }
-
-  for (const candidate of candidates) {
-    if (await fileExists(candidate)) {
-      const config = await loadWtlaneConfig(candidate);
-      return { config, configPath: candidate };
-    }
+  try {
+    return await resolveEffectiveConfig(worktree, {
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      env: hostEnv,
+    });
+  } catch {
+    return null;
   }
-  return null;
 }
 
 function buildWorktreeTemplateContext(
@@ -152,7 +177,10 @@ export interface UpOptions extends CommonWorkflowOptions {
 
 export interface UpResult {
   readonly worktree: WorktreeInfo;
-  readonly configPath: string;
+  readonly configPath: string | null;
+  readonly configSource: ConfigSource;
+  readonly artifactStorage: ArtifactStorage;
+  readonly repoKey: string;
   readonly slug: string;
   readonly slot: number;
   readonly reusedSlot: boolean;
@@ -259,17 +287,24 @@ function buildProxyRouteTargets(
 
 export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const worktree = await detectWorktree(options.worktreePath);
-  const { config, configPath } = await findAndLoadConfig(
-    worktree.path,
-    worktree.primaryWorktreePath,
-  );
   const hostEnv = options.env ?? process.env;
+  const resolved = await resolveEffectiveConfig(worktree, {
+    configPath: options.configPath,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    env: hostEnv,
+  });
+  const { config, configPath, configSource, artifactStorage, repoKey } = resolved;
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
   const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
+  const workspaceArtifactDir =
+    artifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+      ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+      : undefined;
   const proxyCtx: ProxyContext = {
     stateDir: registryOptions.stateDir,
     env: hostEnv,
@@ -367,6 +402,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ports: allocation.ports,
       resources: reservedResources,
       routes: existing?.routes ?? {},
+      config_source: configSource,
+      artifact_storage: artifactStorage,
       updated_at: now,
     };
 
@@ -452,11 +489,18 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           registry: registryView,
           existingMeta: item.meta,
           forceTerminate: Boolean(options.forceTerminate),
+          artifactStorage,
+          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
         await driver.teardown(item.name, item.config, item.meta, rollbackCtx);
       } catch {
         // Best-effort rollback so the original failure is preserved.
       }
+    }
+
+    // 1b. If this was a brand-new workspace using state-dir artifacts, clean up its artifact dir.
+    if (!originalEntry && workspaceArtifactDir && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions).catch(() => {});
     }
 
     // 2. Short-lock registry rollback: undo Phase 1 reservation without
@@ -527,6 +571,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         existingMeta,
         reservedMeta,
         forceTerminate: Boolean(options.forceTerminate),
+        artifactStorage,
+        ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
       };
 
       const provisionResult =
@@ -586,6 +632,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       primaryEnv: baseVars,
       candidateEnv: rendered.mergedVars,
       allowPrimaryState: options.unsafeAllowPrimaryState,
+      configSource,
     });
 
     const routeTargets = buildProxyRouteTargets(rendered.routes);
@@ -614,6 +661,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       proxy_backend: proxyResolution.kind,
       ...(sanitizedFallbackReason ? { proxy_fallback_reason: sanitizedFallbackReason } : {}),
       ...(plannedAliases.length > 0 ? { aliases: plannedAliases } : {}),
+      config_source: configSource,
+      artifact_storage: artifactStorage,
       updated_at: now,
     };
 
@@ -703,6 +752,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     return {
       worktree,
       configPath,
+      configSource,
+      artifactStorage,
+      repoKey,
       slug,
       slot: allocation.slot,
       reusedSlot: allocation.reused,
@@ -745,8 +797,8 @@ export interface DownResult {
 
 export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const worktree = await detectWorktree(options.worktreePath);
-  const loaded = await tryFindAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
+  const resolved = await tryResolveEffectiveConfig(worktree, options, hostEnv);
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
   const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const keepState = Boolean(options.keepState);
@@ -764,13 +816,19 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   // performing any external teardown or filesystem cleanup.
   const registrySnapshot = await readRegistryLocked(registryOptions);
   const snapshotEntry = registrySnapshot.workspaces[worktree.workspaceId];
+  const effectiveArtifactStorage: ArtifactStorage =
+    snapshotEntry?.artifact_storage ?? resolved?.artifactStorage ?? "worktree";
+  const workspaceArtifactDir =
+    effectiveArtifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+      ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+      : undefined;
 
   const tornDownResources: Record<string, ResourceMetadata> = {};
   const keptResources: Record<string, ResourceMetadata> = {};
   const teardownWarnings: string[] = [];
   const unregisteredAliases: string[] = [];
   let cleanup: CleanupEnvResult = {
-    outputMode: loaded?.config.env.output_mode ?? "none",
+    outputMode: resolved?.config.env.output_mode ?? "none",
     cleaned: false,
     targetPath: null,
     warnings: [],
@@ -804,8 +862,8 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     if (keepState) {
       Object.assign(keptResources, snapshotEntry.resources);
     } else {
-      const baseVars = loaded
-        ? await loadBaseEnvFiles(worktree.primaryWorktreePath, loaded.config.env.base_files)
+      const baseVars = resolved
+        ? await loadBaseEnvFiles(worktree.primaryWorktreePath, resolved.config.env.base_files)
         : {};
 
       for (const [resName, resMeta] of Object.entries(snapshotEntry.resources)) {
@@ -814,9 +872,9 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
           continue;
         }
         const driver = driverRegistry.get(kind, resName);
-        const stateConfig = loaded?.config.state[resName];
+        const stateConfig = resolved?.config.state[resName];
         const driverCtx: DriverContext = {
-          projectName: loaded?.config.project.name ?? path.basename(worktree.primaryWorktreePath),
+          projectName: resolved?.config.project.name ?? path.basename(worktree.primaryWorktreePath),
           workspaceId: worktree.workspaceId,
           slug: snapshotEntry.slug,
           slot: snapshotEntry.slot,
@@ -829,6 +887,8 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
           hostEnv,
           registry: registrySnapshot,
           existingMeta: resMeta,
+          artifactStorage: effectiveArtifactStorage,
+          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
         const teardownRes = await driver.teardown(resName, stateConfig, resMeta, driverCtx);
         if (teardownRes?.warnings?.length) {
@@ -839,8 +899,14 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     }
   }
 
-  if (loaded) {
-    cleanup = await cleanupEnvFile(worktree.path, loaded.config);
+  if (resolved) {
+    cleanup = await cleanupEnvFile(worktree.path, resolved.config);
+  }
+
+  // Safely remove `<stateDir>/workspaces/<workspaceId>` after resources are torn
+  // down unless `--keep-state` was requested.
+  if (!keepState && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+    await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions);
   }
 
   // Phase 2 (short lock): commit final removal or `state: "stopped"` record.
@@ -953,12 +1019,16 @@ export interface StatusWorkspaceItem {
   readonly proxy_backend: ProxyBackendKind;
   readonly proxy_fallback_reason?: string;
   readonly aliases?: readonly string[];
+  readonly config_source?: ConfigSource;
+  readonly artifact_storage?: ArtifactStorage;
   readonly updated_at: string;
 }
 
 export interface StatusResult {
   readonly currentWorktree: WorktreeInfo | null;
   readonly scope: "repo" | "all";
+  readonly configSource: ConfigSource | null;
+  readonly artifactStorage: ArtifactStorage | null;
   readonly workspaces: readonly StatusWorkspaceItem[];
 }
 
@@ -990,6 +1060,10 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
       throw error;
     }
   }
+
+  const currentResolved = currentWorktree
+    ? await tryResolveEffectiveConfig(currentWorktree, options, hostEnv)
+    : null;
 
   const registry = await readRegistry(registryOptions);
   const allEntries = Object.values(registry.workspaces);
@@ -1048,9 +1122,14 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
       }
     }
 
-    const proxyPort = pathPresent
-      ? await resolveProxyPortForWorkspace(entry.worktree_path)
-      : DEFAULT_PROXY_PORT;
+    const sameRepoAsCurrent =
+      currentWorktree !== null && entry.repo_common_dir === currentWorktree.gitCommonDir;
+    const proxyPort =
+      sameRepoAsCurrent && currentResolved
+        ? currentResolved.config.proxy.port
+        : pathPresent
+          ? await resolveProxyPortForWorkspace(entry.worktree_path)
+          : DEFAULT_PROXY_PORT;
 
     const routes: Record<string, StatusRoutePreview> = {};
     for (const [routeName, route] of Object.entries(entry.routes)) {
@@ -1079,6 +1158,11 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
     const firstRouteMode = Object.values(entry.routes)[0]?.proxy_mode;
     const proxyBackend: ProxyBackendKind = entry.proxy_backend ?? firstRouteMode ?? "off";
 
+    const itemConfigSource =
+      entry.config_source ?? (sameRepoAsCurrent ? currentResolved?.configSource : undefined);
+    const itemArtifactStorage =
+      entry.artifact_storage ?? (sameRepoAsCurrent ? currentResolved?.artifactStorage : undefined);
+
     items.push({
       workspace_id: entry.workspace_id,
       repo_common_dir: entry.repo_common_dir,
@@ -1095,6 +1179,8 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
         ? { proxy_fallback_reason: entry.proxy_fallback_reason }
         : {}),
       ...(entry.aliases?.length ? { aliases: entry.aliases } : {}),
+      ...(itemConfigSource ? { config_source: itemConfigSource } : {}),
+      ...(itemArtifactStorage ? { artifact_storage: itemArtifactStorage } : {}),
       updated_at: entry.updated_at,
     });
   }
@@ -1104,6 +1190,8 @@ export async function runStatus(options: StatusOptions = {}): Promise<StatusResu
   return {
     currentWorktree,
     scope: options.all ? "all" : "repo",
+    configSource: currentResolved?.configSource ?? null,
+    artifactStorage: currentResolved?.artifactStorage ?? null,
     workspaces: items,
   };
 }
@@ -1114,6 +1202,9 @@ export interface EnvOptions extends CommonWorkflowOptions {
 
 export interface EnvResult {
   readonly worktree: WorktreeInfo;
+  readonly configPath: string | null;
+  readonly configSource: ConfigSource;
+  readonly artifactStorage: ArtifactStorage;
   readonly slug: string;
   readonly slot: number;
   readonly ports: Record<string, number>;
@@ -1124,12 +1215,22 @@ export interface EnvResult {
 
 export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
   const worktree = await detectWorktree(options.worktreePath);
-  const { config } = await findAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
+  const resolved = await resolveEffectiveConfig(worktree, {
+    configPath: options.configPath,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    env: hostEnv,
+  });
+  const { config, configPath, configSource, artifactStorage } = resolved;
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
+  const workspaceArtifactDir =
+    artifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+      ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+      : undefined;
 
   const registry = await readRegistry(registryOptions);
   const existing = registry.workspaces[worktree.workspaceId];
@@ -1204,6 +1305,8 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
       hostEnv,
       registry: registryView,
       existingMeta: matchedMeta,
+      artifactStorage,
+      ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
     };
 
     const vars = await driver.resolveTemplateVars(stateName, stateConfig, matchedMeta, driverCtx);
@@ -1289,10 +1392,14 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
     primaryEnv: baseVars,
     candidateEnv: rendered.mergedVars,
     allowPrimaryState: options.unsafeAllowPrimaryState,
+    configSource,
   });
 
   return {
     worktree,
+    configPath,
+    configSource,
+    artifactStorage,
     slug,
     slot,
     ports,
@@ -1330,8 +1437,14 @@ export async function prepareExecContext(
   options: PrepareExecOptions = {},
 ): Promise<PreparedExecContext> {
   const worktree = await detectWorktree(options.worktreePath);
-  const { config } = await findAndLoadConfig(worktree.path, worktree.primaryWorktreePath);
   const hostEnv = options.env ?? process.env;
+  const resolved = await resolveEffectiveConfig(worktree, {
+    configPath: options.configPath,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    env: hostEnv,
+  });
+  const { config, configSource } = resolved;
   const hostStringEnv = extractStringEntries(hostEnv);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
@@ -1358,6 +1471,9 @@ export async function prepareExecContext(
 
     const upResult = await runUp({
       worktreePath: worktree.path,
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
       registry: registryOptions,
       env: hostEnv,
       driverRegistry: options.driverRegistry,
@@ -1372,6 +1488,9 @@ export async function prepareExecContext(
   } else {
     const envResult = await runEnv({
       worktreePath: worktree.path,
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
       registry: registryOptions,
       env: hostEnv,
       driverRegistry: options.driverRegistry,
@@ -1406,6 +1525,7 @@ export async function prepareExecContext(
     primaryEnv: primaryBaseline,
     candidateEnv: childEnv,
     allowPrimaryState: options.unsafeAllowPrimaryState,
+    configSource,
   });
 
   const warnings = Array.from(new Set([...priorWarnings, ...execFuse.warnings]));
@@ -1420,10 +1540,33 @@ export async function prepareExecContext(
   };
 }
 
+export interface ConfigShowResult {
+  readonly worktree: WorktreeInfo;
+  readonly resolution: EffectiveConfigResolution;
+}
+
+export async function runConfigShow(
+  options: CommonWorkflowOptions = {},
+): Promise<ConfigShowResult> {
+  const worktree = await detectWorktree(options.worktreePath);
+  const hostEnv = options.env ?? process.env;
+  const resolution = await resolveEffectiveConfig(worktree, {
+    configPath: options.configPath,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    env: hostEnv,
+  });
+  return { worktree, resolution };
+}
+
 export interface InitOptions {
   readonly cwd?: string;
   readonly force?: boolean;
   readonly withWt?: boolean;
+  readonly global?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly configDir?: string;
 }
 
 export interface InitDetectionSummary {
@@ -1436,6 +1579,9 @@ export interface InitDetectionSummary {
 
 export interface InitResult {
   readonly configPath: string;
+  readonly configSource: "repo" | "sidecar";
+  readonly artifactStorage: ArtifactStorage;
+  readonly repoKey: string | null;
   readonly overwritten: boolean;
   readonly detected: InitDetectionSummary;
   readonly gitignoreSuggestions: readonly string[];
@@ -1446,27 +1592,62 @@ export const WORKTRUNK_HOOKS_SNIPPET = `[hooks]
 post-create = "wtlane up"
 pre-remove = "wtlane down"`;
 
-function sanitizeProjectIdentifier(raw: string): string {
-  const withoutScope = raw.trim().replace(/^@/, "").replace(/\//g, "-");
-  const cleaned = withoutScope.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^[^a-zA-Z0-9]+/, "");
-  return cleaned.length > 0 ? cleaned : "my-app";
-}
-
-function sanitizePrefixSegment(projectName: string): string {
-  const segment = projectName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, 20);
-  return segment.length > 0 ? `${segment}_` : "";
-}
-
-function tomlString(value: string): string {
-  return JSON.stringify(value);
-}
-
 export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   const targetDir = path.resolve(options.cwd ?? process.cwd());
+  const isGlobal = Boolean(options.global);
+  const hostEnv = options.env ?? process.env;
+
+  if (isGlobal) {
+    const worktree = await detectWorktree(targetDir);
+    const repoKey = buildRepoKey(worktree.gitCommonDir);
+    const configPathOpts = {
+      env: hostEnv,
+      homeDir: options.homeDir,
+      configDir: options.configDir,
+    };
+    const configPath = resolveRepoSidecarConfigPath(repoKey, configPathOpts);
+    const alreadyExists = await fileExists(configPath);
+    if (alreadyExists && !options.force) {
+      throw new CliError(
+        "FILE_EXISTS",
+        `Sidecar config already exists at ${configPath}. Pass --force to overwrite.`,
+      );
+    }
+
+    const loadedGlobal = await loadGlobalConfig(resolveGlobalConfigPath(configPathOpts));
+    const detection = await detectProject(worktree.primaryWorktreePath);
+    const tomlContent = renderInitConfigToml(detection, {
+      global: true,
+      globalConfig: loadedGlobal.config,
+    });
+
+    // Guarantee the generated sidecar draft strictly passes wtlane.toml v1 schema validation.
+    parseWtlaneConfig(tomlContent, configPath);
+
+    await ensureRepoConfigsDir(configPathOpts);
+    await writeFileAtomic(configPath, tomlContent, { mode: 0o600 });
+
+    const effectiveServices =
+      loadedGlobal.config.ports.slot_size < 2 ? ["web"] : detection.detectedServices;
+
+    return {
+      configPath,
+      configSource: "sidecar",
+      artifactStorage: "state-dir",
+      repoKey,
+      overwritten: alreadyExists,
+      detected: {
+        projectName: detection.projectName,
+        hasPackageJson: detection.hasPackageJson,
+        hasEnvExample: detection.hasEnvExample,
+        composeFile: detection.composeFile,
+        detectedServices: effectiveServices,
+      },
+      gitignoreSuggestions: [],
+      wtHooksSnippet: options.withWt ? WORKTRUNK_HOOKS_SNIPPET : null,
+    };
+  }
+
   const configPath = path.join(targetDir, WTLANE_CONFIG_FILENAME);
 
   const alreadyExists = await fileExists(configPath);
@@ -1477,145 +1658,8 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     );
   }
 
-  let projectName = sanitizeProjectIdentifier(path.basename(targetDir));
-  let hasPackageJson = false;
-  let hasApiHint = false;
-  let hasEnvExample = false;
-  let envExampleVars: Record<string, string> = {};
-
-  const pkgPath = path.join(targetDir, "package.json");
-  if (await fileExists(pkgPath)) {
-    hasPackageJson = true;
-    try {
-      const parsedPkg = JSON.parse(await readFile(pkgPath, "utf8")) as {
-        name?: unknown;
-        scripts?: Record<string, unknown>;
-        dependencies?: Record<string, unknown>;
-        devDependencies?: Record<string, unknown>;
-      };
-      if (typeof parsedPkg.name === "string" && parsedPkg.name.trim().length > 0) {
-        projectName = sanitizeProjectIdentifier(parsedPkg.name);
-      }
-      const allDeps = {
-        ...(parsedPkg.dependencies ?? {}),
-        ...(parsedPkg.devDependencies ?? {}),
-      };
-      const depKeys = Object.keys(allDeps);
-      const scriptKeys = Object.keys(parsedPkg.scripts ?? {});
-      if (
-        depKeys.some((d) => /^(express|fastify|hono|koa|@nestjs\/core)$/.test(d)) ||
-        scriptKeys.some((s) => /api|server|backend/i.test(s))
-      ) {
-        hasApiHint = true;
-      }
-    } catch {
-      // Ignore malformed package.json and keep directory basename fallback.
-    }
-  }
-
-  const envExamplePath = path.join(targetDir, ".env.example");
-  if (await fileExists(envExamplePath)) {
-    hasEnvExample = true;
-    try {
-      envExampleVars = parseDotenv(await readFile(envExamplePath, "utf8"));
-      if (Object.hasOwn(envExampleVars, "API_PORT")) {
-        hasApiHint = true;
-      }
-    } catch {
-      // Ignore unreadable .env.example.
-    }
-  }
-
-  const composeCandidates = [
-    "docker-compose.yml",
-    "compose.yml",
-    "docker-compose.yaml",
-    "compose.yaml",
-  ];
-  let composeFile: string | null = null;
-  for (const candidate of composeCandidates) {
-    if (await fileExists(path.join(targetDir, candidate))) {
-      composeFile = candidate;
-      break;
-    }
-  }
-
-  const detectedServices: string[] = ["web"];
-  if (hasApiHint) {
-    detectedServices.push("api");
-  }
-
-  const webPortEnvKey = Object.hasOwn(envExampleVars, "WEB_PORT") ? "WEB_PORT" : "PORT";
-  const prefixSegment = sanitizePrefixSegment(projectName);
-
-  const lines: string[] = [
-    "# wtlane configuration (version 1)",
-    "version = 1",
-    "",
-    "[project]",
-    `name = ${tomlString(projectName)}`,
-    "",
-    "[ports]",
-    "pool = [40000, 59999]",
-    "slot_size = 10",
-    "",
-    "[ports.services]",
-    "web = 0",
-  ];
-
-  if (hasApiHint) {
-    lines.push("api = 1");
-  }
-
-  lines.push(
-    "",
-    "[env]",
-    'base_files = [".env"]',
-    'output_mode = "file"',
-    'target = ".env.wtlane"',
-    "protect_main_db = true",
-    "",
-    "[env.vars]",
-    `${webPortEnvKey} = "{{ports.web}}"`,
-  );
-
-  if (hasApiHint) {
-    lines.push('API_PORT = "{{ports.api}}"');
-  }
-  lines.push('APP_URL = "{{routes.web.url}}"');
-
-  if (composeFile) {
-    lines.push(`COMPOSE_PROJECT_NAME = "wtlane_${prefixSegment}{{worktree.slug}}"`);
-  }
-
-  if (composeFile) {
-    lines.push(
-      "",
-      "# Optional Docker Compose isolation driver (uncomment to manage Compose via wtlane).",
-      '# Note: when enabling [state.infra], remove the manual COMPOSE_PROJECT_NAME above (wtlane injects it automatically) or set it to "{{state.infra.project_name}}".',
-      "# [state.infra]",
-      '# driver = "docker-compose"',
-      `# compose_files = [${tomlString(composeFile)}]`,
-      `# project_name_prefix = ${tomlString(`wtlane_${prefixSegment}`)}`,
-    );
-  }
-
-  lines.push(
-    "",
-    "[proxy]",
-    'mode = "auto"',
-    `port = ${DEFAULT_PROXY_PORT}`,
-    "",
-    "[routes.web]",
-    'subdomain = "{{worktree.slug}}"',
-    'port_ref = "web"',
-  );
-
-  if (hasApiHint) {
-    lines.push("", "[routes.api]", 'subdomain = "api-{{worktree.slug}}"', 'port_ref = "api"');
-  }
-
-  const tomlContent = `${lines.join("\n")}\n`;
+  const detection = await detectProject(targetDir);
+  const tomlContent = renderInitConfigToml(detection, { global: false });
 
   // Guarantee the generated draft strictly passes wtlane.toml v1 schema validation.
   parseWtlaneConfig(tomlContent, configPath);
@@ -1624,13 +1668,16 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
 
   return {
     configPath,
+    configSource: "repo",
+    artifactStorage: "worktree",
+    repoKey: null,
     overwritten: alreadyExists,
     detected: {
-      projectName,
-      hasPackageJson,
-      hasEnvExample,
-      composeFile,
-      detectedServices,
+      projectName: detection.projectName,
+      hasPackageJson: detection.hasPackageJson,
+      hasEnvExample: detection.hasEnvExample,
+      composeFile: detection.composeFile,
+      detectedServices: detection.detectedServices,
     },
     gitignoreSuggestions: [".wtlane/", ".env.wtlane"],
     wtHooksSnippet: options.withWt ? WORKTRUNK_HOOKS_SNIPPET : null,

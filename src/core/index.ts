@@ -40,6 +40,7 @@ export {
 } from "./lock.js";
 export {
   type CommonWorkflowOptions,
+  type ConfigShowResult,
   type DownOptions,
   type DownResult,
   type EnvOptions,
@@ -52,6 +53,7 @@ export {
   type PreparedExecContext,
   type PrepareExecOptions,
   prepareExecContext,
+  runConfigShow,
   runDown,
   runEnv,
   runInit,
@@ -82,6 +84,8 @@ export {
   evaluatePrimaryFuse,
   normalizeLoopbackHost,
   normalizeSearchPathValue,
+  PRIMARY_FUSE_REPO_HINT,
+  PRIMARY_FUSE_SIDECAR_HINT,
   PrimaryFuseError,
   type PrimaryFuseResult,
   type PrimaryFuseViolation,

@@ -1,26 +1,25 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
 import { Command } from "commander";
 import pkg from "../../package.json" with { type: "json" };
 import {
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
-  WTLANE_CONFIG_FILENAME,
 } from "../config/constants.js";
 import {
   ENV_SHELL_FORMATS,
   type EnvShellFormat,
   formatEnvForShell,
 } from "../config/env-renderer.js";
-import { loadWtlaneConfig } from "../config/loader.js";
+import { loadGlobalConfig } from "../config/global-schema.js";
+import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { runDoctor } from "../core/doctor.js";
 import { runGc } from "../core/gc.js";
 import {
   prepareExecContext,
+  runConfigShow,
   runDown,
   runEnv,
   runInit,
@@ -28,9 +27,10 @@ import {
   runUp,
 } from "../core/orchestrator.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
-import type { WorktreeInfo } from "../core/worktree.js";
+import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
 import { runMcpStdioServer } from "../mcp/index.js";
 import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
+import { resolveGlobalConfigPath } from "../utils/xdg.js";
 import {
   CliError,
   classifyCliError,
@@ -90,6 +90,10 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   {
     name: "mcp",
     description: "Start the read-only MCP stdio server for AI coding agents",
+  },
+  {
+    name: "config",
+    description: "Inspect effective resolved configuration, source layer, and artifact storage",
   },
 ] as const;
 
@@ -205,19 +209,26 @@ function spawnInheritedCommand(
   });
 }
 
-async function tryLoadProxyConfigFromDir(cwd: string): Promise<ProxyConfig> {
+async function tryLoadProxyConfigFromDir(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ProxyConfig> {
   const defaultProxy: ProxyConfig = {
     mode: DEFAULT_PROXY_MODE,
     port: DEFAULT_PROXY_PORT,
     domain: DEFAULT_PROXY_DOMAIN,
   };
-  const candidate = path.join(cwd, WTLANE_CONFIG_FILENAME);
   try {
-    await access(candidate);
-    const cfg = await loadWtlaneConfig(candidate);
-    return cfg.proxy;
+    const wt = await detectWorktree(cwd);
+    const resolved = await resolveEffectiveConfig(wt, { env });
+    return resolved.config.proxy;
   } catch {
-    return defaultProxy;
+    try {
+      const global = await loadGlobalConfig(resolveGlobalConfigPath({ env }));
+      return global.config.proxy;
+    } catch {
+      return defaultProxy;
+    }
   }
 }
 
@@ -301,54 +312,77 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   program
     .command("init")
     .description(getSubcommandDescription("init"))
+    .option(
+      "--global",
+      "Write a zero-pollution sidecar config to $WTLANE_CONFIG_DIR/repos/<repoKey>.toml",
+    )
     .option("--with-wt", "Output Worktrunk (.config/wt.toml) hook snippet")
-    .option("--force", "Overwrite an existing wtlane.toml")
+    .option("--force", "Overwrite an existing configuration file")
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { withWt?: boolean; force?: boolean; json?: boolean }) => {
-      const asJson = Boolean(cmdOpts.json);
-      try {
-        const result = await runInit({
-          cwd: baseCwd,
-          force: Boolean(cmdOpts.force),
-          withWt: Boolean(cmdOpts.withWt),
-        });
-
-        if (asJson) {
-          const envelope = createSuccessEnvelope("init", null, {
-            config_path: result.configPath,
-            overwritten: result.overwritten,
-            detected: {
-              project_name: result.detected.projectName,
-              has_package_json: result.detected.hasPackageJson,
-              has_env_example: result.detected.hasEnvExample,
-              compose_file: result.detected.composeFile,
-              services: result.detected.detectedServices,
-            },
-            gitignore_suggestions: result.gitignoreSuggestions,
-            wt_hooks: result.wtHooksSnippet,
+    .action(
+      async (cmdOpts: { global?: boolean; withWt?: boolean; force?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runInit({
+            cwd: baseCwd,
+            global: Boolean(cmdOpts.global),
+            force: Boolean(cmdOpts.force),
+            withWt: Boolean(cmdOpts.withWt),
+            env: baseEnv,
           });
-          writeStdout(formatJsonEnvelope(envelope));
-        } else {
-          const verb = result.overwritten ? "Overwrote" : "Created";
-          writeStdout(`${verb} ${result.configPath} (project: ${result.detected.projectName})\n`);
-          writeStdout(
-            `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
-          );
-          if (result.wtHooksSnippet) {
-            writeStdout(`\nWorktrunk (.config/wt.toml) hooks:\n${result.wtHooksSnippet}\n`);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope("init", null, {
+              config_path: result.configPath,
+              config_source: result.configSource,
+              artifact_storage: result.artifactStorage,
+              ...(result.repoKey ? { repo_key: result.repoKey } : {}),
+              overwritten: result.overwritten,
+              detected: {
+                project_name: result.detected.projectName,
+                has_package_json: result.detected.hasPackageJson,
+                has_env_example: result.detected.hasEnvExample,
+                compose_file: result.detected.composeFile,
+                services: result.detected.detectedServices,
+              },
+              gitignore_suggestions: result.gitignoreSuggestions,
+              wt_hooks: result.wtHooksSnippet,
+            });
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const verb = result.overwritten ? "Overwrote" : "Created";
+            if (result.configSource === "sidecar") {
+              writeStdout(
+                `${verb} sidecar config ${result.configPath} (repo_key: ${result.repoKey}, project: ${result.detected.projectName})\n`,
+              );
+              writeStdout(
+                'Zero-pollution mode: no files were written to the repository worktree (artifact_storage="state-dir", env.output_mode="none").\n',
+              );
+            } else {
+              writeStdout(
+                `${verb} ${result.configPath} (project: ${result.detected.projectName})\n`,
+              );
+              writeStdout(
+                `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
+              );
+            }
+            if (result.wtHooksSnippet) {
+              writeStdout(`\nWorktrunk (.config/wt.toml) hooks:\n${result.wtHooksSnippet}\n`);
+            }
           }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("init", asJson, error);
         }
-        setExitCode(EXIT_OK);
-      } catch (error) {
-        handleCommandError("init", asJson, error);
-      }
-    });
+      },
+    );
 
   // 2. up
   program
     .command("up")
     .description(getSubcommandDescription("up"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--reset-state", "Destroy and re-provision isolated state resources for this worktree")
     .option(
       "--no-proxy",
@@ -366,6 +400,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(
       async (cmdOpts: {
         worktree?: string;
+        config?: string;
         resetState?: boolean;
         proxy?: boolean;
         forceTerminate?: boolean;
@@ -376,6 +411,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         try {
           const result = await runUp({
             worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
             registry: registryOpts,
             env: baseEnv,
             resetState: Boolean(cmdOpts.resetState),
@@ -392,6 +428,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               "up",
               workspace,
               {
+                config_source: result.configSource,
+                config_path: result.configPath,
+                artifact_storage: result.artifactStorage,
                 slot: result.slot,
                 reused_slot: result.reusedSlot,
                 ports: result.ports,
@@ -446,78 +485,87 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("down")
     .description(getSubcommandDescription("down"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option(
       "--keep-state",
       "Keep isolated state resources intact while cleaning env files and releasing ports",
     )
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { worktree?: string; keepState?: boolean; json?: boolean }) => {
-      const asJson = Boolean(cmdOpts.json);
-      try {
-        const result = await runDown({
-          worktreePath: cmdOpts.worktree ?? baseCwd,
-          registry: registryOpts,
-          env: baseEnv,
-          keepState: Boolean(cmdOpts.keepState),
-        });
+    .action(
+      async (cmdOpts: {
+        worktree?: string;
+        config?: string;
+        keepState?: boolean;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runDown({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            registry: registryOpts,
+            env: baseEnv,
+            keepState: Boolean(cmdOpts.keepState),
+          });
 
-        emitWarnings(result.warnings);
-        const workspace = toWorkspaceInfo(result.worktree);
+          emitWarnings(result.warnings);
+          const workspace = toWorkspaceInfo(result.worktree);
 
-        if (asJson) {
-          const envelope = createSuccessEnvelope(
-            "down",
-            workspace,
-            {
-              removed: result.removed,
-              keep_state: result.keepState,
-              workspace_state: result.workspaceState,
-              released_slot: result.releasedSlot,
-              released_ports: result.releasedPorts,
-              torn_down_resources: result.tornDownResources,
-              kept_resources: result.keptResources,
-              env_cleaned: result.cleanup.cleaned,
-              env_file: result.cleanup.targetPath,
-              output_mode: result.cleanup.outputMode,
-            },
-            result.warnings,
-          );
-          writeStdout(formatJsonEnvelope(envelope));
-        } else if (result.removed) {
-          const slotNote =
-            result.releasedSlot !== null
-              ? `released slot ${result.releasedSlot}`
-              : "ports already released";
-          const actionLabel =
-            result.workspaceState === "stopped" ? "stopped (state kept)" : "torn down";
-          writeStdout(`Workspace "${result.worktree.baseSlug}" ${actionLabel} (${slotNote})\n`);
-          const tornDownSummary = formatResourcesList(result.tornDownResources);
-          if (tornDownSummary) {
-            writeStdout(`  Destroyed state: ${tornDownSummary}\n`);
-          }
-          const keptSummary = formatResourcesList(result.keptResources);
-          if (keptSummary) {
-            writeStdout(`  Kept state (--keep-state): ${keptSummary}\n`);
-          }
-          if (result.cleanup.cleaned && result.cleanup.targetPath) {
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "down",
+              workspace,
+              {
+                removed: result.removed,
+                keep_state: result.keepState,
+                workspace_state: result.workspaceState,
+                released_slot: result.releasedSlot,
+                released_ports: result.releasedPorts,
+                torn_down_resources: result.tornDownResources,
+                kept_resources: result.keptResources,
+                env_cleaned: result.cleanup.cleaned,
+                env_file: result.cleanup.targetPath,
+                output_mode: result.cleanup.outputMode,
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (result.removed) {
+            const slotNote =
+              result.releasedSlot !== null
+                ? `released slot ${result.releasedSlot}`
+                : "ports already released";
+            const actionLabel =
+              result.workspaceState === "stopped" ? "stopped (state kept)" : "torn down";
+            writeStdout(`Workspace "${result.worktree.baseSlug}" ${actionLabel} (${slotNote})\n`);
+            const tornDownSummary = formatResourcesList(result.tornDownResources);
+            if (tornDownSummary) {
+              writeStdout(`  Destroyed state: ${tornDownSummary}\n`);
+            }
+            const keptSummary = formatResourcesList(result.keptResources);
+            if (keptSummary) {
+              writeStdout(`  Kept state (--keep-state): ${keptSummary}\n`);
+            }
+            if (result.cleanup.cleaned && result.cleanup.targetPath) {
+              writeStdout(
+                `  Cleaned env (${result.cleanup.outputMode}): ${result.cleanup.targetPath}\n`,
+              );
+            }
+          } else if (result.workspaceState === "stopped") {
             writeStdout(
-              `  Cleaned env (${result.cleanup.outputMode}): ${result.cleanup.targetPath}\n`,
+              `Workspace "${result.worktree.baseSlug}" is already stopped with kept state resources (run "wtlane down" without --keep-state to destroy them)\n`,
+            );
+          } else {
+            writeStdout(
+              `Workspace "${result.worktree.baseSlug}" is not registered (nothing to remove)\n`,
             );
           }
-        } else if (result.workspaceState === "stopped") {
-          writeStdout(
-            `Workspace "${result.worktree.baseSlug}" is already stopped with kept state resources (run "wtlane down" without --keep-state to destroy them)\n`,
-          );
-        } else {
-          writeStdout(
-            `Workspace "${result.worktree.baseSlug}" is not registered (nothing to remove)\n`,
-          );
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("down", asJson, error);
         }
-        setExitCode(EXIT_OK);
-      } catch (error) {
-        handleCommandError("down", asJson, error);
-      }
-    });
+      },
+    );
 
   // 4. status
   program
@@ -525,70 +573,92 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .description(getSubcommandDescription("status"))
     .option("--all", "List registered worktrees across all repositories on this machine")
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { all?: boolean; worktree?: string; json?: boolean }) => {
-      const asJson = Boolean(cmdOpts.json);
-      try {
-        const result = await runStatus({
-          all: Boolean(cmdOpts.all),
-          worktreePath: cmdOpts.worktree ?? baseCwd,
-          registry: registryOpts,
-          env: baseEnv,
-        });
-
-        const currentEntry = result.workspaces.find((w) => w.is_current);
-        const workspace = toWorkspaceInfo(result.currentWorktree, currentEntry?.slug);
-
-        if (asJson) {
-          const envelope = createSuccessEnvelope("status", workspace, {
-            scope: result.scope,
-            workspaces: result.workspaces,
+    .action(
+      async (cmdOpts: { all?: boolean; worktree?: string; config?: string; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runStatus({
+            all: Boolean(cmdOpts.all),
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            registry: registryOpts,
+            env: baseEnv,
           });
-          writeStdout(formatJsonEnvelope(envelope));
-        } else if (result.workspaces.length === 0) {
-          writeStdout(
-            result.scope === "all"
-              ? "No workspaces registered.\n"
-              : 'No workspaces registered for this repository. Run "wtlane up" to initialize one.\n',
-          );
-        } else {
-          for (const ws of result.workspaces) {
-            const marker = ws.is_current ? "*" : " ";
-            const portSummary = Object.entries(ws.ports)
-              .map(([k, v]) => `${k}:${v}`)
-              .join(", ");
-            const resourceSummary = formatResourcesList(ws.resources);
-            const routeSummary = Object.entries(ws.routes)
-              .map(([k, r]) => `${k}=${r.url}`)
-              .join(", ");
-            writeStdout(`${marker} ${ws.slug} [${ws.health}] slot=${ws.slot} ${ws.path}\n`);
-            if (portSummary) {
-              writeStdout(`    ports:  ${portSummary}\n`);
-            }
-            if (resourceSummary) {
-              writeStdout(`    state:  ${resourceSummary}\n`);
-            }
-            if (routeSummary) {
-              writeStdout(`    routes (${ws.proxy_backend}): ${routeSummary}\n`);
-            }
-            if (ws.proxy_fallback_reason) {
+
+          const currentEntry = result.workspaces.find((w) => w.is_current);
+          const workspace = toWorkspaceInfo(result.currentWorktree, currentEntry?.slug);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope("status", workspace, {
+              scope: result.scope,
+              config_source: result.configSource,
+              artifact_storage: result.artifactStorage,
+              workspaces: result.workspaces,
+            });
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (result.workspaces.length === 0) {
+            if (result.configSource && result.artifactStorage) {
               writeStdout(
-                `    proxy:  fallback to ${ws.proxy_backend} (${ws.proxy_fallback_reason})\n`,
+                `Config: ${result.configSource} (artifact_storage: ${result.artifactStorage})\n`,
               );
             }
+            writeStdout(
+              result.scope === "all"
+                ? "No workspaces registered.\n"
+                : 'No workspaces registered for this repository. Run "wtlane up" to initialize one.\n',
+            );
+          } else {
+            if (result.configSource && result.artifactStorage) {
+              writeStdout(
+                `Config: ${result.configSource} (artifact_storage: ${result.artifactStorage})\n`,
+              );
+            }
+            for (const ws of result.workspaces) {
+              const marker = ws.is_current ? "*" : " ";
+              const portSummary = Object.entries(ws.ports)
+                .map(([k, v]) => `${k}:${v}`)
+                .join(", ");
+              const resourceSummary = formatResourcesList(ws.resources);
+              const routeSummary = Object.entries(ws.routes)
+                .map(([k, r]) => `${k}=${r.url}`)
+                .join(", ");
+              writeStdout(`${marker} ${ws.slug} [${ws.health}] slot=${ws.slot} ${ws.path}\n`);
+              if (ws.config_source || ws.artifact_storage) {
+                writeStdout(
+                  `    config: source=${ws.config_source ?? "unknown"}, artifacts=${ws.artifact_storage ?? "unknown"}\n`,
+                );
+              }
+              if (portSummary) {
+                writeStdout(`    ports:  ${portSummary}\n`);
+              }
+              if (resourceSummary) {
+                writeStdout(`    state:  ${resourceSummary}\n`);
+              }
+              if (routeSummary) {
+                writeStdout(`    routes (${ws.proxy_backend}): ${routeSummary}\n`);
+              }
+              if (ws.proxy_fallback_reason) {
+                writeStdout(
+                  `    proxy:  fallback to ${ws.proxy_backend} (${ws.proxy_fallback_reason})\n`,
+                );
+              }
+            }
           }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("status", asJson, error);
         }
-        setExitCode(EXIT_OK);
-      } catch (error) {
-        handleCommandError("status", asJson, error);
-      }
-    });
+      },
+    );
 
   // 5. env
   program
     .command("env")
     .description(getSubcommandDescription("env"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--shell <format>", "Output format: bash, zsh, fish, dotenv, json", "bash")
     .option(
       "--unsafe-allow-primary-state",
@@ -598,6 +668,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(
       async (cmdOpts: {
         worktree?: string;
+        config?: string;
         shell?: string;
         unsafeAllowPrimaryState?: boolean;
         json?: boolean;
@@ -614,6 +685,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
 
           const result = await runEnv({
             worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
             registry: registryOpts,
             env: baseEnv,
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
@@ -627,6 +699,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               "env",
               workspace,
               {
+                config_source: result.configSource,
+                artifact_storage: result.artifactStorage,
                 format: shellFormat,
                 registered: result.registered,
                 slot: result.slot,
@@ -652,6 +726,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .description(getSubcommandDescription("exec"))
     .passThroughOptions()
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--no-auto-up", "Fail if the worktree has not been initialized with wtlane up")
     .option(
       "--unsafe-allow-primary-state",
@@ -663,6 +738,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         cmdArgs: string[],
         cmdOpts: {
           worktree?: string;
+          config?: string;
           autoUp?: boolean;
           unsafeAllowPrimaryState?: boolean;
         },
@@ -677,6 +753,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
 
           const prepared = await prepareExecContext({
             worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
             registry: registryOpts,
             env: baseEnv,
             autoUp: cmdOpts.autoUp !== false,
@@ -723,7 +800,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { port?: string; json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
-        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd);
+        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd, baseEnv);
         const port = cmdOpts.port
           ? parsePositiveIntOption(cmdOpts.port, "--port", 65535)
           : loadedProxy.port;
@@ -798,7 +875,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
-        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd);
+        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd, baseEnv);
         const manager = createDefaultProxyManager();
         const status = await manager.status(loadedProxy, proxyCtx);
 
@@ -980,82 +1057,94 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("doctor")
     .description(getSubcommandDescription("doctor"))
     .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--fix", "Automatically fix supported issues (such as missing .gitignore entries)")
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { worktree?: string; fix?: boolean; json?: boolean }) => {
-      const asJson = Boolean(cmdOpts.json);
-      try {
-        const result = await runDoctor({
-          worktreePath: cmdOpts.worktree ?? baseCwd,
-          fix: Boolean(cmdOpts.fix),
-          registry: registryOpts,
-          env: baseEnv,
-        });
+    .action(
+      async (cmdOpts: { worktree?: string; config?: string; fix?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runDoctor({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            fix: Boolean(cmdOpts.fix),
+            registry: registryOpts,
+            env: baseEnv,
+          });
 
-        const workspace = toWorkspaceInfo(result.worktree);
-        const payload = {
-          config_path: result.configPath,
-          summary: result.summary,
-          checks: result.checks,
-        };
+          const workspace = toWorkspaceInfo(result.worktree);
+          const payload = {
+            config_path: result.configPath,
+            config_source: result.configSource,
+            artifact_storage: result.artifactStorage,
+            summary: result.summary,
+            checks: result.checks,
+          };
 
-        if (asJson) {
-          if (result.hasErrors) {
-            const envelope = createErrorEnvelope(
-              "doctor",
-              workspace,
-              {
-                code: "DOCTOR_CHECKS_FAILED",
-                message: `Doctor found ${result.summary.error} unfixed error(s)`,
-              },
-              [],
-              payload,
-            );
+          if (asJson) {
+            if (result.hasErrors) {
+              const envelope = createErrorEnvelope(
+                "doctor",
+                workspace,
+                {
+                  code: "DOCTOR_CHECKS_FAILED",
+                  message: `Doctor found ${result.summary.error} unfixed error(s)`,
+                },
+                [],
+                payload,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+              setExitCode(EXIT_ERROR);
+              return;
+            }
+            const envelope = createSuccessEnvelope("doctor", workspace, payload);
             writeStdout(formatJsonEnvelope(envelope));
-            setExitCode(EXIT_ERROR);
+            setExitCode(EXIT_OK);
             return;
           }
-          const envelope = createSuccessEnvelope("doctor", workspace, payload);
-          writeStdout(formatJsonEnvelope(envelope));
-          setExitCode(EXIT_OK);
-          return;
-        }
 
-        for (const check of result.checks) {
-          const badge = check.fixed
-            ? "[FIXED]"
-            : check.severity === "pass"
-              ? "[PASS] "
-              : check.severity === "warn"
-                ? "[WARN] "
-                : "[ERROR]";
-          const line = `${badge} (${check.category}) ${check.id}: ${check.message}\n`;
-          if (check.severity === "error") {
-            writeStderr(line);
-            if (check.fix_hint) {
-              writeStderr(`        hint: ${check.fix_hint}\n`);
-            }
-          } else {
-            writeStdout(line);
-            if (check.fix_hint) {
-              writeStdout(`        hint: ${check.fix_hint}\n`);
+          if (result.configSource && result.artifactStorage) {
+            writeStdout(
+              `Config: ${result.configSource} (artifact_storage: ${result.artifactStorage}${result.configPath ? `, path: ${result.configPath}` : ""})\n`,
+            );
+          }
+
+          for (const check of result.checks) {
+            const badge = check.fixed
+              ? "[FIXED]"
+              : check.severity === "pass"
+                ? "[PASS] "
+                : check.severity === "warn"
+                  ? "[WARN] "
+                  : "[ERROR]";
+            const line = `${badge} (${check.category}) ${check.id}: ${check.message}\n`;
+            if (check.severity === "error") {
+              writeStderr(line);
+              if (check.fix_hint) {
+                writeStderr(`        hint: ${check.fix_hint}\n`);
+              }
+            } else {
+              writeStdout(line);
+              if (check.fix_hint) {
+                writeStdout(`        hint: ${check.fix_hint}\n`);
+              }
             }
           }
-        }
 
-        const fixedNote = result.summary.fixed > 0 ? `, ${result.summary.fixed} fixed` : "";
-        const summaryLine = `Doctor summary: ${result.summary.pass} passed, ${result.summary.warn} warning(s), ${result.summary.error} error(s)${fixedNote}.\n`;
-        if (result.hasErrors) {
-          writeStderr(summaryLine);
-          setExitCode(EXIT_ERROR);
-        } else {
-          writeStdout(summaryLine);
-          setExitCode(EXIT_OK);
+          const fixedNote = result.summary.fixed > 0 ? `, ${result.summary.fixed} fixed` : "";
+          const summaryLine = `Doctor summary: ${result.summary.pass} passed, ${result.summary.warn} warning(s), ${result.summary.error} error(s)${fixedNote}.\n`;
+          if (result.hasErrors) {
+            writeStderr(summaryLine);
+            setExitCode(EXIT_ERROR);
+          } else {
+            writeStdout(summaryLine);
+            setExitCode(EXIT_OK);
+          }
+        } catch (error) {
+          handleCommandError("doctor", asJson, error);
         }
-      } catch (error) {
-        handleCommandError("doctor", asJson, error);
-      }
-    });
+      },
+    );
 
   // 10. mcp (read-only JSON-RPC 2.0 stdio server)
   program
@@ -1073,6 +1162,74 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         setExitCode(EXIT_OK);
       } catch (error) {
         handleCommandError("mcp", false, error);
+      }
+    });
+
+  // 11. config (show)
+  const configCmd = program.command("config").description(getSubcommandDescription("config"));
+
+  configCmd
+    .command("show")
+    .description("Show effective resolved configuration, source layer, and artifact storage mode")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { worktree?: string; config?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const { worktree, resolution } = await runConfigShow({
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          configPath: cmdOpts.config,
+          env: baseEnv,
+        });
+
+        const workspace = toWorkspaceInfo(worktree);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("config show", workspace, {
+            config_source: resolution.configSource,
+            config_path: resolution.configPath,
+            artifact_storage: resolution.artifactStorage,
+            global_config_path: resolution.globalConfigPath,
+            global_config_exists: resolution.globalConfigExists,
+            repo_key: resolution.repoKey,
+            config: resolution.config,
+            global_config: resolution.globalConfig,
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else {
+          const serviceKeys = Object.keys(resolution.config.ports.services);
+          const stateKeys = Object.keys(resolution.config.state);
+          const routeKeys = Object.keys(resolution.config.routes);
+          writeStdout(`Config source:      ${resolution.configSource}\n`);
+          writeStdout(
+            `Config path:        ${resolution.configPath ?? "(runtime auto-detected)"}\n`,
+          );
+          writeStdout(`Artifact storage:   ${resolution.artifactStorage}\n`);
+          writeStdout(
+            `Global config path: ${resolution.globalConfigPath} (${resolution.globalConfigExists ? "loaded" : "defaults"})\n`,
+          );
+          writeStdout(`Repo key:           ${resolution.repoKey}\n`);
+          writeStdout(`Project:            ${resolution.config.project.name}\n`);
+          writeStdout(
+            `Ports:              pool=${resolution.config.ports.pool[0]}-${resolution.config.ports.pool[1]}, slot_size=${resolution.config.ports.slot_size}, services=${serviceKeys.length > 0 ? serviceKeys.join(", ") : "(none)"}\n`,
+          );
+          writeStdout(
+            `Env:                output_mode=${resolution.config.env.output_mode}, protect_main_db=${resolution.config.env.protect_main_db}\n`,
+          );
+          writeStdout(
+            `Proxy:              mode=${resolution.config.proxy.mode}, port=${resolution.config.proxy.port}, domain=${resolution.config.proxy.domain}\n`,
+          );
+          writeStdout(
+            `State drivers:      ${stateKeys.length > 0 ? stateKeys.join(", ") : "(none)"}\n`,
+          );
+          writeStdout(
+            `Routes:             ${routeKeys.length > 0 ? routeKeys.join(", ") : "(none)"}\n`,
+          );
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("config show", asJson, error);
       }
     });
 
