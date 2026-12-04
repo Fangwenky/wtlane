@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_모든 Git worktree를 위한 독립 실행 레인 — 명령 한 번으로 포트, 데이터베이스, Docker 컨테이너, 전용 .localhost URL을 완벽 격리합니다._
+**Git for humans, wtlane for Agents.**<br />
+_AI Native 시대의 멀티 에이전트 협업 환경 — 하나의 저장소, N개의 에이전트가 빠르고 충돌 없이 병렬 개발합니다._
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

@@ -8,7 +8,8 @@
 
 <h1>wtlane</h1>
 
-_すべての Git worktree に独立した実行レーンを——コマンドひとつでポート、DB、Docker コンテナ、専用の .localhost URL を完全分離。_
+**Git for humans, wtlane for Agents.**<br />
+_AI Native 時代のマルチエージェント開発環境——1つのリポジトリで、N体のエージェントが高速・衝突ゼロで並列開発。_
 
 [![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
 ![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)

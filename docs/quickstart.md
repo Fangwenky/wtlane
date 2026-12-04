@@ -1,6 +1,6 @@
 # Quickstart Guide
 
-_Isolated runtime lanes for every Git worktree — dedicated ports, databases, Docker stacks, and .localhost URLs in one command._
+_Git for humans, wtlane for Agents. Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, zero collisions._
 
 Get parallel git worktrees running with isolated ports, databases, Docker Compose stacks, and `.localhost` URLs in under a minute — **even in repositories with no `wtlane.toml`**.
 
