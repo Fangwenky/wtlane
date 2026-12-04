@@ -16,16 +16,19 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildRepoKey,
+  ensureBackupDir,
   ensureRepoConfigsDir,
   ensureWorkspaceArtifactDir,
   REGISTRY_FILENAME,
   REGISTRY_LOCK_FILENAME,
   removeWorkspaceArtifactDir,
+  resolveBackupDir,
   resolveConfigDir,
   resolveGlobalConfigPath,
   resolveRegistryLockPath,
   resolveRegistryPath,
   resolveRepoSidecarConfigPath,
+  resolveSetupManifestPath,
   resolveStateDir,
   resolveWorkspaceArtifactDir,
   XdgPathSecurityError,
@@ -263,5 +266,30 @@ describe("XDG state & config directory resolution", () => {
     ).rejects.toThrow(XdgPathSecurityError);
     expect((await stat(outside2)).mode & 0o777).toBe(0o755);
     expect(await readdir(outside2)).toEqual([]);
+  });
+
+  it("resolves setup-manifest.json and enforces 0o700 + non-symlink guard on <stateDir>/backups", async () => {
+    const root = await makeTempDir("wtlane-xdg-backups-");
+    const stateDir = path.join(root, "state");
+
+    expect(resolveSetupManifestPath({ stateDir })).toBe(path.join(stateDir, "setup-manifest.json"));
+    expect(resolveBackupDir({ stateDir })).toBe(path.join(stateDir, "backups"));
+
+    const backupDir = await ensureBackupDir({ stateDir });
+    expect(backupDir).toBe(path.join(stateDir, "backups"));
+    expect((await stat(backupDir)).mode & 0o777).toBe(0o700);
+
+    // Symlink guard on <stateDir>/backups
+    const stateDirSymlink = path.join(root, "state-symlink");
+    const outside = path.join(root, "outside");
+    await mkdir(stateDirSymlink, { recursive: true });
+    await mkdir(outside, { recursive: true, mode: 0o755 });
+    await chmod(outside, 0o755);
+    await symlink(outside, path.join(stateDirSymlink, "backups"));
+
+    await expect(ensureBackupDir({ stateDir: stateDirSymlink })).rejects.toThrow(
+      XdgPathSecurityError,
+    );
+    expect((await stat(outside)).mode & 0o777).toBe(0o755);
   });
 });

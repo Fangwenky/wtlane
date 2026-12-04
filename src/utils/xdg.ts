@@ -4,8 +4,10 @@ import { chmod, lstat, mkdir, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  BACKUPS_DIRNAME,
   GLOBAL_CONFIG_FILENAME,
   REPO_CONFIGS_DIRNAME,
+  SETUP_MANIFEST_FILENAME,
   WORKSPACES_ARTIFACTS_DIRNAME,
   WTLANE_CONFIG_DIR_ENV,
   WTLANE_NAME,
@@ -284,6 +286,14 @@ export function resolveProxyMetaPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), PROXY_META_FILENAME);
 }
 
+export function resolveSetupManifestPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), SETUP_MANIFEST_FILENAME);
+}
+
+export function resolveBackupDir(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), BACKUPS_DIRNAME);
+}
+
 async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<string> {
   const resolved = path.resolve(dirPath);
   let entry: Awaited<ReturnType<typeof lstat>> | null = null;
@@ -420,6 +430,15 @@ export async function ensureConfigDir(configDir: string): Promise<string> {
 export async function ensureRepoConfigsDir(options: ConfigPathOptions = {}): Promise<string> {
   const realConfigDir = await ensureConfigDir(resolveConfigDir(options));
   return ensureSecureNonSymlinkSubdir(realConfigDir, REPO_CONFIGS_DIRNAME, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/backups` (`0o700`), rejecting symlinks
+ * via `lstat` and verifying `realpath` ownership strictly under `<stateDir>`.
+ */
+export async function ensureBackupDir(options: StatePathOptions = {}): Promise<string> {
+  const realStateDir = await ensureStateDir(resolveStateDir(options));
+  return ensureSecureNonSymlinkSubdir(realStateDir, BACKUPS_DIRNAME, 0o700);
 }
 
 /**

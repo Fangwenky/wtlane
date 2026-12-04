@@ -136,3 +136,14 @@ export {
   toDnsSafeSlug,
   type WorktreeInfo,
 } from "./worktree.js";
+export {
+  assertSafeWorktreeArg,
+  buildGitWorktreeAddArgs,
+  runWtAdd,
+  runWtRemove,
+  type WtAddFuseBlockedInfo,
+  type WtAddOptions,
+  type WtAddResult,
+  type WtRemoveOptions,
+  type WtRemoveResult,
+} from "./worktree-ops.js";

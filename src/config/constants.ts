@@ -4,6 +4,8 @@ export const WTLANE_CONFIG_VERSION = 1 as const;
 export const GLOBAL_CONFIG_FILENAME = "config.toml" as const;
 export const REPO_CONFIGS_DIRNAME = "repos" as const;
 export const WORKSPACES_ARTIFACTS_DIRNAME = "workspaces" as const;
+export const SETUP_MANIFEST_FILENAME = "setup-manifest.json" as const;
+export const BACKUPS_DIRNAME = "backups" as const;
 
 export const WTLANE_STATE_DIR_ENV = "WTLANE_STATE_DIR" as const;
 export const XDG_STATE_HOME_ENV = "XDG_STATE_HOME" as const;
