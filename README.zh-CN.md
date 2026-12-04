@@ -1,6 +1,10 @@
 <div align="center">
 
-<img src="./assets/logo.svg" alt="wtlane logo" width="108" height="108" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo.svg" />
+  <img src="./assets/logo.svg" alt="wtlane" width="112" height="74" />
+</picture>
 
 <h1>wtlane</h1>
 

@@ -1,47 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="wtlane logo">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#151F35" />
-      <stop offset="100%" stop-color="#0B1120" />
-    </linearGradient>
-    <linearGradient id="border" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3B4A6B" stop-opacity="0.75" />
-      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.55" />
-    </linearGradient>
-    <linearGradient id="lane-cyan" x1="0%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#0284C7" />
-      <stop offset="55%" stop-color="#06B6D4" />
-      <stop offset="100%" stop-color="#22D3EE" />
-    </linearGradient>
-    <linearGradient id="lane-indigo" x1="0%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#4F46E5" />
-      <stop offset="55%" stop-color="#6366F1" />
-      <stop offset="100%" stop-color="#818CF8" />
-    </linearGradient>
-    <linearGradient id="lane-emerald" x1="0%" y1="100%" x2="0%" y2="0%">
-      <stop offset="0%" stop-color="#059669" />
-      <stop offset="55%" stop-color="#10B981" />
-      <stop offset="100%" stop-color="#34D399" />
-    </linearGradient>
-  </defs>
-
-  <!-- Rounded squircle emblem container -->
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="url(#border)" stroke-width="2" />
-
-  <!-- Left isolated lane (Cyan) -->
-  <path d="M 128 164 L 87 131 Q 80 125 80 116 L 80 94"
-        fill="none" stroke="url(#lane-cyan)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
-
-  <!-- Right isolated lane (Emerald) -->
-  <path d="M 128 164 L 169 131 Q 176 125 176 116 L 176 94"
-        fill="none" stroke="url(#lane-emerald)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" />
-
-  <!-- Center main trunk & lane (Indigo, anchored on top) -->
-  <path d="M 128 206 L 128 76"
-        fill="none" stroke="url(#lane-indigo)" stroke-width="14" stroke-linecap="round" />
-
-  <!-- Git node endpoints -->
-  <circle cx="80" cy="80" r="14" fill="#0F172A" stroke="#22D3EE" stroke-width="9" />
-  <circle cx="176" cy="80" r="14" fill="#0F172A" stroke="#34D399" stroke-width="9" />
-  <circle cx="128" cy="62" r="15" fill="#0F172A" stroke="#818CF8" stroke-width="9" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 84" width="128" height="84" fill="none" role="img" aria-label="wtlane logo">
+  <title>wtlane</title>
+  <line x1="17" y1="42" x2="111" y2="42" stroke="#18181B" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 21.5 66 H 38.5 Q 46 66 50.5 60 L 77.5 24 Q 82 18 89.5 18 H 106.5" stroke="#18181B" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="21.5" cy="66" r="7.5" fill="#F97316"/>
+  <circle cx="106.5" cy="18" r="7.5" fill="#F97316"/>
 </svg>
