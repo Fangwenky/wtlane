@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 84" width="128" height="84" fill="none" role="img" aria-label="wtlane logo">
+  <title>wtlane</title>
+  <line x1="17" y1="42" x2="111" y2="42" stroke="#F4F4F5" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 21.5 66 H 38.5 Q 46 66 50.5 60 L 77.5 24 Q 82 18 89.5 18 H 106.5" stroke="#F4F4F5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="21.5" cy="66" r="7.5" fill="#F97316"/>
+  <circle cx="106.5" cy="18" r="7.5" fill="#F97316"/>
+</svg>
