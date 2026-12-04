@@ -1,82 +1,212 @@
-# wtlane
+<div align="center">
+
+<img src="./assets/logo.svg" alt="wtlane logo" width="108" height="108" />
+
+<h1>wtlane</h1>
+
+_`git worktree` aísla tu código. `wtlane` aísla todo lo que de verdad se rompe._
+
+[![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
+![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+![0 Native Addons](https://img.shields.io/badge/native%20addons-0-06B6D4)
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | **Español**
 
-Orquestador declarativo de aislamiento de recursos de ejecución, puertos, bases de datos y Docker Compose para git worktrees en paralelo y agentes de programación.
+</div>
 
-Sin complementos nativos. Node.js 22+ puro. Funciona a la perfección con **Worktrunk** y **portless**.
+---
 
-## Inicio rápido en 30 segundos: Worktrunk + wtlane + portless
+## ¿Por qué `wtlane`?
 
-Combina [`Worktrunk`](https://github.com/max-sixty/worktrunk) (ciclo de vida de git worktrees), `wtlane` (aislamiento de puertos, bases de datos, Docker Compose y variables de entorno) y [`portless`](https://github.com/vercel-labs/portless) (o el proxy inverso integrado `:1355` de `wtlane`) para dotar automáticamente a cada rama en paralelo o agente de programación de su propio entorno de ejecución aislado:
+Trabajar con varias ramas o agentes de programación en paralelo suena genial—hasta que tu entorno local choca consigo mismo.
+
+| Sin `wtlane`                                                                                                                                | Con `wtlane`                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Abres 3 ramas en paralelo en Claude Code, Codex o Antigravity → `EADDRINUSE: address already in use :::3000`.                               | Ranuras deterministas de puertos entre repositorios con comprobación TCP real: cada worktree recibe su propio rango sin colisiones.                                                          |
+| El Agente B ejecuta `migrate reset` o un seed → borra tu base de datos principal de desarrollo en mitad de una feature.                     | Bases de datos aisladas al instante (clonado `TEMPLATE`, SQLite seguro con WAL, Redis exclusivo) + **Fusible de Estado Principal (Primary-State Fuse)** que bloquea escrituras accidentales. |
+| `localhost:3000` y `localhost:3001` comparten cookies → cambiar de pestaña te cierra la sesión en ambas apps.                               | Subdominios limpios `*.localhost` por worktree (`feat-billing.localhost`, `fix-auth.localhost`) con orígenes aislados y soporte WebSocket/HMR.                                               |
+| A la semana borras viejas carpetas con `rm -rf` → se acumulan bases Postgres zombi, claves sucias de Redis y contenedores Docker huérfanos. | Un solo `wtlane gc` barre bases de datos, contenedores, volúmenes y rutas huérfanas hasta dejarlo en cero—respetando siempre `git worktree lock`.                                            |
+
+Un solo `wtlane.toml` declarativo + `wtlane exec -- pnpm dev`, y cada worktree se queda en su propio carril (Lane).
+
+## Dónde encaja `wtlane` en tu stack
+
+`wtlane` no reinventa la gestión de git worktrees ni el enrutamiento HTTPS local: cubre exactamente la **capa de aislamiento de runtime con estado** que faltaba entre ambos.
+
+| Herramienta                                                                   | Qué controla                                         | Rol en tu flujo                                                                                         |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `git worktree` / [`Worktrunk`](https://github.com/max-sixty/worktrunk) (`wt`) | Ramas y directorios                                  | **Aislamiento de código** — crear, cambiar y eliminar worktrees                                         |
+| [`portless`](https://github.com/vercel-labs/portless)                         | HTTPS local `.localhost`                             | **Enrutamiento y TLS** — dominios locales con nombre y proxy inverso                                    |
+| **`wtlane`**                                                                  | **Puertos, `.env`, BDs, Compose, Fusible, GC y MCP** | **Aislamiento de runtime con estado** — hace que tus stacks en paralelo funcionen de verdad sin pisarse |
+
+> **No es el 114.º gestor de worktrees**: es la capa que faltaba para que tus `wt`, `portless` y agentes de programación puedan correr en paralelo de verdad.
+
+## 6 razones por las que los devs se quedan con `wtlane`
+
+1. **Fusible de Estado Principal (Primary-State Fuse)**
+   Normaliza `localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, `search_path` de PostgreSQL, rutas relativas/symlinks de SQLite y `COMPOSE_PROJECT_NAME`. Si un worktree enlazado apunta por error a tu base principal o a tu stack Compose principal, `wtlane` dispara el fusible y detiene la ejecución (solo `--unsafe-allow-primary-state` permite saltarlo, siempre con advertencias explícitas).
+
+2. **Docker Compose sin tocar tu archivo original (`!override`)**
+   Jamás edita una sola línea de tu `docker-compose.yml`. Genera `.wtlane/docker-compose.override.yml` usando `!override` de Compose v2.20+ para reemplazar puertos de host hardcodeados e inyectar un `COMPOSE_PROJECT_NAME` aislado junto con etiquetas `com.wtlane.managed`—tu `git status` permanece impecable.
+
+3. **4 controladores de estado integrados, 0 addons nativos**
+   - **PostgreSQL**: clonado instantáneo `CREATE DATABASE ... WITH TEMPLATE` (o aislamiento por schema) y borrado limpio con `DROP DATABASE ... WITH (FORCE)` en PG 13+.
+   - **SQLite**: copias en caliente seguras con WAL (`VACUUM INTO`) y contención estricta dentro del worktree.
+   - **Redis**: concesión exclusiva de `db_index` entre repositorios (DB 0 siempre reservada para el primario) y limpieza con `FLUSHDB` de una sola DB—nunca `FLUSHALL`.
+   - **Docker Compose**: escáner estático de seguridad + remapeo con `!override` + triple validación al desmontar.
+   - **100% JS/TS puro sobre Node.js 22+** — cero dependencias nativas, adiós `node-gyp`.
+
+4. **`portless` primero, fallback sin configuración**
+   En `mode = "auto"`, detecta y reutiliza automáticamente un proxy HTTPS `portless` ya en ejecución. ¿No tienes `portless` instalado? Cae de forma transparente a un proxy inverso integrado en Node puro en `:1355` con HTTP/1.1 + WebSocket (HMR) y fallback automático IPv4 → IPv6 `[::1]`.
+
+5. **Limpieza obsesiva de huérfanos (`wtlane gc`) y diagnóstico en un comando (`wtlane doctor --fix`)**
+   Aunque borres un worktree directamente con `rm -rf`, `wtlane gc` encuentra y elimina bases de datos, contenedores, volúmenes y rutas huérfanas respetando `git worktree lock`. Con `wtlane doctor --fix` auditas `.gitignore`, puertos hardcodeados, riesgos en Compose y conectividad loopback dual-stack de una pasada.
+
+6. **Diseñado de serie para agentes de programación con IA**
+   Todos los comandos ofrecen salida `--json` uniforme y `wtlane mcp` levanta un servidor MCP stdio estrictamente de solo lectura que redacta automáticamente `PGPASSWORD`, URLs con credenciales o webhooks secretos, contraseñas libpq (`password=...`) y tokens de API—para que el agente lea el puerto y la URL exactos de su carril en lugar de adivinar `localhost:3000`.
+
+## Inicio rápido en 30 segundos
+
+### Worktrunk + `wtlane` + `portless`
 
 ```sh
-# 1. Instala wtlane (y opcionalmente portless)
+# 1. Instala wtlane (opcional: npm i -g portless para HTTPS; si no, el proxy :1355 arranca solo)
 npm i -g wtlane
-# Opcional: npm i -g portless (wtlane detecta portless automáticamente o recurre a su proxy integrado :1355)
 
 # 2. Genera wtlane.toml e imprime los hooks de Worktrunk
 wtlane init --with-wt
 
-# 3. Añade los hooks a .config/wt.toml en tu repositorio:
+# 3. Añade estas dos líneas a .config/wt.toml en tu repo:
 #    [hooks]
 #    post-create = "wtlane up"
 #    pre-remove  = "wtlane down"
 
-# 4. Verifica tus herramientas locales y añade automáticamente los archivos generados a .gitignore
+# 4. Audita el entorno local y protege los archivos generados en .gitignore
 wtlane doctor --fix
 
-# 5. Crea worktrees en paralelo — cada rama obtiene puertos aislados, estado de BD/Compose y URLs .localhost
+# 5. Crea un worktree en paralelo — puertos, estado, env y URLs .localhost listos al instante
 wt switch --create feat/billing
-wtlane status
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-¿No usas Worktrunk? El comando estándar `git worktree add` funciona exactamente igual:
+### Con `git worktree` estándar
 
 ```sh
-git worktree add ../my-app-feat feat/billing
-cd ../my-app-feat
+git worktree add ../my-app-billing -b feat/billing
+cd ../my-app-billing
 wtlane up
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-Consulta el ejemplo ejecutable sin dependencias [`examples/fullstack-demo/`](./examples/fullstack-demo/) (en inglés) y la [Guía de inicio rápido](./docs/quickstart.md) (en inglés).
+¿Quieres probarlo ya mismo sin instalar nada extra? Mira [`examples/fullstack-demo/`](./examples/fullstack-demo/).
 
-## Capacidades principales
+## Cómo funciona un carril (Lane)
 
-- **Contrato declarativo (`wtlane.toml`)**: Esquema TOML `version = 1` validado estrictamente que cubre metadatos del proyecto, grupos y ranuras deterministas de puertos, reglas de entrega de `.env`, controladores de estado, modo de proxy y rutas HTTP/WS. Consulta la [Referencia de configuración](./docs/configuration.md) (en inglés).
-- **Ranuras de puertos deterministas entre repositorios**: Asigna cada worktree a una ranura sin colisiones bajo `registry.lock`, verifica la disponibilidad TCP en vivo en `127.0.0.1` y elimina la deriva de puertos en ejecuciones repetidas de `wtlane up`.
-- **Controladores de estado nativos sin complementos nativos**:
-  - **PostgreSQL (`pg`, JS puro)**: Base de datos por worktree (estrategia `template`) o esquema por worktree (estrategia `schema` con `options=-csearch_path%3D<schema>` codificado para URL), manejo seguro de plantilla en uso (`55006`), `DROP DATABASE ... WITH (FORCE)` en PG >= 13 (con alternativa en 3 pasos para PG < 13) y doble protección al eliminar.
-  - **SQLite (`node:sqlite` + alternativa con CLI `sqlite3`)**: Copias de seguridad en línea seguras para WAL (`VACUUM INTO` -> `.backup` -> alternativa estática segura que rechaza `-wal` no vacíos), contención estricta de rutas dentro del worktree y limpieza de archivos auxiliares `-wal`/`-shm`.
-  - **Redis (RESP2 TCP/TLS en JS puro)**: Asignaciones exclusivas de bases de datos lógicas entre repositorios (`db_range`, por defecto `[1, 15]`, reservando la BD 0 para el worktree principal) y limpieza estricta mediante `SELECT <db>` + `FLUSHDB` (nunca `FLUSHALL`).
-  - **Docker Compose (`yaml`, Compose v2.20+ `!override`)**: Escáner estático de seguridad (error por `container_name`, advertencias por puertos del host no gestionados, política de volúmenes externos/fijos), generación sin modificaciones del archivo original de `.wtlane/docker-compose.override.yml` usando `!override`, etiquetado obligatorio `com.wtlane.managed` y triple protección de limpieza que funciona incluso tras `rm -rf`.
-- **Proxy inverso local (`portless` + proxy integrado `:1355`)**:
-  - El modo `auto` detecta `portless` (`node_modules/.bin` y `PATH`), reutiliza cualquier proxy `portless` ya en ejecución (conservando `https`/`443` o `http`/`1355`) o recurre de forma transparente al demonio HTTP/1.1 + WebSocket/HMR en Node puro de `wtlane`, enlazado a `127.0.0.1:1355` con un plano de control sobre Unix Domain Socket con permisos `0600`.
-- **Fusible de seguridad para BD principal y Compose**: Impide escribir archivos de entorno o lanzar comandos si un worktree vinculado apunta al PostgreSQL, Redis, SQLite o proyecto de Docker Compose del worktree principal (usa `--unsafe-allow-primary-state` para anularlo explícitamente).
-- **Diagnóstico del entorno (`wtlane doctor`)**: Revisa 6 categorías: protección `.gitignore` de Git y registros huérfanos (con `--fix` atómico y seguro), aislamiento estático de Docker Compose, puertos fijos en `package.json`/`Makefile`/`pyproject.toml`, conectividad y permisos de los controladores, disponibilidad del proxy/`portless`, y DNS `.localhost` junto con enlace loopback IPv4/IPv6.
-- **Recolector global de recursos huérfanos (`wtlane gc`)**: Recupera instancias de PostgreSQL, SQLite, Redis, stacks de Docker Compose, alias de portless y rutas del proxy integrado abandonadas por worktrees eliminados (`rm -rf`).
-- **Servidor MCP de solo lectura (`wtlane mcp`)**: Servidor stdio JSON-RPC 2.0 nativo en Node 22 sin efectos secundarios y con censura estricta de secretos y URIs, diseñado para Claude Code, Codex y Antigravity.
+```text
+  Worktree A (feat/billing)             Worktree B (fix/auth)
+  slot 0 · ports 40000..40009           slot 1 · ports 40010..40019
+               \                                     /
+                v                                   v
+  +---------------------------------------------------------------+
+  |                            wtlane                             |
+  |   pool de puertos  |  .env en capas  |  Primary-State Fuse    |
+  +---------------------------------------------------------------+
+          |                                               |
+          v                                               v
+  +---------------------------+       +-------------------------------+
+  |  Drivers de Estado        |       |  Proxy Local (mode = "auto")  |
+  |  - Postgres (TEMPLATE)    |       |  portless HTTPS               |
+  |  - SQLite (backup WAL)    |       |    o integrado :1355 (HTTP/WS)|
+  |  - Redis (db_index)       |       +-------------------------------+
+  |  - Compose (!override)    |                       |
+  +---------------------------+                       v
+                                        feat-billing.localhost
+                                        fix-auth.localhost
+```
+
+## Ejemplo de `wtlane.toml`
+
+Cada campo se valida estrictamente contra el esquema `version = 1` ([referencia completa](./docs/configuration.md)):
+
+```toml
+version = 1
+
+[project]
+name = "acme-app"
+
+[ports]
+pool = [40000, 59999]
+slot_size = 10
+
+[ports.services]
+web = 0
+api = 1
+redis = 2
+
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+protect_main_db = true
+
+[env.vars]
+PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+API_URL = "{{routes.api.url}}"
+CORS_ORIGINS = "{{routes.web.url}}"
+
+[state.db]
+driver = "postgres"
+strategy = "template"
+prefix = "wtlane_acme_"
+template = "acme_template"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_acme_"
+
+[[state.infra.services.redis.ports]]
+container = 6379
+port_ref = "redis"
+
+[proxy]
+mode = "auto"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"
+```
 
 ## Referencia rápida de CLI
 
-| Comando                                                                                                                  | Descripción                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `wtlane init [--with-wt] [--force] [--json]`                                                                             | Escanea el proyecto y genera `wtlane.toml` (y opcionalmente hooks de Worktrunk)           |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Aprovisiona puertos, controladores de estado, rutas del proxy y entorno aislado           |
-| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | Destruye el estado aislado, elimina rutas, libera puertos y limpia el entorno             |
-| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | Inspecciona workspaces, puertos, recursos de estado, backend de proxy y URLs `.localhost` |
-| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--json]`                                        | Emite variables de entorno aisladas (`eval "$(wtlane env)"`)                              |
-| `wtlane exec [--worktree <path>] [--no-auto-up] -- <cmd...>`                                                             | Ejecuta cualquier comando inyectando en memoria el entorno aislado                        |
-| `wtlane proxy start\|stop\|status\|logs`                                                                                 | Administra el proxy inverso local HTTP/WS (`portless` o integrado `:1355`)                |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | Limpia recursos y rutas huérfanas de git worktrees eliminados                             |
-| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | Diagnostica `.gitignore`, Compose, scripts, controladores, proxy y salud de loopback      |
-| `wtlane mcp [--worktree <path>]`                                                                                         | Inicia el servidor MCP stdio JSON-RPC 2.0 de solo lectura                                 |
+| Comando                                                                                                                  | Descripción                                                                       |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
+| `wtlane init [--with-wt] [--force] [--json]`                                                                             | Analiza el repo y genera `wtlane.toml` (y hooks opcionales de Worktrunk)          |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | Asigna puertos, levanta drivers de estado, registra rutas y genera env aislado    |
+| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | Desmonta estado aislado, elimina rutas, libera puertos y limpia env               |
+| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | Muestra workspaces, puertos, recursos de estado, proxy activo y URLs `.localhost` |
+| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | Emite variables de entorno aisladas (`eval "$(wtlane env)"`)                      |
+| `wtlane exec [--worktree <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | Ejecuta cualquier comando con el entorno aislado inyectado en memoria             |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`              | Gestiona el proxy inverso local HTTP/WS (`portless` o integrado `:1355`)          |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | Limpia BDs, stacks Compose, puertos y rutas huérfanas de worktrees borrados       |
+| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | Audita `.gitignore`, Compose, puertos hardcodeados, drivers, proxy y loopback     |
+| `wtlane mcp [--worktree <path>]`                                                                                         | Inicia el servidor MCP stdio JSON-RPC 2.0 estrictamente de solo lectura           |
 
 ## Integración MCP (Claude Code / Codex / Antigravity)
 
-`wtlane mcp` ejecuta un servidor MCP estrictamente de solo lectura sobre stdio que expone 4 herramientas (`wtlane_status`, `wtlane_env`, `wtlane_routes`, `wtlane_doctor`). Las claves sensibles (`API_KEY`, `DB_PASSWORD`, etc.), tokens de API (`sk-`, `ghp_`, `xoxb-`, `Basic`, PEM) y URIs con credenciales (`scheme://***:***@host/...`) se censuran automáticamente.
+`wtlane mcp` expone 4 herramientas **estrictamente de solo lectura**—sin escribir archivos, sin arrancar daemons y sin mutar el registro:
+
+- `wtlane_status` — workspaces activos, puertos asignados, metadatos de estado saneados y salud
+- `wtlane_env` — variables de entorno aisladas con `PGPASSWORD`, URLs con credenciales o webhooks secretos, contraseñas libpq y tokens de API redactados automáticamente
+- `wtlane_routes` — URLs `.localhost` activas y estado del proxy inverso
+- `wtlane_doctor` — diagnóstico de solo lectura en 6 categorías
 
 **Claude Code** (`.mcp.json` o `~/.claude.json`):
 
@@ -112,18 +242,16 @@ args = ["mcp"]
 }
 ```
 
-Consulta la [Guía de integraciones](./docs/integrations.md) (en inglés) para recetas detalladas de Worktrunk, `portless`, Docker Compose y MCP.
-
-## Documentación
+## Documentación y ejemplos
 
 - [Guía de inicio rápido](./docs/quickstart.md) (en inglés)
 - [Referencia de configuración (`wtlane.toml` v1)](./docs/configuration.md) (en inglés)
-- [Integraciones (Worktrunk, portless, Docker Compose, MCP)](./docs/integrations.md) (en inglés)
-- [Demo fullstack (`examples/fullstack-demo/`)](./examples/fullstack-demo/README.md) (en inglés)
+- [Guía de integraciones (Worktrunk, `portless`, Docker Compose, MCP)](./docs/integrations.md) (en inglés)
+- [Demo fullstack (`examples/fullstack-demo/`)](./examples/fullstack-demo/) (en inglés)
 
 ## Desarrollo local
 
-Requiere **Node.js 22.12+** y **pnpm**.
+Requiere **Node.js 22.12+** y **pnpm**:
 
 ```sh
 pnpm install
@@ -131,8 +259,6 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
-./dist/cli.js --version
-./dist/cli.js --help
 ```
 
 ## Licencia

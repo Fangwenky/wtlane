@@ -1,82 +1,212 @@
-# wtlane
+<div align="center">
+
+<img src="./assets/logo.svg" alt="wtlane logo" width="108" height="108" />
+
+<h1>wtlane</h1>
+
+_`git worktree` 只隔离了代码——真正天天炸的端口、数据库、容器和 Cookie，`wtlane` 来隔离。_
+
+[![CI](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml/badge.svg)](https://github.com/Fangwenky/wtlane/actions/workflows/ci.yml)
+![Node >=22.12](https://img.shields.io/badge/node-%3E%3D22.12-339933?logo=node.js&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+![0 Native Addons](https://img.shields.io/badge/native%20addons-0-06B6D4)
 
 [English](./README.md) | **简体中文** | [日本語](./README.ja.md) | [한국어](./README.ko.md) | [Español](./README.es.md)
 
-面向并行 git worktree 与编程智能体（coding agents）的声明式运行时资源、端口、数据库与 Docker Compose 隔离编排工具。
+</div>
 
-零原生扩展（Zero native addons），纯 Node.js 22+ 实现，与 **Worktrunk** 和 **portless** 无缝协作。
+---
 
-## 30 秒快速上手：Worktrunk + wtlane + portless
+## 为什么需要 `wtlane`？
 
-将 [`Worktrunk`](https://github.com/max-sixty/worktrunk)（git worktree 生命周期管理）、`wtlane`（端口、数据库、Docker Compose 与环境变量隔离）以及 [`portless`](https://github.com/vercel-labs/portless)（或 `wtlane` 内置的 `:1355` 反向代理）组合使用，自动为每个并行分支或编程智能体分配独立隔离的运行时环境：
+同时开几个分支、让多个 AI Coding Agent 并行干活很爽——直到你的本地运行环境开始自己打架。
+
+| 没有 `wtlane` 时                                                                                        | 有了 `wtlane` 之后                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| 同时开 3 个 Claude Code / Codex / Antigravity 分支干活 → `EADDRINUSE: address already in use :::3000`。 | 跨仓库确定性端口槽位 + 实时 TCP 探测，每个 worktree 稳稳拿到互不冲突的专属端口段。                                                    |
+| Agent B 随手跑了个 `migrate reset` 或种子脚本 → 直接把你正在开发的本地主库清空。                        | 秒级克隆隔离库（`TEMPLATE` / WAL 安全 SQLite / 独占 Redis DB）+ **主库防呆熔断**，从根上拦住误操作。                                  |
+| `localhost:3000` 和 `localhost:3001` 共享 Cookie → 切个标签页两边反复互相踢登。                         | 每个 worktree 独享 `*.localhost` 子域（`feat-billing.localhost`、`fix-auth.localhost`），天然隔离 Origin，自带 WebSocket / HMR 透传。 |
+| 一周后顺手 `rm -rf` 删了旧分支目录 → 宿主机里堆满僵尸 Postgres 库、Redis 脏键和孤儿 Docker 容器。       | 一条 `wtlane gc` 把僵尸库、容器、卷和路由清回零，同时严格尊重 `git worktree lock`。                                                   |
+
+一份声明式 `wtlane.toml` + `wtlane exec -- pnpm dev`，每个 worktree 各走各的独立车道（Lane），再不串道。
+
+## `wtlane` 在你的工具链里站哪一层？
+
+`wtlane` 不重造 worktree 切换器，也不抢本地 HTTPS 代理的活——它专门补齐两者之间最痛的**有状态运行时隔离断层**。
+
+| 工具                                                                          | 管什么                                             | 在工作流里的分工                                      |
+| ----------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------------------------------- |
+| `git worktree` / [`Worktrunk`](https://github.com/max-sixty/worktrunk) (`wt`) | 分支与目录生命周期                                 | **代码隔离** — 创建、切换、清理 worktree              |
+| [`portless`](https://github.com/vercel-labs/portless)                         | 本地 `.localhost` HTTPS 路由                       | **路由与代理** — 本地具名域名与 TLS 转发              |
+| **`wtlane`**                                                                  | **端口、`.env`、数据库、Compose、熔断、GC 与 MCP** | **有状态运行时隔离层** — 让多套本地栈真正能并行跑起来 |
+
+> **不做第 114 个 worktree 切换器**——而是让你现有的 `wt`、`portless` 和 Coding Agent 真正能并行跑起来、互不踩脚。
+
+## 为什么开发者用上就回不去？
+
+1. **主库防呆熔断（Primary-State Fuse）**
+   自动归一化识别 `localhost` / `127.0.0.1` / `::1` / `0.0.0.0`、PostgreSQL `search_path`、SQLite 相对/符号链接路径以及 `COMPOSE_PROJECT_NAME`。只要 linked worktree 误指主库或主 Compose 栈，直接熔断拦停——仅在显式传入 `--unsafe-allow-primary-state` 时带醒目警告放行。
+
+2. **零修改接管 Docker Compose（`!override`）**
+   绝不改动仓库里原始 `docker-compose.yml` 一行代码。利用 Compose v2.20+ 的 `!override` 自动生成 `.wtlane/docker-compose.override.yml`，覆盖硬编码宿主机端口并注入隔离项目名与 `com.wtlane.managed` 追踪标签，原文件 `git status` 永远干净。
+
+3. **四大状态驱动内置、零原生编译依赖**
+   - **PostgreSQL**：`CREATE DATABASE ... WITH TEMPLATE` 秒级克隆（或 schema 隔离），清理时用 PG 13+ `DROP DATABASE ... WITH (FORCE)` 强力断连删库。
+   - **SQLite**：基于 `VACUUM INTO` 的 WAL 安全在线快照，严格限制路径不出当前 worktree。
+   - **Redis**：跨仓库独占 `db_index` 租约（DB 0 永远留给主 worktree），清理时严格单库 `FLUSHDB`，绝不碰 `FLUSHALL`。
+   - **Docker Compose**：静态安全扫描 + `!override` 端口重映射 + 标签三重校验清理。
+   - **100% 纯 JS/TS（Node.js 22+）**——零 native addon，彻底告别 `node-gyp`。
+
+4. **优先联动 `portless`，没装也能零配置开跑**
+   `mode = "auto"` 自动探测并复用已在运行的 `portless` HTTPS 代理；没装 `portless` 时无感降级为内置纯 Node `:1355` HTTP/1.1 + WebSocket (HMR) 反向代理，并自带上游 IPv4 → IPv6 `[::1]` 自动回退。
+
+5. **强迫症级孤儿回收 `wtlane gc` & 一键体检 `wtlane doctor --fix`**
+   就算你直接 `rm -rf` 删了旧 worktree 目录，`wtlane gc` 照样能把残留的僵尸库、容器、卷和代理路由扫得干干净净，同时严格尊重 `git worktree lock` 锁定目录。运行 `wtlane doctor --fix` 一键体检 `.gitignore` 保护、硬编码端口、Compose 隐患和双栈回环。
+
+6. **为 AI Coding Agent 原生设计**
+   全部生命周期命令统一提供 `--json` 机器可读输出；内置零副作用、严格只读的 `wtlane mcp` 服务，默认自动脱敏 `PGPASSWORD`、带凭据/Secret Webhook URL、libpq `password=...` 以及各类 API Token——让 Agent 精准拿到当前车道的端口与域名，再也不瞎猜 `localhost:3000`。
+
+## 30 秒上手
+
+### Worktrunk + `wtlane` + `portless` 组合拳
 
 ```sh
-# 1. 安装 wtlane（按需安装 portless）
+# 1. 安装 wtlane（可选：npm i -g portless 启用 HTTPS；不装则自动启用内置 :1355 代理）
 npm i -g wtlane
-# 可选：npm i -g portless（wtlane 会自动探测 portless，未安装时回退至内置 :1355 代理）
 
-# 2. 生成 wtlane.toml 并输出 Worktrunk hooks 配置
+# 2. 生成 wtlane.toml 并打印 Worktrunk 钩子片段
 wtlane init --with-wt
 
-# 3. 将 hooks 添加到仓库的 .config/wt.toml 中：
+# 3. 把这两行钩子加进仓库的 .config/wt.toml：
 #    [hooks]
 #    post-create = "wtlane up"
 #    pre-remove  = "wtlane down"
 
-# 4. 检查本地工具链，并自动将生成文件加入 .gitignore
+# 4. 一键体检并自动补齐 .gitignore 保护
 wtlane doctor --fix
 
-# 5. 创建并行 worktree —— 每个分支都会自动获得隔离端口、数据库/Compose 状态以及 .localhost URL
+# 5. 新开并行 worktree —— 端口、状态库、环境变量和 .localhost 子域全部就位
 wt switch --create feat/billing
-wtlane status
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-没有使用 Worktrunk？原生的 `git worktree add` 同样完全适用：
+### 原生 `git worktree` 同样顺手
 
 ```sh
-git worktree add ../my-app-feat feat/billing
-cd ../my-app-feat
+git worktree add ../my-app-billing -b feat/billing
+cd ../my-app-billing
 wtlane up
-wtlane exec -- npm run dev
+wtlane exec -- pnpm dev
 ```
 
-可查看开箱即用、零依赖的 [`examples/fullstack-demo/`](./examples/fullstack-demo/)（英文）以及 [快速上手指南](./docs/quickstart.md)（英文）。
+想零成本直接跑一把？看开箱即用的 [`examples/fullstack-demo/`](./examples/fullstack-demo/)。
 
-## 核心特性
+## 一张图看懂车道架构
 
-- **声明式配置契约（`wtlane.toml`）**：严格校验的 `version = 1` TOML Schema，涵盖项目元信息、确定性端口池与槽位、`.env` 注入规则、状态驱动、代理模式以及 HTTP/WS 路由配置。详见 [配置参考](./docs/configuration.md)（英文）。
-- **跨仓库确定性端口槽位**：在 `registry.lock` 保护下将每个 worktree 映射至无冲突槽位，实时校验 `127.0.0.1` 的 TCP 端口可用性，避免重复执行 `wtlane up` 时产生端口漂移。
-- **零原生扩展的状态驱动（Native State Drivers）**：
-  - **PostgreSQL（`pg`，纯 JS）**：支持按 worktree 隔离独立数据库（`template` 策略）或独立 Schema（`schema` 策略，自动注入 URL 编码的 `options=-csearch_path%3D<schema>`），安全处理模板库占用错误（`55006`），PG >= 13 使用 `DROP DATABASE ... WITH (FORCE)`（PG < 13 自动降级为三步安全清理），并具备双重删库护栏。
-  - **SQLite（`node:sqlite` + `sqlite3` CLI 回退）**：支持 WAL 安全的在线备份（`VACUUM INTO` -> `.backup` -> 安全静态拷贝回退，拒绝拷贝非空 `-wal`），严格校验 worktree 目录边界，并在销毁时清理 `-wal`/`-shm` 伴生文件。
-  - **Redis（纯 JS RESP2 TCP/TLS）**：跨仓库独占的逻辑 DB 租约（`db_range` 默认 `[1, 15]`，保留 DB 0 给主 worktree），清理时严格执行 `SELECT <db>` + `FLUSHDB`（绝不使用 `FLUSHALL`）。
-  - **Docker Compose（`yaml`，Compose v2.20+ `!override`）**：内置静态安全扫描器（`container_name` 直接报错、未托管宿主机端口发出告警、检查外部/固定卷策略），无侵入自动生成使用 `!override` 的 `.wtlane/docker-compose.override.yml`，强制附加 `com.wtlane.managed` 标签，并具备三重销毁护栏（即使 worktree 目录已被 `rm -rf` 仍可安全回收）。
-- **本地反向代理（`portless` + 内置 `:1355` 代理）**：
-  - `auto` 模式会自动探测 `portless`（检查 `node_modules/.bin` 与 `PATH`），复用已运行的 `portless` 代理（完整保留 `https`/`443` 或 `http`/`1355` 配置）；若未启用则无缝回退至 `wtlane` 内置的纯 Node HTTP/1.1 + WebSocket/HMR 守护进程，监听 `127.0.0.1:1355` 并采用 `0600` 权限的 Unix Domain Socket 控制面。
-- **主库与 Compose 安全熔断**：当非主 worktree 解析到与主 worktree 相同的 PostgreSQL、Redis、SQLite 或 Docker Compose 项目时，直接拒绝写入 `.env` 或启动子进程（如需显式放行，可传入 `--unsafe-allow-primary-state`）。
-- **环境诊断（`wtlane doctor`）**：覆盖 6 大类检查 —— Git `.gitignore` 保护与孤儿记录（支持安全原子化的 `--fix`）、Docker Compose 静态隔离检查、`package.json`/`Makefile`/`pyproject.toml` 中的硬编码端口检测、驱动连通性与权限检查、代理/`portless` 就绪状态以及 `.localhost` DNS 与 IPv4/IPv6 回环绑定检测。
-- **全局孤儿资源回收（`wtlane gc`）**：自动回收因 worktree 被直接删除（`rm -rf`）而残留的 PostgreSQL、SQLite、Redis、Docker Compose 实例、portless 别名及内置代理路由。
-- **只读 MCP 服务器（`wtlane mcp`）**：基于 Node 22 原生实现的 JSON-RPC 2.0 stdio 服务器，零副作用且内置严格的密钥与 URI 脱敏，专为 Claude Code、Codex 与 Antigravity 打造。
+```text
+  Worktree A (feat/billing)             Worktree B (fix/auth)
+  slot 0 · ports 40000..40009           slot 1 · ports 40010..40019
+               \                                     /
+                v                                   v
+  +---------------------------------------------------------------+
+  |                            wtlane                             |
+  |   端口槽位池   |   分层 .env 注入   |   主库防呆熔断           |
+  +---------------------------------------------------------------+
+          |                                               |
+          v                                               v
+  +---------------------------+       +-------------------------------+
+  |  四大隔离状态驱动          |       |  本地反向代理 (mode = "auto") |
+  |  - Postgres (TEMPLATE)    |       |  优先复用 portless HTTPS      |
+  |  - SQLite (WAL 在线备份)   |       |    或降级内置 :1355 (HTTP/WS) |
+  |  - Redis (db_index 租约)   |       +-------------------------------+
+  |  - Compose (!override)    |                       |
+  +---------------------------+                       v
+                                        feat-billing.localhost
+                                        fix-auth.localhost
+```
 
-## CLI 命令速查表
+## 声明式 `wtlane.toml` 示例
 
-| 命令                                                                                                                     | 说明                                                                   |
-| ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
-| `wtlane init [--with-wt] [--force] [--json]`                                                                             | 扫描项目并生成 `wtlane.toml`（可选输出 Worktrunk hooks）               |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 分配端口、初始化状态驱动、注册代理路由并生成隔离环境变量               |
-| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | 销毁隔离状态、注销路由、释放端口并清理环境变量文件                     |
-| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | 查看 worktree 列表、端口、状态资源、代理后端及 `.localhost` URL        |
-| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--json]`                                        | 输出隔离环境变量（支持 `eval "$(wtlane env)"`）                        |
-| `wtlane exec [--worktree <path>] [--no-auto-up] -- <cmd...>`                                                             | 在内存中注入隔离环境变量并运行任意命令                                 |
-| `wtlane proxy start\|stop\|status\|logs`                                                                                 | 管理本地 HTTP/WS 反向代理（`portless` 或内置 `:1355`）                 |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | 回收已删除 git worktree 遗留的孤儿资源与代理路由                       |
-| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | 诊断 `.gitignore`、Compose、脚本硬编码端口、驱动、代理与本地回环健康度 |
-| `wtlane mcp [--worktree <path>]`                                                                                         | 启动只读 JSON-RPC 2.0 MCP stdio 服务器                                 |
+所有字段均由 `version = 1` Schema 严格校验（[完整配置参考](./docs/configuration.md)）：
+
+```toml
+version = 1
+
+[project]
+name = "acme-app"
+
+[ports]
+pool = [40000, 59999]
+slot_size = 10
+
+[ports.services]
+web = 0
+api = 1
+redis = 2
+
+[env]
+base_files = [".env"]
+output_mode = "file"
+target = ".env.wtlane"
+protect_main_db = true
+
+[env.vars]
+PORT = "{{ports.web}}"
+API_PORT = "{{ports.api}}"
+API_URL = "{{routes.api.url}}"
+CORS_ORIGINS = "{{routes.web.url}}"
+
+[state.db]
+driver = "postgres"
+strategy = "template"
+prefix = "wtlane_acme_"
+template = "acme_template"
+
+[state.infra]
+driver = "docker-compose"
+compose_files = ["docker-compose.yml"]
+project_name_prefix = "wtlane_acme_"
+
+[[state.infra.services.redis.ports]]
+container = 6379
+port_ref = "redis"
+
+[proxy]
+mode = "auto"
+port = 1355
+
+[routes.web]
+subdomain = "{{worktree.slug}}"
+port_ref = "web"
+
+[routes.api]
+subdomain = "api-{{worktree.slug}}"
+port_ref = "api"
+```
+
+## CLI 速查表
+
+| 命令                                                                                                                     | 说明                                                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `wtlane init [--with-wt] [--force] [--json]`                                                                             | 扫描项目并生成 `wtlane.toml`（可选输出 Worktrunk 钩子）           |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--force-terminate] [--unsafe-allow-primary-state] [--json]` | 分配端口、拉起隔离状态驱动、注册路由并输出环境变量                |
+| `wtlane down [--worktree <path>] [--keep-state] [--json]`                                                                | 销毁隔离状态、注销路由、释放端口并清理环境文件                    |
+| `wtlane status [--all] [--worktree <path>] [--json]`                                                                     | 查看活跃工作区、端口、状态资源、代理后端和 `.localhost` 域名      |
+| `wtlane env [--worktree <path>] [--shell bash\|zsh\|fish\|dotenv\|json] [--unsafe-allow-primary-state] [--json]`         | 导出隔离环境变量（`eval "$(wtlane env)"`）                        |
+| `wtlane exec [--worktree <path>] [--no-auto-up] [--unsafe-allow-primary-state] -- <cmd...>`                              | 在内存中注入隔离环境变量并执行任意命令                            |
+| `wtlane proxy start [--port <port>] [--json] \| stop [--json] \| status [--json] \| logs [--lines <count>]`              | 管理本地 HTTP/WS 反向代理（`portless` 或内置 `:1355`）            |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]`                                                                       | 回收已删除 worktree 遗留的僵尸库、Compose 栈、端口与路由          |
+| `wtlane doctor [--worktree <path>] [--fix] [--json]`                                                                     | 体检 `.gitignore`、Compose 安全、硬编码端口、驱动、代理与双栈回环 |
+| `wtlane mcp [--worktree <path>]`                                                                                         | 启动严格只读的 JSON-RPC 2.0 MCP stdio 服务                        |
 
 ## MCP 接入（Claude Code / Codex / Antigravity）
 
-`wtlane mcp` 通过 stdio 运行严格只读的 MCP 服务器，暴露 4 个工具：`wtlane_status`、`wtlane_env`、`wtlane_routes`、`wtlane_doctor`。系统会自动对敏感键名（如 `API_KEY`、`DB_PASSWORD` 等）、API 令牌（`sk-`、`ghp_`、`xoxb-`、`Basic`、PEM）以及包含凭据的 URI（`scheme://***:***@host/...`）进行脱敏处理。
+`wtlane mcp` 提供 4 个**严格只读**工具——不写文件、不拉起守护进程、不改动全局注册表：
+
+- `wtlane_status` — 查询活跃工作区、分配端口、脱敏后的状态元数据与健康度
+- `wtlane_env` — 预览当前隔离环境变量，自动脱敏 `PGPASSWORD`、带凭据/Secret Webhook URL、libpq 密码与 API Token
+- `wtlane_routes` — 列出活跃 `.localhost` 路由及当前反向代理后端状态
+- `wtlane_doctor` — 执行 6 大类只读环境体检
 
 **Claude Code**（`.mcp.json` 或 `~/.claude.json`）：
 
@@ -112,18 +242,16 @@ args = ["mcp"]
 }
 ```
 
-关于 Worktrunk、`portless`、Docker Compose 与 MCP 的详细集成方案，请参阅 [集成指南](./docs/integrations.md)（英文）。
-
-## 文档
+## 文档与示例
 
 - [快速上手指南](./docs/quickstart.md)（英文）
 - [配置参考（`wtlane.toml` v1）](./docs/configuration.md)（英文）
-- [生态集成（Worktrunk、portless、Docker Compose、MCP）](./docs/integrations.md)（英文）
-- [全栈示例（`examples/fullstack-demo/`）](./examples/fullstack-demo/README.md)（英文）
+- [生态集成指南（Worktrunk、`portless`、Docker Compose、MCP）](./docs/integrations.md)（英文）
+- [零依赖全栈示例（`examples/fullstack-demo/`）](./examples/fullstack-demo/)（英文）
 
 ## 本地开发
 
-环境要求：**Node.js 22.12+** 与 **pnpm**。
+需要 **Node.js 22.12+** 和 **pnpm**：
 
 ```sh
 pnpm install
@@ -131,8 +259,6 @@ pnpm lint
 pnpm typecheck
 pnpm test
 pnpm build
-./dist/cli.js --version
-./dist/cli.js --help
 ```
 
 ## 许可证
