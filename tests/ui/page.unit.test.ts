@@ -6,12 +6,13 @@ describe("Control Tower SPA page renderer", () => {
   const sampleCsrf = "a".repeat(64);
   const sampleNonce = "dGVzdG5vbmNlMTIzNDU2Nw==";
 
-  it("renders a self-contained HTML page strictly under 35 KB UTF-8", () => {
+  it("renders a self-contained HTML page strictly under 35 KB UTF-8 (within 34 KB target)", () => {
     const html = renderControlTowerPage(sampleCsrf, sampleNonce);
     const bytes = Buffer.byteLength(html, "utf8");
 
     expect(bytes).toBeGreaterThan(2_048);
     expect(bytes).toBeLessThan(35 * 1024);
+    expect(bytes).toBeLessThanOrEqual(34 * 1024);
   });
 
   it("contains zero external CDN or font URLs (only standard SVG xmlns)", () => {
@@ -64,17 +65,54 @@ describe("Control Tower SPA page renderer", () => {
     // Key UI landmarks, endpoints, and safe link/CSRF wiring.
     expect(html).toContain("Control Tower");
     expect(html).toContain("Active Lanes");
-    expect(html).toContain("Listening Ports");
-    expect(html).toContain("Requests (60s)");
-    expect(html).toContain("Live Traffic Stream");
+    expect(html).toContain("Managed Processes");
+    expect(html).toContain("Requests · 60s");
+    expect(html).toContain("Live Traffic");
     expect(html).toContain("GC Cleanup");
     expect(html).toContain("/api/events");
     expect(html).toContain("/api/snapshot");
     expect(html).toContain("/api/gc/preview");
     expect(html).toContain("/api/gc");
+    expect(html).toContain("/logs/stream");
+    expect(html).toContain("/env-snippet");
+    expect(html).toContain("/reset");
+    expect(html).toContain("/down");
+    expect(html).toContain("/doctor");
     expect(html).toContain("X-Wtlane-Token");
     expect(html).toContain("noopener noreferrer");
     expect(html).toContain("tabular-nums");
+    // Zero arbitrary command execution / Start / Restart endpoints
+    expect(html).not.toMatch(/\/(start|restart|exec)\b/);
+  });
+
+  it("enforces v0.4.0 light-dark() theme tokens, WCAG AA ANSI palette, and visual guardrails", () => {
+    const html = renderControlTowerPage(sampleCsrf, sampleNonce);
+
+    // Native light-dark() deduplicated theme system
+    expect(html).toContain("color-scheme:light dark");
+    expect(html).toContain(':root[data-theme="light"]{color-scheme:light}');
+    expect(html).toContain(':root[data-theme="dark"]{color-scheme:dark}');
+    expect(html).toContain("light-dark(");
+
+    // WCAG AA >= 4.5:1 light/dark ANSI & tertiary text colors
+    expect(html).toContain("#A16207");
+    expect(html).toContain("#0E7490");
+    expect(html).toContain("#8B8B94");
+
+    // Typography & reduced-motion constraints (weights strictly 400/500/600)
+    expect(html).not.toMatch(/font-weight\s*:\s*700/);
+    expect(html).toContain("prefers-reduced-motion:reduce");
+
+    // 680px shared drawer, KV cards, Primary Reset DB aria-disabled lock, and Cancel-focused dual modals
+    expect(html).toContain("min(680px,100vw)");
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('role="log"');
+    expect(html).toContain('"aria-disabled":"true"');
+    expect(html).toContain("Primary-DB Fuse");
+    expect(html).toContain("SIGTERM ▸ 5s ▸ ");
+    expect(html).toContain("SIGKILL");
+    expect(html).toContain("alertdialog");
+    expect(html).toContain('$("mc").focus?.()');
   });
 
   it("produces 100% syntactically valid JavaScript in every inline <script> block", () => {

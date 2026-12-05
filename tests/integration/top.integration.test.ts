@@ -322,7 +322,7 @@ describe("wtlane top end-to-end integration", () => {
     expect(exitCode).toBe(EXIT_OK);
     expect(plainStdout).not.toContain(ANSI_ENTER_ALT_SCREEN);
     expect(plainStdout).toContain("scope: repo: demo-app");
-    expect(plainStdout).toContain(`web:${webPort}●`);
+    expect(plainStdout).toContain(`◌web:${webPort} ext`);
     expect(plainStdout).toContain(`api:${apiPort}○`);
     expect(plainStdout).toContain("/health");
     expect(plainStdout).not.toContain("secret_top_token");

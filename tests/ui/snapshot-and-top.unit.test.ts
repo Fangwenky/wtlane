@@ -294,23 +294,183 @@ describe("renderTopFrame", () => {
     expect(output).toContain("1 active · 1 stopped · 1 orphaned");
     expect(output).toContain("Ports: 1 listening");
     expect(output).toContain("Req/60s: 12");
-    expect(output).toContain("REPO / SLUG");
-    expect(output).toContain("SOURCE");
-    expect(output).toContain("HEALTH");
+    expect(output).toContain("ST");
+    expect(output).toContain("LANE");
+    expect(output).toContain("SLOT");
+    expect(output).toContain("PROCS");
     expect(output).toContain("PORTS");
-    expect(output).toContain("ROUTES");
-    expect(output).toContain("STATE");
     expect(output).toContain("REQ/60s");
-    expect(output).toContain("*demo/feat-top");
-    expect(output).toContain("web:14000●");
+    expect(output).toContain("* ●  demo/feat-top");
+    expect(output).toContain("web:14000");
     expect(output).toContain("api:14001○");
-    expect(output).toContain("http://feat-top.localhost:1355");
-    expect(output).toContain("pg:wtlane_demo_top, redis:db2");
     // Only the first 5 of 7 recent requests are shown.
     expect(output).toContain("/req-1");
     expect(output).toContain("/req-5");
     expect(output).not.toContain("/req-6");
     expect(output).not.toContain("/req-7");
+  });
+
+  it("uses strictly standard ANSI 16-color SGR with zero background fills, fixed 10-line log pane, and in-place confirm bar", () => {
+    const base = makeSampleSnapshot();
+    const lanes = base.repos.flatMap((r) => r.lanes);
+    const activeLane = lanes[0];
+    if (!activeLane) {
+      throw new Error("Expected active lane");
+    }
+    const laneWithExt = {
+      ...activeLane,
+      ports: [
+        ...activeLane.ports,
+        { service: "ext", port: 14099, listening: true, latency_ms: 1, unmanaged: true },
+      ],
+    };
+    const snapshot: ControlTowerSnapshot = {
+      ...base,
+      lanes: [laneWithExt, ...lanes.slice(1)],
+    };
+
+    const forbiddenAnsiRe = new RegExp(
+      `${String.fromCharCode(0x1b)}\\[(?:4[0-7]|48|38;5|38;2|10[0-7]|7)[;m]`,
+    );
+
+    const baseLive = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+    });
+    // Selected cursor › in bold yellow + lane name bold; zero background fills or 256-color codes
+    expect(baseLive).toContain("\x1b[1;33m›\x1b[0m");
+    expect(baseLive).toContain("◌:14099 ext");
+    expect(baseLive).not.toMatch(forbiddenAnsiRe);
+
+    // In-place confirmation replaces the bottom legend row without changing total line count
+    const confirmLive = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      pendingConfirm: { kind: "down", lane: laneWithExt },
+    });
+    expect(confirmLive.split("\n").length).toBe(baseLive.split("\n").length);
+    expect(confirmLive).toContain("Stop");
+    expect(confirmLive).toContain(":14099 external, not touched");
+    expect(confirmLive).toContain("[y/");
+    expect(confirmLive).not.toMatch(forbiddenAnsiRe);
+
+    // NO_COLOR mode emits zero ANSI escapes while preserving › cursor and alignment
+    const noColorLive = renderTopFrame(snapshot, {
+      color: false,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+    });
+    expect(noColorLive).not.toContain("\x1b");
+    expect(noColorLive).toContain(" › ●  demo/feat-top");
+
+    // Fixed 10-line log pane: 0 lines, 3 lines, and 12 lines all render identical total row count
+    // and never shift table row positions above the log pane
+    const baseLaneRowIndex = baseLive.split("\n").findIndex((l) => l.includes("demo/deleted-wt"));
+    const logs0 = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      expandedLogs: { workspaceId: laneWithExt.workspace_id, slug: laneWithExt.slug, lines: [] },
+    });
+    const logs3 = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      expandedLogs: {
+        workspaceId: laneWithExt.workspace_id,
+        slug: laneWithExt.slug,
+        commandDisplay: "pnpm dev",
+        lines: ["\x1b[32mok\x1b[0m", "\x1b[48;5;196m\x1b[31merr\x1b[0m", "plain"],
+      },
+    });
+    const logs12 = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      expandedLogs: {
+        workspaceId: laneWithExt.workspace_id,
+        slug: laneWithExt.slug,
+        commandDisplay: "pnpm dev",
+        lines: Array.from({ length: 12 }, (_, idx) => `line-${idx + 1}`),
+      },
+    });
+
+    expect(logs0.split("\n").length).toBe(logs3.split("\n").length);
+    expect(logs3.split("\n").length).toBe(logs12.split("\n").length);
+    expect(logs3.split("\n").findIndex((l) => l.includes("demo/deleted-wt"))).toBe(
+      baseLaneRowIndex,
+    );
+    expect(logs3).toContain("── logs · feat-top · pnpm dev ");
+    expect(logs3).toContain("10 lines · live ──");
+    // Background 48;5;196 stripped from log output too
+    expect(logs3).not.toMatch(forbiddenAnsiRe);
+  });
+
+  it("strips non-CSI escapes (RIS, charset, unclosed OSC) and C1 8-bit controls in logs and notices under both color and NO_COLOR", () => {
+    const base = makeSampleSnapshot();
+    const lanes = base.repos.flatMap((r) => r.lanes);
+    const activeLane = lanes[0];
+    if (!activeLane) {
+      throw new Error("Expected active lane");
+    }
+    const snapshot: ControlTowerSnapshot = { ...base, lanes };
+    const c1ControlRe = new RegExp(`[${String.fromCharCode(0x80)}-${String.fromCharCode(0x9f)}]`);
+    const evilLines = [
+      "\x1bc\x1b(0alpha\x1b]52;c;abc",
+      "before\x9b2Jafter\x85mid",
+      "\x1b[32mok\x1b[0m-\x1bc\x1b(0\x9b2Jclean\x1b]8;;http://evil",
+    ];
+
+    const noColorFrame = renderTopFrame(snapshot, {
+      color: false,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      notice: "Stopped \x1bc\x1b(0\x9b2Jfeat-top\x1b]52;c;leak",
+      expandedLogs: {
+        workspaceId: activeLane.workspace_id,
+        slug: activeLane.slug,
+        lines: evilLines,
+      },
+    });
+    expect(noColorFrame).not.toContain("\x1b");
+    expect(noColorFrame).not.toMatch(c1ControlRe);
+    expect(noColorFrame).toContain("alpha");
+    expect(noColorFrame).toContain("beforeaftermid");
+    expect(noColorFrame).toContain("ok-clean");
+    expect(noColorFrame).toContain("Stopped feat-top");
+    expect(noColorFrame).not.toContain("52;c;");
+    expect(noColorFrame).not.toContain("2J");
+
+    const colorFrame = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      notice: "Stopped \x1bc\x1b(0\x9b2Jfeat-top\x1b]52;c;leak",
+      expandedLogs: {
+        workspaceId: activeLane.workspace_id,
+        slug: activeLane.slug,
+        lines: evilLines,
+      },
+    });
+    expect(colorFrame).not.toMatch(c1ControlRe);
+    expect(colorFrame).not.toContain("\x1bc");
+    expect(colorFrame).not.toContain("\x1b(0");
+    expect(colorFrame).not.toContain("52;c;");
+    expect(colorFrame).not.toContain("2J");
+    expect(colorFrame).not.toContain("http://evil");
+    // Valid 16-color SGR is preserved in color mode and terminated with reset
+    expect(colorFrame).toContain("\x1b[32mok\x1b[0m-clean\x1b[0m");
+    expect(colorFrame).toContain("Stopped feat-top");
   });
 
   it("shows concise hint when telemetry_available is false", () => {
@@ -549,22 +709,22 @@ describe("runTopInteractive", () => {
     // Initial selection is lane 0 (`feat-top`). Move down via Arrow Down (`\x1b[B`) -> lane 1 (`paused-branch`).
     stdin.emit("data", "\x1b[B");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain(">demo/paused-branch");
+    expect(chunks[chunks.length - 1]).toContain(" › ○  demo/paused-branch");
 
     // Move down via `j` -> lane 2 (`deleted-wt`), then up via `k` -> lane 1 (`paused-branch`).
     stdin.emit("data", "j");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain(">demo/deleted-wt");
+    expect(chunks[chunks.length - 1]).toContain(" › ✕  demo/deleted-wt");
     stdin.emit("data", "k");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain(">demo/paused-branch");
+    expect(chunks[chunks.length - 1]).toContain(" › ○  demo/paused-branch");
 
-    // Toggle log expansion with `l` -> expands last 10 redacted lines for `paused-branch`.
+    // Toggle log expansion with `l` -> expands fixed 10-line redacted log pane for `paused-branch`.
     stdin.emit("data", "l");
     await new Promise((r) => setTimeout(r, 20));
     const logExpandedFrame = chunks[chunks.length - 1] ?? "";
     expect(readLogSlugs).toEqual(["paused-branch"]);
-    expect(logExpandedFrame).toContain("Logs: paused-branch (proc-123)");
+    expect(logExpandedFrame).toContain("── logs · paused-branch · proc-123");
     expect(logExpandedFrame).toContain("postgres://***:***@db.local:5432/app");
     expect(logExpandedFrame).not.toContain("TopSecretPass");
     expect(logExpandedFrame).not.toContain("sk-proj-TopLogSecret123456789");
@@ -576,13 +736,16 @@ describe("runTopInteractive", () => {
     // Collapse logs via Enter (`\r`).
     stdin.emit("data", "\r");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).not.toContain("Logs: paused-branch");
+    expect(chunks[chunks.length - 1]).not.toContain("── logs · paused-branch");
 
-    // `d` shows confirmation prompt; `n` cancels without stopping.
+    // `d` replaces bottom legend bar in-place with confirmation prompt; `n` cancels without stopping.
+    const preConfirmLines = (chunks[chunks.length - 1] ?? "").split("\n").length;
     stdin.emit("data", "d");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain('Confirm: stop lane "paused-branch"');
-    expect(chunks[chunks.length - 1]).toContain("[y/N]");
+    const confirmDownFrame = chunks[chunks.length - 1] ?? "";
+    expect(confirmDownFrame.split("\n").length).toBe(preConfirmLines);
+    expect(confirmDownFrame).toContain("Stop paused-branch?");
+    expect(confirmDownFrame).toContain("[y/N]");
     stdin.emit("data", "n");
     await new Promise((r) => setTimeout(r, 20));
     expect(stoppedSlugs).toEqual([]);
@@ -594,10 +757,11 @@ describe("runTopInteractive", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(stoppedSlugs).toEqual(["paused-branch"]);
 
-    // `g` shows GC confirmation; `n` cancels; `g` then `y` executes GC.
+    // `g` shows in-place GC confirmation; `n` cancels; `g` then `y` executes GC.
     stdin.emit("data", "g");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain("Confirm: run orphan GC");
+    expect(chunks[chunks.length - 1]).toContain("Reclaim 1 orphan (all repos)?");
+    expect(chunks[chunks.length - 1]).toContain("[y/N]");
     stdin.emit("data", "n");
     await new Promise((r) => setTimeout(r, 20));
     expect(gcScopes).toEqual([]);
@@ -642,9 +806,9 @@ describe("runTopInteractive", () => {
     await new Promise((r) => setTimeout(r, 20));
     stdin.emit("data", "d");
     await new Promise((r) => setTimeout(r, 20));
-    expect(chunks[chunks.length - 1]).toContain(
-      `Confirm: stop lane "${primaryLane.slug}" (zero-zombie down) (primary: databases preserved)? [y/N]`,
-    );
+    expect(chunks[chunks.length - 1]).toContain(`Stop ${primaryLane.slug}?`);
+    expect(chunks[chunks.length - 1]).toContain("(primary: databases preserved)");
+    expect(chunks[chunks.length - 1]).toContain("[y/N]");
 
     stdin.emit("data", "n");
     await new Promise((r) => setTimeout(r, 20));
