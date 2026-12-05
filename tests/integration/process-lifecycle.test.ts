@@ -1,8 +1,9 @@
-import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { createProgram } from "../../src/cli/program.js";
@@ -16,12 +17,94 @@ import {
 import { probePort } from "../../src/ui/probe.js";
 import {
   ensureWorkspaceArtifactDir,
+  resolveRegistryPath,
   resolveWorkspaceLogsDir,
   resolveWorkspaceProcsDir,
   XdgPathSecurityError,
 } from "../../src/utils/xdg.js";
 
 const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+async function getLatestMtimeMs(dir: string): Promise<number> {
+  let latest = 0;
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      latest = Math.max(latest, await getLatestMtimeMs(fullPath));
+    } else {
+      const st = await stat(fullPath);
+      latest = Math.max(latest, st.mtimeMs);
+    }
+  }
+  return latest;
+}
+
+async function ensureBuiltCliPath(): Promise<string> {
+  const cliPath = path.join(REPO_ROOT, "dist", "cli.js");
+  const daemonPath = path.join(REPO_ROOT, "dist", "proxy-daemon.js");
+  let needsBuild = false;
+  try {
+    const [cliStat, daemonStat, latestSrcMtime] = await Promise.all([
+      stat(cliPath),
+      stat(daemonPath),
+      getLatestMtimeMs(path.join(REPO_ROOT, "src")),
+    ]);
+    if (cliStat.mtimeMs < latestSrcMtime || daemonStat.mtimeMs < latestSrcMtime) {
+      needsBuild = true;
+    }
+  } catch {
+    needsBuild = true;
+  }
+
+  if (needsBuild) {
+    const tsupBin = path.join(REPO_ROOT, "node_modules", ".bin", "tsup");
+    await execFileAsync(tsupBin, [], { cwd: REPO_ROOT, encoding: "utf8" });
+  }
+  return cliPath;
+}
+
+function spawnCliSubprocess(
+  cliPath: string,
+  args: readonly string[],
+  opts: { cwd: string; env: NodeJS.ProcessEnv },
+): Promise<{
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", reject);
+    child.once("close", (exitCode, signal) => {
+      resolve({ exitCode, signal, stdout, stderr });
+    });
+  });
+}
+
+function expectPidEsrch(pid: number): void {
+  let caughtCode: string | undefined;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    caughtCode = (error as NodeJS.ErrnoException).code;
+  }
+  expect(caughtCode).toBe("ESRCH");
+}
 
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   const res = await execFileAsync("git", [...args], { cwd, encoding: "utf8" });
@@ -496,5 +579,144 @@ setInterval(tick, 100);
         env: fixture.env,
       }),
     ).rejects.toThrow(XdgPathSecurityError);
+  });
+
+  it("real dist/cli.js subprocess: wtlane down --json exits 0 without unsettled top-level await, kills parent+grandchild, and cleans .env.wtlane + registry", async () => {
+    const cliPath = await ensureBuiltCliPath();
+    const fixture = await makeGitWorkspaceFixture();
+
+    // Configure .env.wtlane output so we can assert complete file cleanup on `wtlane down`.
+    await writeFile(
+      path.join(fixture.linkedDir, "wtlane.toml"),
+      [
+        "version = 1",
+        "",
+        "[project]",
+        'name = "proc-cli-e2e"',
+        "",
+        "[env]",
+        'output_mode = "file"',
+        'target = ".env.wtlane"',
+        "",
+        "[ports]",
+        "pool = [18000, 18999]",
+        "slot_size = 10",
+        "",
+        "[ports.services]",
+        'web = { offset = 0, env = "PORT" }',
+        "",
+        "[proxy]",
+        'mode = "off"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const grandchildPidFile = path.join(fixture.rootDir, "cli-grandchild.pid");
+    const grandchildScript = path.join(fixture.rootDir, "cli-grandchild.mjs");
+    const parentScript = path.join(fixture.rootDir, "cli-parent.mjs");
+
+    await writeFile(
+      grandchildScript,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+      "utf8",
+    );
+    await writeFile(
+      parentScript,
+      `import { spawn } from "node:child_process";
+const gc = spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: "inherit" });
+gc.on("exit", (code) => process.exit(code ?? 0));
+`,
+      "utf8",
+    );
+
+    // 1. Start background daemon + grandchild via real compiled `node dist/cli.js exec --daemon --json`.
+    const execRes = await spawnCliSubprocess(
+      cliPath,
+      ["exec", "--daemon", "--json", "--", process.execPath, parentScript],
+      { cwd: fixture.linkedDir, env: fixture.env },
+    );
+    expect(execRes.exitCode).toBe(0);
+    const execEnvelope = JSON.parse(execRes.stdout) as {
+      ok: boolean;
+      data: {
+        mode: string;
+        proc_id: string;
+        pid: number;
+        pgid: number;
+        child_pid?: number;
+      };
+    };
+    expect(execEnvelope.ok).toBe(true);
+    expect(execEnvelope.data.mode).toBe("daemon");
+    expect(execEnvelope.data.pid).toBeGreaterThan(1);
+    cleanupPids.push(execEnvelope.data.pgid);
+
+    // Wait until grandchild is spawned and alive.
+    const grandchildReady = await waitFor(async () => {
+      try {
+        const raw = (await readFile(grandchildPidFile, "utf8")).trim();
+        return /^\d+$/.test(raw);
+      } catch {
+        return false;
+      }
+    }, 10_000);
+    expect(grandchildReady).toBe(true);
+
+    const grandchildPid = Number.parseInt((await readFile(grandchildPidFile, "utf8")).trim(), 10);
+    cleanupPids.push(grandchildPid);
+    expect(isPidAlive(execEnvelope.data.pid)).toBe(true);
+    expect(isPidAlive(grandchildPid)).toBe(true);
+
+    // Confirm `.env.wtlane` and registry entry exist before `wtlane down`.
+    const envFilePath = path.join(fixture.linkedDir, ".env.wtlane");
+    await expect(stat(envFilePath)).resolves.toBeDefined();
+    const registryPath = resolveRegistryPath({ stateDir: fixture.stateDir });
+    const regBefore = JSON.parse(await readFile(registryPath, "utf8")) as {
+      workspaces: Record<string, unknown>;
+    };
+    expect(Object.keys(regBefore.workspaces).length).toBeGreaterThanOrEqual(1);
+
+    // 2. Run `node dist/cli.js down --json` as an isolated standalone Node process.
+    const downRes = await spawnCliSubprocess(cliPath, ["down", "--json"], {
+      cwd: fixture.linkedDir,
+      env: fixture.env,
+    });
+
+    expect(downRes.exitCode).toBe(0);
+    expect(downRes.signal).toBeNull();
+    expect(downRes.stderr).not.toMatch(/unsettled top-level await/i);
+
+    const downEnvelope = JSON.parse(downRes.stdout) as {
+      ok: boolean;
+      data: {
+        workspace_state: string;
+        stopped_procs: Array<{ proc_id: string; pid: number; status: string }>;
+      };
+    };
+    expect(downEnvelope.ok).toBe(true);
+    expect(downEnvelope.data.workspace_state).toBe("removed");
+    expect(downEnvelope.data.stopped_procs).toHaveLength(1);
+    expect(downEnvelope.data.stopped_procs[0]?.proc_id).toBe(execEnvelope.data.proc_id);
+    expect(["stopped", "killed"]).toContain(downEnvelope.data.stopped_procs[0]?.status);
+
+    // Confirm parent/daemon and grandchild both return ESRCH (zero surviving processes).
+    const allReaped = await waitFor(
+      () => !isPidAlive(execEnvelope.data.pid) && !isPidAlive(grandchildPid),
+      5_000,
+    );
+    expect(allReaped).toBe(true);
+    expectPidEsrch(execEnvelope.data.pid);
+    expectPidEsrch(grandchildPid);
+
+    // Confirm `.env.wtlane` and registry entry were completely cleaned up.
+    await expect(stat(envFilePath)).rejects.toMatchObject({ code: "ENOENT" });
+    const regAfter = JSON.parse(await readFile(registryPath, "utf8")) as {
+      workspaces: Record<string, unknown>;
+    };
+    expect(Object.keys(regAfter.workspaces)).toHaveLength(0);
   });
 });
