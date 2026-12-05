@@ -15,6 +15,7 @@ import {
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
+import { runBootstrap } from "../core/bootstrap.js";
 import { runDoctor } from "../core/doctor.js";
 import { runGc } from "../core/gc.js";
 import {
@@ -27,6 +28,7 @@ import {
   runUp,
 } from "../core/orchestrator.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
+import { runTrust } from "../core/trust.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
 import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
 import { runHook } from "../hooks/index.js";
@@ -133,6 +135,16 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     name: "ui",
     description:
       "Launch or stop the local web Control Tower dashboard (builtin proxy, portless alias, or standalone loopback)",
+  },
+  {
+    name: "trust",
+    description:
+      "Approve, inspect, or revoke repository hook/script trust fingerprints in trust.json",
+  },
+  {
+    name: "bootstrap",
+    description:
+      "Hydrate a linked worktree with .worktreeinclude files, CoW node_modules, and trusted post_create hook",
   },
 ] as const;
 
@@ -476,6 +488,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--unsafe-allow-primary-state",
       "Allow writing env even if linked worktree points to primary database state",
     )
+    .option("--skip-bootstrap", "Skip automatic worktree bootstrap (files, CoW deps, and hooks)")
     .option("--json", "Output machine-readable JSON envelope")
     .action(
       async (cmdOpts: {
@@ -485,6 +498,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         proxy?: boolean;
         forceTerminate?: boolean;
         unsafeAllowPrimaryState?: boolean;
+        skipBootstrap?: boolean;
         json?: boolean;
       }) => {
         const asJson = Boolean(cmdOpts.json);
@@ -498,6 +512,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             noProxy: cmdOpts.proxy === false,
             forceTerminate: Boolean(cmdOpts.forceTerminate),
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+            skipBootstrap: Boolean(cmdOpts.skipBootstrap),
           });
 
           emitWarnings(result.warnings);
@@ -587,12 +602,17 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--keep-state",
       "Keep isolated state resources intact while cleaning env files and releasing ports",
     )
+    .option(
+      "--volumes",
+      "Also remove project-scoped Docker Compose named volumes (-v; never removes external volumes)",
+    )
     .option("--json", "Output machine-readable JSON envelope")
     .action(
       async (cmdOpts: {
         worktree?: string;
         config?: string;
         keepState?: boolean;
+        volumes?: boolean;
         json?: boolean;
       }) => {
         const asJson = Boolean(cmdOpts.json);
@@ -603,6 +623,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             registry: registryOpts,
             env: baseEnv,
             keepState: Boolean(cmdOpts.keepState),
+            volumes: Boolean(cmdOpts.volumes),
           });
 
           emitWarnings(result.warnings);
@@ -1067,6 +1088,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             orphans: result.orphans,
             cleaned: result.cleanedWorkspaces,
             retained: result.retainedWorkspaces,
+            ...(result.dockerOrphans ? { docker_orphans: result.dockerOrphans } : {}),
+            ...(result.cleanedDockerOrphans
+              ? { cleaned_docker_orphans: result.cleanedDockerOrphans }
+              : {}),
             failures: result.failures,
             proxy_reloaded: result.proxyReloaded,
           };
@@ -1566,6 +1591,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .passThroughOptions()
     .allowUnknownOption(true)
     .option("--no-up", "Skip running wtlane up after creating the git worktree")
+    .option("--skip-bootstrap", "Skip automatic worktree bootstrap during wtlane up")
     .option("--json", "Output machine-readable JSON envelope")
     .argument("<path>", "Path for the new git worktree")
     .argument(
@@ -1576,9 +1602,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (
         targetPath: string,
         rawGitArgs: string[],
-        cmdOpts: { up?: boolean; json?: boolean },
+        cmdOpts: { up?: boolean; skipBootstrap?: boolean; json?: boolean },
       ) => {
         let noUp = cmdOpts.up === false;
+        let skipBootstrap = Boolean(cmdOpts.skipBootstrap);
         let asJson = Boolean(cmdOpts.json);
         const forwardedGitArgs: string[] = [];
         let pastSeparator = false;
@@ -1591,6 +1618,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           }
           if (!pastSeparator && arg === "--no-up") {
             noUp = true;
+            continue;
+          }
+          if (!pastSeparator && arg === "--skip-bootstrap") {
+            skipBootstrap = true;
             continue;
           }
           if (!pastSeparator && arg === "--json") {
@@ -1606,6 +1637,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             gitArgs: forwardedGitArgs,
             cwd: baseCwd,
             noUp,
+            skipBootstrap,
             env: baseEnv,
             registry: registryOpts,
           });
@@ -1962,6 +1994,157 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           setExitCode(EXIT_OK);
         } catch (error) {
           handleCommandError("ui", asJson, error);
+        }
+      },
+    );
+
+  // 17. trust
+  program
+    .command("trust")
+    .description(getSubcommandDescription("trust"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--revoke", "Revoke the stored trust fingerprint for this repository")
+    .option("--status", "Show current repository hook trust status and fingerprint details")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: {
+        worktree?: string;
+        config?: string;
+        revoke?: boolean;
+        status?: boolean;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          if (cmdOpts.revoke && cmdOpts.status) {
+            throw new CliError("INVALID_ARGUMENT", "--revoke cannot be combined with --status.");
+          }
+
+          const result = await runTrust({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            env: baseEnv,
+            ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+            ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+            revoke: Boolean(cmdOpts.revoke),
+            status: Boolean(cmdOpts.status),
+          });
+
+          const workspace = toWorkspaceInfo(result.worktree);
+          const ev = result.evaluation;
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope("trust", workspace, {
+              action: result.action,
+              status: ev.status,
+              allowed: ev.allowed,
+              revoked: result.revoked,
+              repo_key: ev.repoKey,
+              config_source: ev.configSource,
+              config_path: ev.configPath,
+              canonical_config_path: ev.canonicalConfigPath,
+              fingerprint: ev.fingerprint,
+              stored_fingerprint: ev.storedFingerprint,
+              trusted_at: ev.trustedAt,
+              trust_path: ev.trustPath,
+              commands: ev.commands,
+              message: ev.message,
+            });
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            writeStdout(`Trust status: ${ev.status} (config_source=${ev.configSource})\n`);
+            if (ev.configPath) {
+              writeStdout(`  Config:      ${ev.configPath}\n`);
+            }
+            if (ev.fingerprint) {
+              writeStdout(`  Fingerprint: sha256:${ev.fingerprint}\n`);
+            }
+            if (ev.storedFingerprint && ev.storedFingerprint !== ev.fingerprint) {
+              writeStdout(`  Stored:      sha256:${ev.storedFingerprint}\n`);
+            }
+            if (ev.commands.length > 0) {
+              writeStdout("  Commands:\n");
+              for (const cmd of ev.commands) {
+                writeStdout(`    - ${cmd.label}: ${cmd.command}\n`);
+              }
+            }
+            if (result.action === "trusted") {
+              writeStdout(`Approved repository hooks in ${ev.trustPath}\n`);
+            } else if (result.action === "revoked") {
+              writeStdout(`Revoked repository hook trust in ${ev.trustPath}\n`);
+            } else {
+              writeStdout(`${ev.message}\n`);
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("trust", asJson, error);
+        }
+      },
+    );
+
+  // 18. bootstrap
+  program
+    .command("bootstrap")
+    .description(getSubcommandDescription("bootstrap"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--force", "Re-run bootstrap even if this worktree was already bootstrapped")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (cmdOpts: { worktree?: string; config?: string; force?: boolean; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const result = await runBootstrap({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            force: Boolean(cmdOpts.force),
+            registry: registryOpts,
+            env: baseEnv,
+          });
+
+          emitWarnings(result.warnings);
+          const workspace = toWorkspaceInfo(result.worktree);
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "bootstrap",
+              workspace,
+              {
+                status: result.status,
+                ...(result.skippedReason ? { skipped_reason: result.skippedReason } : {}),
+                copied_files: result.copiedFiles,
+                skipped_files: result.skippedFiles,
+                deps: result.deps,
+                ...(result.postCreate ? { post_create: result.postCreate } : {}),
+                bootstrapped_at: result.bootstrappedAt,
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (result.status === "skipped") {
+            const reasonText =
+              result.skippedReason === "primary_worktree"
+                ? "primary worktree is always skipped"
+                : "worktree already bootstrapped (pass --force to re-run)";
+            writeStdout(`Bootstrap skipped for "${result.worktree.baseSlug}": ${reasonText}\n`);
+          } else {
+            writeStdout(
+              `Bootstrapped worktree "${result.worktree.baseSlug}" (${result.worktree.path})\n`,
+            );
+            writeStdout(`  Copied files: ${result.copiedFiles.length}\n`);
+            writeStdout(`  Deps (${result.deps.mode}): ${result.deps.action}\n`);
+            if (result.postCreate) {
+              const statusLabel = result.postCreate.executed
+                ? `executed (${result.postCreate.durationMs ?? 0}ms)`
+                : `skipped (${result.postCreate.skippedReason ?? "untrusted"})`;
+              writeStdout(`  post_create: ${statusLabel}\n`);
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("bootstrap", asJson, error);
         }
       },
     );

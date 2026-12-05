@@ -64,6 +64,12 @@ import {
   resolveWorkspaceArtifactDir,
   WORKSPACE_ID_PATTERN,
 } from "../utils/xdg.js";
+import {
+  type BootstrapHookExecution,
+  type BootstrapResult,
+  executeTrustedBootstrapHook,
+  runBootstrap,
+} from "./bootstrap.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
 import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
 import {
@@ -78,6 +84,7 @@ import {
   type ResourceMetadata,
   type WorkspaceRegistryEntry,
 } from "./registry-schema.js";
+import { evaluateRepoTrust, TRUST_APPROVAL_HINT } from "./trust.js";
 import {
   detectWorktree,
   type GitWorktreeEntry,
@@ -180,6 +187,7 @@ export interface UpOptions extends CommonWorkflowOptions {
   readonly forceTerminate?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
   readonly noProxy?: boolean;
+  readonly skipBootstrap?: boolean;
 }
 
 export interface UpResult {
@@ -202,6 +210,8 @@ export interface UpResult {
   readonly env: Record<string, string>;
   readonly delivery: DeliverEnvResult;
   readonly lifecycleCommands?: readonly LifecycleCommandExecution[];
+  readonly bootstrap?: BootstrapResult;
+  readonly postUpHook?: BootstrapHookExecution;
   readonly warnings: readonly string[];
 }
 
@@ -412,6 +422,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ports: allocation.ports,
       resources: reservedResources,
       routes: existing?.routes ?? {},
+      ...(existing?.bootstrapped_at ? { bootstrapped_at: existing.bootstrapped_at } : {}),
       config_source: configSource,
       artifact_storage: artifactStorage,
       updated_at: now,
@@ -579,6 +590,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           repoCommonDir: worktree.gitCommonDir,
           isPrimary: true,
           ports: allocation.ports,
+          portsPool: config.ports.pool,
+          slotSize: config.ports.slot_size,
           portEnvVars: buildPortEnvVars(config, allocation.ports),
           baseVars,
           hostEnv,
@@ -601,6 +614,30 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         }
       }
     } else {
+      // Evaluate repository trust gate before running repository-declared migrate_cmd / seed_cmd.
+      const repoTrust = await evaluateRepoTrust({
+        config,
+        configSource,
+        configPath,
+        repoKey,
+        worktree,
+        stateOptions: registryOptions,
+        configPathOptions: {
+          env: hostEnv,
+          homeDir: options.homeDir,
+          configDir: options.configDir,
+        },
+      });
+      const hasStateLifecycleCmds =
+        Object.keys(repoTrust.scripts.migrate_cmds).length > 0 ||
+        Object.keys(repoTrust.scripts.seed_cmds).length > 0;
+      const skipLifecycleCommands = !repoTrust.allowed && hasStateLifecycleCmds;
+      if (skipLifecycleCommands) {
+        driverWarnings.push(
+          `Skipped untrusted repository lifecycle commands (migrate_cmd/seed_cmd). ${TRUST_APPROVAL_HINT}.`,
+        );
+      }
+
       for (const [stateName, stateConfig] of stateEntries) {
         const driver = driverRegistry.get(stateConfig.driver, stateName);
         const existingMeta = preExistingResources[stateName];
@@ -617,6 +654,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           repoCommonDir: worktree.gitCommonDir,
           isPrimary: worktree.isPrimary,
           ports: allocation.ports,
+          portsPool: config.ports.pool,
+          slotSize: config.ports.slot_size,
           portEnvVars: buildPortEnvVars(config, allocation.ports),
           baseVars,
           hostEnv,
@@ -624,6 +663,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           existingMeta,
           reservedMeta,
           forceTerminate: Boolean(options.forceTerminate),
+          ...(skipLifecycleCommands ? { skipLifecycleCommands: true } : {}),
           artifactStorage,
           ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
@@ -718,6 +758,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       proxy_backend: proxyResolution.kind,
       ...(sanitizedFallbackReason ? { proxy_fallback_reason: sanitizedFallbackReason } : {}),
       ...(plannedAliases.length > 0 ? { aliases: plannedAliases } : {}),
+      ...(originalEntry?.bootstrapped_at ? { bootstrapped_at: originalEntry.bootstrapped_at } : {}),
       config_source: configSource,
       artifact_storage: artifactStorage,
       updated_at: now,
@@ -728,6 +769,32 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 
     // Step 6: Deliver env file and register portless routes (builtin reloads after Phase 2 commit).
     const delivery = await deliverEnvFile(worktree.path, config, rendered);
+
+    // Step 6b: First-time worktree bootstrap (skipped on primary, if already bootstrapped, or with --skip-bootstrap).
+    let bootstrapResult: BootstrapResult | undefined;
+    let effectiveBootstrappedAt = originalEntry?.bootstrapped_at;
+    if (!worktree.isPrimary && !options.skipBootstrap && !effectiveBootstrappedAt) {
+      bootstrapResult = await runBootstrap({
+        worktree,
+        config,
+        configSource,
+        resolvedConfigPath: configPath,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+        repoKey,
+        existingBootstrappedAt: effectiveBootstrappedAt,
+        hookEnv: { ...hostEnv, ...rendered.mergedVars },
+        registry: registryOptions,
+        env: hostEnv,
+        skipRegistryWrite: true,
+      });
+      if (bootstrapResult.warnings.length > 0) {
+        driverWarnings.push(...bootstrapResult.warnings);
+      }
+      if (bootstrapResult.bootstrappedAt) {
+        effectiveBootstrappedAt = bootstrapResult.bootstrappedAt;
+      }
+    }
 
     let registeredAliases: readonly string[] = [];
     if (proxyResolution.kind === "portless" && routeTargets.length > 0) {
@@ -763,6 +830,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 
     const committedEntry: WorkspaceRegistryEntry = {
       ...nextEntry,
+      ...(effectiveBootstrappedAt ? { bootstrapped_at: effectiveBootstrappedAt } : {}),
       ...(registeredAliases.length > 0 ? { aliases: [...registeredAliases] } : {}),
     };
 
@@ -804,6 +872,28 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         });
     }
 
+    // Step 8: Optional trusted `bootstrap.post_up` hook (skipped on primary worktree or if --skip-bootstrap).
+    let postUpHook: BootstrapHookExecution | undefined;
+    if (!worktree.isPrimary && !options.skipBootstrap && config.bootstrap?.post_up) {
+      const hookRes = await executeTrustedBootstrapHook({
+        step: "post_up",
+        command: config.bootstrap.post_up,
+        worktree,
+        config,
+        configSource,
+        configPath,
+        repoKey,
+        env: { ...hostEnv, ...rendered.mergedVars },
+        registryOptions,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+      });
+      postUpHook = hookRes.execution;
+      if (hookRes.warnings.length > 0) {
+        driverWarnings.push(...hookRes.warnings);
+      }
+    }
+
     const warnings = [...driverWarnings, ...rendered.warnings, ...fuse.warnings];
 
     return {
@@ -828,6 +918,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       ...(executedLifecycleCommands.length > 0
         ? { lifecycleCommands: executedLifecycleCommands }
         : {}),
+      ...(bootstrapResult ? { bootstrap: bootstrapResult } : {}),
+      ...(postUpHook ? { postUpHook } : {}),
       warnings,
     };
   } catch (error) {
@@ -838,6 +930,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 
 export interface DownOptions extends CommonWorkflowOptions {
   readonly keepState?: boolean;
+  readonly volumes?: boolean;
 }
 
 export interface DownResult {
@@ -852,6 +945,7 @@ export interface DownResult {
   readonly unregisteredAliases: readonly string[];
   readonly proxyReloaded: boolean;
   readonly cleanup: CleanupEnvResult;
+  readonly preDownHook?: BootstrapHookExecution;
   readonly warnings: readonly string[];
 }
 
@@ -887,12 +981,34 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const keptResources: Record<string, ResourceMetadata> = {};
   const teardownWarnings: string[] = [];
   const unregisteredAliases: string[] = [];
+  let preDownHook: BootstrapHookExecution | undefined;
   let cleanup: CleanupEnvResult = {
     outputMode: resolved?.config.env.output_mode ?? "none",
     cleaned: false,
     targetPath: null,
     warnings: [],
   };
+
+  // Run trusted `bootstrap.pre_down` hook before tearing down state resources (never on primary worktree).
+  if (!worktree.isPrimary && resolved?.config.bootstrap?.pre_down) {
+    const hookRes = await executeTrustedBootstrapHook({
+      step: "pre_down",
+      command: resolved.config.bootstrap.pre_down,
+      worktree,
+      config: resolved.config,
+      configSource: resolved.configSource,
+      configPath: resolved.configPath,
+      repoKey: resolved.repoKey,
+      env: hostEnv,
+      registryOptions,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+    });
+    preDownHook = hookRes.execution;
+    if (hookRes.warnings.length > 0) {
+      teardownWarnings.push(...hookRes.warnings);
+    }
+  }
 
   // Unlocked external I/O phase: unregister proxy aliases, teardown external
   // state drivers (unless --keep-state), and clean managed env files without
@@ -953,6 +1069,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
           hostEnv,
           registry: registrySnapshot,
           existingMeta: resMeta,
+          downVolumes: Boolean(options.volumes),
           artifactStorage: effectiveArtifactStorage,
           ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
@@ -1050,6 +1167,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     unregisteredAliases,
     proxyReloaded,
     cleanup,
+    ...(preDownHook ? { preDownHook } : {}),
     warnings: [...teardownWarnings, ...cleanup.warnings],
   };
 }
@@ -1366,6 +1484,8 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
       repoCommonDir: worktree.gitCommonDir,
       isPrimary: worktree.isPrimary,
       ports,
+      portsPool: config.ports.pool,
+      slotSize: config.ports.slot_size,
       portEnvVars: buildPortEnvVars(config, ports),
       baseVars,
       hostEnv,

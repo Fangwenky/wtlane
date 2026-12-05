@@ -17,7 +17,11 @@ export {
 export {
   ARTIFACT_STORAGES,
   type ArtifactStorage,
+  BOOTSTRAP_DEPS_MODES,
+  type BootstrapDepsMode,
+  COMPOSE_PORTS_MODES,
   CONFIG_SOURCES,
+  type ComposePortsMode,
   type ConfigSource,
   DEFAULT_PORT_POOL,
   DEFAULT_PROXY_DOMAIN,
@@ -31,6 +35,10 @@ export {
   GLOBAL_CONFIG_FILENAME,
   HOOK_MODES,
   type HookMode,
+  PG_ON_TEMPLATE_BUSY_MODES,
+  PG_URL_SCHEMA_STYLES,
+  type PgOnTemplateBusyMode,
+  type PgUrlSchemaStyle,
   PROXY_MODES,
   type ProxyMode,
   REPO_CONFIGS_DIRNAME,
@@ -119,11 +127,14 @@ export {
 } from "./loader.js";
 export {
   type EffectiveConfigResolution,
+  isTrustedSidecarConfigFile,
   type ResolveConfigWorktreeInput,
   type ResolveEffectiveConfigOptions,
   resolveEffectiveConfig,
 } from "./resolver.js";
 export {
+  type BootstrapConfig,
+  bootstrapConfigSchema,
   type DockerComposePortMappingConfig,
   type DockerComposeServiceConfig,
   type DockerComposeStateConfig,

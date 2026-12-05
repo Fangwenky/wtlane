@@ -108,6 +108,7 @@ export interface WtAddOptions {
   readonly gitArgs?: readonly string[];
   readonly cwd?: string;
   readonly noUp?: boolean;
+  readonly skipBootstrap?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly registry?: RegistryOptions;
 }
@@ -156,6 +157,7 @@ export async function runWtAdd(options: WtAddOptions): Promise<WtAddResult> {
   try {
     const upResult = await runUp({
       worktreePath: canonicalTarget,
+      skipBootstrap: Boolean(options.skipBootstrap),
       registry: options.registry,
       env: options.env,
     });

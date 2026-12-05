@@ -75,7 +75,7 @@ export interface DetectedStateSignals {
 
 export interface AutoIsolatedStateSummary {
   readonly stateName: string;
-  readonly driver: "postgres" | "sqlite" | "redis";
+  readonly driver: "postgres" | "sqlite" | "redis" | "docker-compose";
   readonly strategy: string;
   readonly urlEnv?: string;
   readonly source?: string;
@@ -85,6 +85,7 @@ export interface ProjectDetectionResult {
   readonly projectName: string;
   readonly hasPackageJson: boolean;
   readonly hasPyprojectToml: boolean;
+  readonly hasUvLock?: boolean;
   readonly hasEnvExample: boolean;
   readonly hasEnvFile: boolean;
   readonly hasEnvLocal: boolean;
@@ -409,6 +410,15 @@ export function describeAutoIsolatedStates(
     });
   }
 
+  if (detection.composeFile) {
+    summaries.push({
+      stateName: "infra",
+      driver: "docker-compose",
+      strategy: "ports-auto",
+      source: detection.composeFile,
+    });
+  }
+
   return summaries;
 }
 
@@ -557,7 +567,7 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
 
   const detectedState = await detectStateSignals(rootDir, mergedEnvValues, knownEnvKeys);
 
-  // 4. Docker Compose file detection
+  // 4. Docker Compose & uv.lock detection
   let composeFile: string | null = null;
   for (const candidate of COMPOSE_CANDIDATES) {
     if (await fileExistsInsideRoot(rootDir, candidate)) {
@@ -565,6 +575,7 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
       break;
     }
   }
+  const hasUvLock = hasPyprojectToml && (await fileExistsInsideRoot(rootDir, "uv.lock"));
 
   const resolvedProjectName = projectName ?? sanitizeProjectIdentifier(path.basename(rootDir));
 
@@ -584,6 +595,7 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
     projectName: resolvedProjectName,
     hasPackageJson,
     hasPyprojectToml,
+    hasUvLock,
     hasEnvExample,
     hasEnvFile,
     hasEnvLocal,
@@ -759,8 +771,9 @@ export function renderInitConfigToml(
       : 10;
   const includeApiService = detection.hasApiService && slotSize >= 2;
 
+  const includeManualComposeProjectName = !(autoIsolate && Boolean(detection.composeFile));
   const vars = buildDetectedEnvVars(detection, {
-    includeManualComposeProjectName: true,
+    includeManualComposeProjectName,
     includeApiService,
   });
 
@@ -842,6 +855,13 @@ export function renderInitConfigToml(
           'mode = "db-index"',
           `url_env = ${tomlString(item.urlEnv ?? "REDIS_URL")}`,
         );
+      } else if (item.driver === "docker-compose") {
+        lines.push(
+          'driver = "docker-compose"',
+          `compose_files = [${tomlString(item.source ?? detection.composeFile ?? "docker-compose.yml")}]`,
+          `project_name_prefix = ${tomlString(`${WTLANE_DB_PREFIX}${prefixSegment}`)}`,
+          'ports_mode = "auto"',
+        );
       }
     }
   } else if (isGlobal) {
@@ -867,7 +887,7 @@ export function renderInitConfigToml(
     );
   }
 
-  if (detection.composeFile) {
+  if (detection.composeFile && !autoIsolate) {
     lines.push(
       "",
       "# Optional Docker Compose isolation driver (uncomment to manage Compose via wtlane).",
@@ -876,6 +896,16 @@ export function renderInitConfigToml(
       '# driver = "docker-compose"',
       `# compose_files = [${tomlString(detection.composeFile)}]`,
       `# project_name_prefix = ${tomlString(`${WTLANE_DB_PREFIX}${prefixSegment}`)}`,
+      '# ports_mode = "auto"',
+    );
+  }
+
+  if (detection.hasPyprojectToml && detection.hasUvLock) {
+    lines.push(
+      "",
+      "# Python uv project detected (.venv is never CoW-copied; uncomment to hydrate offline):",
+      "# [bootstrap]",
+      '# post_create = "uv sync --frozen --offline"',
     );
   }
 

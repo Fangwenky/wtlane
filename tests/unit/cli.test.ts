@@ -66,7 +66,7 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 16 expected subcommands with none left unimplemented", () => {
+  it("registers all 18 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -86,6 +86,8 @@ describe("wtlane CLI skeleton", () => {
       "wt",
       "top",
       "ui",
+      "trust",
+      "bootstrap",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });

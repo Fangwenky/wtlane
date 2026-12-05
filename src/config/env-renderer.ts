@@ -841,8 +841,8 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
     }
   }
 
-  // Automatically inject `COMPOSE_PROJECT_NAME` from docker-compose state entries
-  // when not explicitly overridden in `[env.vars]` (evaluated next).
+  // Automatically inject `COMPOSE_PROJECT_NAME` and `WTLANE_PORT_<SVC>_<CONTAINER>`
+  // from docker-compose state entries when not explicitly overridden in `[env.vars]` (evaluated next).
   for (const [stateName, stateDef] of Object.entries(config.state)) {
     if (stateDef.driver === "docker-compose") {
       const stateVars = stateContext[stateName];
@@ -853,6 +853,19 @@ export function renderEnv(input: RenderEnvInput): RenderEnvResult {
         !Object.hasOwn(overrideVars, "COMPOSE_PROJECT_NAME")
       ) {
         overrideVars.COMPOSE_PROJECT_NAME = projectName;
+      }
+      const composePorts = stateVars?.ports;
+      if (typeof composePorts === "object" && composePorts !== null) {
+        for (const [portKey, portVal] of Object.entries(composePorts)) {
+          // Only auto-export `<svc>_<container>` entries as `WTLANE_PORT_<SVC>_<CONTAINER>`.
+          if (!/_\d+$/.test(portKey)) {
+            continue;
+          }
+          const envKey = `WTLANE_PORT_${portKey.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`;
+          if (ENV_VAR_NAME_PATTERN.test(envKey) && !Object.hasOwn(overrideVars, envKey)) {
+            overrideVars[envKey] = portVal;
+          }
+        }
       }
     }
   }

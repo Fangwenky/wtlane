@@ -52,6 +52,10 @@ export interface DriverContext {
   readonly isPrimary: boolean;
   /** Allocated host ports for this workspace (keyed by `[ports.services]` name). */
   readonly ports?: Readonly<Record<string, number>>;
+  /** Configured port pool `[start, end]` for worktree slot calculations (e.g. Compose auto-remap). */
+  readonly portsPool?: readonly [number, number];
+  /** Configured port slot size for worktree slot calculations. */
+  readonly slotSize?: number;
   /** Explicit `[ports.services.<name>].env` bindings for child processes such as Docker Compose. */
   readonly portEnvVars?: Readonly<Record<string, string>>;
   /** Base environment variables loaded from primary worktree `env.base_files`. */
@@ -66,6 +70,10 @@ export interface DriverContext {
   readonly reservedMeta?: ResourceMetadata;
   /** Allows terminating active connections on a PG template DB on error 55006. */
   readonly forceTerminate?: boolean;
+  /** Explicitly removes project-scoped Docker Compose named volumes on teardown (`down --volumes` / `gc`). */
+  readonly downVolumes?: boolean;
+  /** When true, skips executing repository-declared `migrate_cmd` / `seed_cmd` (e.g. untrusted repo hooks). */
+  readonly skipLifecycleCommands?: boolean;
   /** Where managed runtime artifacts are stored (`"worktree"` for repo configs, `"state-dir"` for sidecar/zero-config). */
   readonly artifactStorage?: ArtifactStorage;
   /** Per-workspace artifact directory under `$WTLANE_STATE_DIR/workspaces/<workspaceId>` when `artifactStorage === "state-dir"`. */

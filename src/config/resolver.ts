@@ -1,4 +1,4 @@
-import { access } from "node:fs/promises";
+import { access, lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "../cli/output.js";
 import {
@@ -57,6 +57,44 @@ function isPathInsideDir(parentDir: string, candidatePath: string): boolean {
 }
 
 /**
+ * Verifies that `candidatePath` is a genuine regular (non-symlink) file whose
+ * canonical `realpath` resides strictly inside the non-symlink `reposDir`
+ * sidecar directory. Prevents symlinked `--config` or sidecar files pointing
+ * to untrusted repository configs from being misclassified as trusted sidecars.
+ */
+export async function isTrustedSidecarConfigFile(
+  reposDir: string,
+  candidatePath: string,
+): Promise<boolean> {
+  const resolvedReposDir = path.resolve(reposDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+  if (!isPathInsideDir(resolvedReposDir, resolvedCandidate)) {
+    return false;
+  }
+
+  try {
+    const [dirStat, fileStat] = await Promise.all([
+      lstat(resolvedReposDir),
+      lstat(resolvedCandidate),
+    ]);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return false;
+    }
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      return false;
+    }
+
+    const [realReposDir, realCandidate] = await Promise.all([
+      realpath(resolvedReposDir),
+      realpath(resolvedCandidate),
+    ]);
+    return isPathInsideDir(realReposDir, realCandidate);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Unified 4-layer configuration resolver:
  * 1. Explicit `--config <path>` (fails immediately if missing)
  * 2. Repository-local `<worktree>/wtlane.toml` -> `<primaryWorktree>/wtlane.toml`
@@ -96,7 +134,7 @@ export async function resolveEffectiveConfig(
 
     const config = await loadWtlaneConfig(resolvedExplicit, globalConfig);
     const reposDir = resolveRepoConfigsDir(pathOpts);
-    const isSidecar = isPathInsideDir(reposDir, resolvedExplicit);
+    const isSidecar = await isTrustedSidecarConfigFile(reposDir, resolvedExplicit);
 
     return {
       config,
@@ -136,9 +174,11 @@ export async function resolveEffectiveConfig(
   const sidecarPath = resolveRepoSidecarConfigPath(repoKey, pathOpts);
   if (await fileExists(sidecarPath)) {
     const config = await loadWtlaneConfig(sidecarPath, globalConfig);
+    const reposDir = resolveRepoConfigsDir(pathOpts);
+    const isVerifiedSidecar = await isTrustedSidecarConfigFile(reposDir, sidecarPath);
     return {
       config,
-      configSource: "sidecar",
+      configSource: isVerifiedSidecar ? "sidecar" : "repo",
       configPath: sidecarPath,
       artifactStorage: "state-dir",
       globalConfig,

@@ -1,14 +1,22 @@
+import { execFile } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import path from "node:path";
-import { type ArtifactStorage, WTLANE_CONFIG_FILENAME } from "../config/constants.js";
+import { promisify } from "node:util";
+import {
+  type ArtifactStorage,
+  WTLANE_CONFIG_FILENAME,
+  WTLANE_DB_PREFIX,
+} from "../config/constants.js";
 import { loadBaseEnvFiles } from "../config/env-renderer.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { loadWtlaneConfig } from "../config/loader.js";
 import type { WtlaneConfig } from "../config/schema.js";
 import {
+  type ComposeCommandRunner,
   createDefaultDriverRegistry,
   type DriverContext,
   type DriverRegistry,
+  sanitizeComposeHostEnv,
 } from "../drivers/index.js";
 import {
   createDefaultProxyManager,
@@ -66,6 +74,19 @@ export interface GcOptions {
   readonly proxyManager?: ProxyManager;
   /** Optional filesystem check override (primarily for deterministic EACCES/EPERM testing). */
   readonly pathChecker?: PathAccessChecker;
+  /** Optional Docker CLI runner override for label-based orphan GC scanning and testing. */
+  readonly dockerRunner?: ComposeCommandRunner;
+  /** Skip Docker label fallback scan when set to false (defaults to true). */
+  readonly scanDockerLabels?: boolean;
+}
+
+export interface GcDockerLabelOrphan {
+  readonly project_name: string;
+  readonly workspace_id?: string;
+  readonly worktree_path?: string;
+  readonly repo_common_dir?: string;
+  readonly containers: readonly string[];
+  readonly volumes: readonly string[];
 }
 
 export interface GcOrphanSummary {
@@ -119,9 +140,445 @@ export interface GcResult {
   readonly orphans: readonly GcOrphanSummary[];
   readonly cleanedWorkspaces: readonly GcCleanedWorkspace[];
   readonly retainedWorkspaces: readonly GcRetainedWorkspace[];
+  readonly dockerOrphans?: readonly GcDockerLabelOrphan[];
+  readonly cleanedDockerOrphans?: readonly GcDockerLabelOrphan[];
   readonly failures: readonly GcFailureItem[];
   readonly warnings: readonly string[];
   readonly proxyReloaded: boolean;
+}
+
+const execFileAsync = promisify(execFile);
+const VALID_DOCKER_PROJECT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
+async function defaultGcDockerRunner(
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  const result = await execFileAsync(command, [...args], {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(options.env ? { env: options.env } : {}),
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? 15_000,
+    maxBuffer: 5 * 1024 * 1024,
+  });
+  return {
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
+}
+
+function parseDockerLabelsField(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (typeof raw === "string") {
+    for (const pair of raw.split(",")) {
+      const eqIdx = pair.indexOf("=");
+      if (eqIdx === -1) {
+        continue;
+      }
+      const key = pair.slice(0, eqIdx).trim();
+      const val = pair.slice(eqIdx + 1).trim();
+      if (key.length > 0) {
+        out[key] = val;
+      }
+    }
+  } else if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === "string") {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function parseNdjsonObjects(stdout: string): Record<string, unknown>[] {
+  const items: Record<string, unknown>[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        items.push(parsed as Record<string, unknown>);
+      }
+    } catch {
+      // Ignore malformed lines
+    }
+  }
+  return items;
+}
+
+async function scanAndCleanDockerLabelOrphans(params: {
+  readonly dockerRunner: ComposeCommandRunner;
+  readonly hostEnv: NodeJS.ProcessEnv;
+  readonly activeRegistryWorkspaces: Readonly<Record<string, WorkspaceRegistryEntry>>;
+  readonly currentWorktree: WorktreeInfo | null;
+  readonly scope: "repo" | "all";
+  readonly pathChecker: PathAccessChecker;
+  readonly dryRun: boolean;
+  readonly force: boolean;
+  readonly warnings: string[];
+  readonly failures: GcFailureItem[];
+}): Promise<{
+  readonly dockerOrphans: GcDockerLabelOrphan[];
+  readonly cleanedDockerOrphans: GcDockerLabelOrphan[];
+}> {
+  const {
+    dockerRunner,
+    hostEnv,
+    activeRegistryWorkspaces,
+    currentWorktree,
+    scope,
+    pathChecker,
+    dryRun,
+    force,
+    warnings,
+    failures,
+  } = params;
+
+  const sanitizedEnv = sanitizeComposeHostEnv(hostEnv);
+
+  let psStdout = "";
+  let volStdout = "";
+  try {
+    const psRes = await dockerRunner(
+      "docker",
+      ["ps", "-a", "--filter", "label=com.wtlane.managed=true", "--format", "{{json .}}"],
+      { env: sanitizedEnv, timeoutMs: 15_000 },
+    );
+    psStdout = psRes.stdout;
+    const volRes = await dockerRunner(
+      "docker",
+      ["volume", "ls", "--filter", "label=com.wtlane.managed=true", "--format", "{{json .}}"],
+      { env: sanitizedEnv, timeoutMs: 15_000 },
+    );
+    volStdout = volRes.stdout;
+  } catch {
+    // Docker CLI or daemon unavailable: gracefully skip label fallback scan.
+    return { dockerOrphans: [], cleanedDockerOrphans: [] };
+  }
+
+  interface LabelGroup {
+    readonly projectName: string;
+    workspaceId?: string;
+    worktreePath?: string;
+    repoCommonDir?: string;
+    readonly containers: string[];
+    readonly volumes: string[];
+  }
+
+  const groups = new Map<string, LabelGroup>();
+
+  const addGroupResource = (
+    labels: Record<string, string>,
+    kind: "container" | "volume",
+    resourceId: string,
+  ): void => {
+    // Guardrail 1: com.wtlane.managed === "true" and valid com.wtlane.project
+    if (labels["com.wtlane.managed"] !== "true") {
+      return;
+    }
+    const projectName = labels["com.wtlane.project"]?.trim() ?? "";
+    if (
+      !projectName ||
+      projectName.length > 63 ||
+      !VALID_DOCKER_PROJECT_PATTERN.test(projectName)
+    ) {
+      return;
+    }
+    // Guardrail 2: project name strictly starts with `wtlane_`
+    if (!projectName.startsWith(WTLANE_DB_PREFIX)) {
+      return;
+    }
+
+    // Hard volume guardrail (P0): never delete fixed-name shared volumes or cross-project volumes.
+    if (kind === "volume") {
+      if (!resourceId.startsWith(`${projectName}_`)) {
+        warnings.push(
+          `Skipped Docker volume "${resourceId}" for project "${projectName}": volume name does not start with "${projectName}_" (refusing to delete fixed-name or shared volume).`,
+        );
+        return;
+      }
+      const composeProjectLabel = labels["com.docker.compose.project"]?.trim();
+      if (composeProjectLabel && composeProjectLabel !== projectName) {
+        warnings.push(
+          `Skipped Docker volume "${resourceId}" for project "${projectName}": com.docker.compose.project="${composeProjectLabel}" does not match "${projectName}".`,
+        );
+        return;
+      }
+    }
+
+    const repoCommonDir = labels["com.wtlane.repo_common_dir"]?.trim() || undefined;
+    let group = groups.get(projectName);
+    if (!group) {
+      group = {
+        projectName,
+        workspaceId: labels["com.wtlane.workspace_id"]?.trim() || undefined,
+        worktreePath: labels["com.wtlane.worktree_path"]?.trim() || undefined,
+        repoCommonDir,
+        containers: [],
+        volumes: [],
+      };
+      groups.set(projectName, group);
+    } else {
+      if (!group.workspaceId && labels["com.wtlane.workspace_id"]?.trim()) {
+        group.workspaceId = labels["com.wtlane.workspace_id"].trim();
+      }
+      if (!group.worktreePath && labels["com.wtlane.worktree_path"]?.trim()) {
+        group.worktreePath = labels["com.wtlane.worktree_path"].trim();
+      }
+      if (!group.repoCommonDir && repoCommonDir) {
+        group.repoCommonDir = repoCommonDir;
+      }
+    }
+
+    if (kind === "container" && !group.containers.includes(resourceId)) {
+      group.containers.push(resourceId);
+    } else if (kind === "volume" && !group.volumes.includes(resourceId)) {
+      group.volumes.push(resourceId);
+    }
+  };
+
+  for (const item of parseNdjsonObjects(psStdout)) {
+    const id = typeof item.ID === "string" ? item.ID.trim() : "";
+    if (!id) {
+      continue;
+    }
+    const labels = parseDockerLabelsField(item.Labels ?? item.labels);
+    addGroupResource(labels, "container", id);
+  }
+
+  for (const item of parseNdjsonObjects(volStdout)) {
+    const name = typeof item.Name === "string" ? item.Name.trim() : "";
+    if (!name) {
+      continue;
+    }
+    const labels = parseDockerLabelsField(item.Labels ?? item.labels);
+    // Double-check volume is not external / belongs to managed wtlane_ project
+    addGroupResource(labels, "volume", name);
+  }
+
+  // Active registry project names & workspace IDs
+  const activeWorkspaceIds = new Set<string>(Object.keys(activeRegistryWorkspaces));
+  const activeProjectNames = new Set<string>();
+  for (const entry of Object.values(activeRegistryWorkspaces)) {
+    for (const res of Object.values(entry.resources)) {
+      if (res.project_name) {
+        activeProjectNames.add(res.project_name);
+      }
+    }
+  }
+
+  const canonicalCurrentRepoCommonDir = currentWorktree
+    ? await canonicalizePath(currentWorktree.gitCommonDir)
+    : null;
+  const labelRepoWorktreesCache = new Map<string, readonly GitWorktreeEntry[] | null>();
+
+  async function resolveRepoWorktreesForGroup(
+    repoCommonDir: string,
+  ): Promise<readonly GitWorktreeEntry[] | null> {
+    const canonicalRepoDir = await canonicalizePath(repoCommonDir);
+    if (
+      currentWorktree &&
+      canonicalCurrentRepoCommonDir &&
+      canonicalRepoDir === canonicalCurrentRepoCommonDir
+    ) {
+      return currentWorktree.worktrees;
+    }
+    if (labelRepoWorktreesCache.has(canonicalRepoDir)) {
+      return labelRepoWorktreesCache.get(canonicalRepoDir) ?? null;
+    }
+
+    const probeDirs = [repoCommonDir, path.dirname(repoCommonDir)];
+    for (const dir of probeDirs) {
+      if (await pathExists(dir, pathChecker)) {
+        try {
+          const list = await listGitWorktrees(dir);
+          labelRepoWorktreesCache.set(canonicalRepoDir, list);
+          return list;
+        } catch {
+          // Try next probe directory.
+        }
+      }
+    }
+
+    labelRepoWorktreesCache.set(canonicalRepoDir, null);
+    return null;
+  }
+
+  const dockerOrphans: GcDockerLabelOrphan[] = [];
+  const cleanedDockerOrphans: GcDockerLabelOrphan[] = [];
+
+  for (const group of Array.from(groups.values()).sort((a, b) =>
+    a.projectName.localeCompare(b.projectName),
+  )) {
+    // Guardrail 3a: must NOT belong to an active registry workspace or active project
+    if (group.workspaceId && activeWorkspaceIds.has(group.workspaceId)) {
+      continue;
+    }
+    if (activeProjectNames.has(group.projectName)) {
+      continue;
+    }
+
+    // Scope isolation (P1-1): in repo-scoped GC, only touch groups belonging to the current repo.
+    if (scope === "repo") {
+      if (!canonicalCurrentRepoCommonDir) {
+        warnings.push(
+          `Skipped Docker label orphan "${group.projectName}": unable to determine current repository common dir in repo-scoped GC.`,
+        );
+        continue;
+      }
+      if (!group.repoCommonDir) {
+        warnings.push(
+          `Skipped Docker label orphan "${group.projectName}": missing com.wtlane.repo_common_dir label (fail-closed in repo-scoped GC).`,
+        );
+        continue;
+      }
+      const canonicalGroupRepo = await canonicalizePath(group.repoCommonDir);
+      if (canonicalGroupRepo !== canonicalCurrentRepoCommonDir) {
+        continue;
+      }
+    }
+
+    // Fail-closed (P1-1): never delete a group lacking com.wtlane.worktree_path.
+    if (!group.worktreePath) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}": missing com.wtlane.worktree_path label (fail-closed protection).`,
+      );
+      continue;
+    }
+
+    // Guardrail 3b: inspect worktree_path disk existence, git worktree list, and `git worktree lock`
+    const canonicalWtPath = await canonicalizePath(group.worktreePath);
+    const accessRes = await pathChecker(group.worktreePath);
+    if (accessRes.state === "error") {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): unable to inspect worktree directory (${accessRes.message}).`,
+      );
+      continue;
+    }
+
+    // Verify git worktree lock / live status via the owning repository's git common dir (fail-closed if unverifiable).
+    if (!group.repoCommonDir) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): missing com.wtlane.repo_common_dir label; unable to verify git worktree lock status (fail-closed protection).`,
+      );
+      continue;
+    }
+
+    const repoWorktrees = await resolveRepoWorktreesForGroup(group.repoCommonDir);
+    if (repoWorktrees === null) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): unable to query git worktree list for "${group.repoCommonDir}" to verify lock status (fail-closed protection).`,
+      );
+      continue;
+    }
+
+    const repoMatch = repoWorktrees.find((wt) => wt.path === canonicalWtPath);
+    if (repoMatch?.locked) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
+      );
+      continue;
+    }
+
+    if (accessRes.state === "exists") {
+      // Directory still exists: verify whether it is still a live git worktree (or locked)
+      let isLiveOrLocked = false;
+      if (repoMatch && !repoMatch.prunable) {
+        isLiveOrLocked = true;
+      } else {
+        try {
+          const liveWorktrees = await listGitWorktrees(group.worktreePath);
+          const matched = liveWorktrees.find((wt) => wt.path === canonicalWtPath);
+          if (matched?.locked) {
+            warnings.push(
+              `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
+            );
+            isLiveOrLocked = true;
+          } else if (matched && !matched.prunable) {
+            isLiveOrLocked = true;
+          }
+        } catch {
+          // Not inside a valid git worktree -> eligible for cleanup
+        }
+      }
+      if (isLiveOrLocked) {
+        continue;
+      }
+    }
+
+    const orphanRecord: GcDockerLabelOrphan = {
+      project_name: group.projectName,
+      ...(group.workspaceId ? { workspace_id: group.workspaceId } : {}),
+      ...(group.worktreePath ? { worktree_path: group.worktreePath } : {}),
+      ...(group.repoCommonDir ? { repo_common_dir: group.repoCommonDir } : {}),
+      containers: [...group.containers],
+      volumes: [...group.volumes],
+    };
+    dockerOrphans.push(orphanRecord);
+
+    if (dryRun) {
+      continue;
+    }
+
+    // Guardrail 4: Strict removal order — FIRST remove containers, THEN remove volumes.
+    let containerRemoveFailed = false;
+    if (group.containers.length > 0) {
+      try {
+        await dockerRunner("docker", ["rm", "-f", ...group.containers], {
+          env: sanitizedEnv,
+          timeoutMs: 60_000,
+        });
+      } catch (error) {
+        containerRemoveFailed = true;
+        failures.push({
+          workspace_id: group.workspaceId ?? group.projectName,
+          slug: group.projectName,
+          target: group.containers.join(","),
+          kind: "docker-container",
+          message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+        });
+        if (!force) {
+          break;
+        }
+      }
+    }
+
+    if (!containerRemoveFailed && group.volumes.length > 0) {
+      try {
+        await dockerRunner("docker", ["volume", "rm", ...group.volumes], {
+          env: sanitizedEnv,
+          timeoutMs: 60_000,
+        });
+      } catch (error) {
+        failures.push({
+          workspace_id: group.workspaceId ?? group.projectName,
+          slug: group.projectName,
+          target: group.volumes.join(","),
+          kind: "docker-volume",
+          message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+        });
+        if (!force) {
+          break;
+        }
+        continue;
+      }
+    }
+
+    if (!containerRemoveFailed) {
+      cleanedDockerOrphans.push(orphanRecord);
+    }
+  }
+
+  return { dockerOrphans, cleanedDockerOrphans };
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -408,8 +865,26 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     aliases,
   }));
 
-  // Dry-run: zero side effects.
-  if (dryRun || detectedOrphans.length === 0) {
+  const dockerRunner = options.dockerRunner ?? defaultGcDockerRunner;
+  const shouldScanDockerLabels = options.scanDockerLabels !== false;
+
+  // Dry-run: zero side effects (still scans Docker labels when enabled).
+  if (dryRun) {
+    const labelScan = shouldScanDockerLabels
+      ? await scanAndCleanDockerLabelOrphans({
+          dockerRunner,
+          hostEnv,
+          activeRegistryWorkspaces: registrySnapshot.workspaces,
+          currentWorktree,
+          scope,
+          pathChecker,
+          dryRun: true,
+          force,
+          warnings,
+          failures: [],
+        })
+      : { dockerOrphans: [], cleanedDockerOrphans: [] };
+
     return {
       currentWorktree,
       scope,
@@ -418,7 +893,43 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       orphans: orphanSummaries,
       cleanedWorkspaces: [],
       retainedWorkspaces: [],
+      ...(labelScan.dockerOrphans.length > 0 ? { dockerOrphans: labelScan.dockerOrphans } : {}),
       failures: [],
+      warnings,
+      proxyReloaded: false,
+    };
+  }
+
+  if (detectedOrphans.length === 0) {
+    const labelFailures: GcFailureItem[] = [];
+    const labelScan = shouldScanDockerLabels
+      ? await scanAndCleanDockerLabelOrphans({
+          dockerRunner,
+          hostEnv,
+          activeRegistryWorkspaces: registrySnapshot.workspaces,
+          currentWorktree,
+          scope,
+          pathChecker,
+          dryRun: false,
+          force,
+          warnings,
+          failures: labelFailures,
+        })
+      : { dockerOrphans: [], cleanedDockerOrphans: [] };
+
+    return {
+      currentWorktree,
+      scope,
+      dryRun: false,
+      force,
+      orphans: orphanSummaries,
+      cleanedWorkspaces: [],
+      retainedWorkspaces: [],
+      ...(labelScan.dockerOrphans.length > 0 ? { dockerOrphans: labelScan.dockerOrphans } : {}),
+      ...(labelScan.cleanedDockerOrphans.length > 0
+        ? { cleanedDockerOrphans: labelScan.cleanedDockerOrphans }
+        : {}),
+      failures: labelFailures,
       warnings,
       proxyReloaded: false,
     };
@@ -505,6 +1016,9 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
           hostEnv,
           registry: registrySnapshot,
           existingMeta: resMeta,
+          // `wtlane gc` always cleans project-scoped named volumes (-v) for orphaned Compose stacks
+          // (external: true volumes are never touched by Docker Compose).
+          downVolumes: kind === "docker-compose",
           artifactStorage: effectiveArtifactStorage,
           ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
         };
@@ -676,6 +1190,24 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     }
   }
 
+  // Docker Label fallback scan for orphaned containers & named volumes whose
+  // registry entries were manually deleted or never cleaned up.
+  const latestRegistryAfterGc = await readRegistryLocked(registryOptions);
+  const labelScan = shouldScanDockerLabels
+    ? await scanAndCleanDockerLabelOrphans({
+        dockerRunner,
+        hostEnv,
+        activeRegistryWorkspaces: latestRegistryAfterGc.workspaces,
+        currentWorktree,
+        scope,
+        pathChecker,
+        dryRun: false,
+        force,
+        warnings,
+        failures,
+      })
+    : { dockerOrphans: [], cleanedDockerOrphans: [] };
+
   // Notify running built-in proxy so dropped orphan routes disappear immediately.
   let proxyReloaded = false;
   if (committedAnyMutation) {
@@ -691,6 +1223,10 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     orphans: orphanSummaries,
     cleanedWorkspaces: finalCleanedWorkspaces,
     retainedWorkspaces,
+    ...(labelScan.dockerOrphans.length > 0 ? { dockerOrphans: labelScan.dockerOrphans } : {}),
+    ...(labelScan.cleanedDockerOrphans.length > 0
+      ? { cleanedDockerOrphans: labelScan.cleanedDockerOrphans }
+      : {}),
     failures,
     warnings,
     proxyReloaded,

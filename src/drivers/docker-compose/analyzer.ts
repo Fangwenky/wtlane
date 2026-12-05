@@ -14,7 +14,9 @@ export type ComposeFindingSeverity = "error" | "warning";
 export type ComposeFindingId =
   | "HARDCODED_CONTAINER_NAME"
   | "UNMANAGED_HOST_PORT"
-  | "EXTERNAL_OR_FIXED_VOLUME";
+  | "EXTERNAL_OR_FIXED_VOLUME"
+  | "EXTERNAL_NETWORK_SHARED"
+  | "HARDCODED_SUBNET";
 
 export interface ComposeStaticFinding {
   readonly id: ComposeFindingId;
@@ -33,6 +35,36 @@ export interface ParsedComposePort {
   readonly containerSpec?: string;
 }
 
+export interface NormalizedComposePort extends ParsedComposePort {
+  readonly syntax: "short" | "long";
+  readonly hostIp?: string;
+  readonly hostPortStart?: number;
+  readonly hostPortEnd?: number;
+  readonly containerPortStart?: number;
+  readonly containerPortEnd?: number;
+  readonly protocol?: string;
+  readonly mode?: string;
+  readonly appProtocol?: string;
+  readonly extraLongFields?: Readonly<Record<string, unknown>>;
+}
+
+export interface ComposeVersionLike {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly raw: string;
+}
+
+export type ComposeConfigFlattenRunner = (
+  command: string,
+  args: readonly string[],
+  options?: {
+    readonly cwd?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly timeoutMs?: number;
+  },
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
 export interface ComposeAnalysisResult {
   readonly findings: readonly ComposeStaticFinding[];
   readonly errors: readonly ComposeStaticFinding[];
@@ -40,6 +72,14 @@ export interface ComposeAnalysisResult {
   readonly serviceNames: readonly string[];
   readonly resolvedComposeFiles: readonly string[];
   readonly resolvedOverrideFile: string;
+  readonly containerNames: Readonly<Record<string, string>>;
+  readonly serviceReplicas: Readonly<Record<string, number>>;
+  readonly serviceNetworks: Readonly<Record<string, readonly string[]>>;
+  readonly externalNetworks: readonly string[];
+  readonly managedNamedVolumes: readonly string[];
+  readonly servicePorts: Readonly<Record<string, readonly NormalizedComposePort[]>>;
+  readonly hasExtendsOrInclude: boolean;
+  readonly usedFlattenedConfig: boolean;
 }
 
 export interface AnalyzeComposeFilesInput {
@@ -48,6 +88,14 @@ export interface AnalyzeComposeFilesInput {
   readonly config: DockerComposeStateConfig;
   readonly artifactStorage?: ArtifactStorage;
   readonly workspaceArtifactDir?: string;
+  /** Detected Docker Compose version; when provided, auto-resettable `container_name` is downgraded to warning. */
+  readonly composeVersion?: ComposeVersionLike;
+  /** Explicitly indicates auto-reset of `container_name` is supported (downgrades to warning). */
+  readonly allowAutoResetContainerName?: boolean;
+  /** Optional runner used to execute `docker compose -f ... config --format json` when `extends` or `include` is detected. */
+  readonly configRunner?: ComposeConfigFlattenRunner;
+  /** Sanitized host env for `docker compose config --format json`. */
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -56,6 +104,22 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function supportsResetTag(version: ComposeVersionLike): boolean {
+  if (version.major > 2) {
+    return true;
+  }
+  if (version.major < 2) {
+    return false;
+  }
+  if (version.minor > 24) {
+    return true;
+  }
+  if (version.minor < 24) {
+    return false;
+  }
+  return version.patch >= 4;
 }
 
 /**
@@ -171,6 +235,26 @@ function parsePositivePortNumber(raw: string): number | undefined {
   return num >= 1 && num <= 65535 ? num : undefined;
 }
 
+function parsePortRangeSpec(
+  spec: string,
+): { readonly start: number; readonly end: number } | undefined {
+  const trimmed = spec.trim();
+  const single = parsePositivePortNumber(trimmed);
+  if (single !== undefined) {
+    return { start: single, end: single };
+  }
+  const rangeMatch = /^(\d+)-(\d+)$/.exec(trimmed);
+  if (!rangeMatch) {
+    return undefined;
+  }
+  const start = parsePositivePortNumber(rangeMatch[1] ?? "");
+  const end = parsePositivePortNumber(rangeMatch[2] ?? "");
+  if (start === undefined || end === undefined || start > end) {
+    return undefined;
+  }
+  return { start, end };
+}
+
 /**
  * Splits a Compose short port spec on `:` while ignoring colons inside `${...}`
  * variable substitutions.
@@ -204,16 +288,29 @@ function splitPortSpecOutsideEnvBraces(spec: string): string[] {
   return parts;
 }
 
+const KNOWN_LONG_PORT_KEYS = new Set([
+  "target",
+  "published",
+  "host_ip",
+  "protocol",
+  "mode",
+  "app_protocol",
+]);
+
 /**
  * Parses a single Docker Compose `ports` entry (short string, number, or long
- * object syntax) and determines whether it binds a hardcoded host port.
+ * object syntax) with full fidelity, preserving IP, ranges, protocol, mode,
+ * app_protocol, and interpolation expressions.
  */
-export function parseComposePortEntry(entry: unknown): ParsedComposePort | null {
+export function normalizeComposePortEntry(entry: unknown): NormalizedComposePort | null {
   if (typeof entry === "number" && Number.isInteger(entry) && entry >= 1 && entry <= 65535) {
     return {
+      syntax: "short",
       raw: String(entry),
       hasHostPort: false,
       containerPort: entry,
+      containerPortStart: entry,
+      containerPortEnd: entry,
       containerSpec: String(entry),
     };
   }
@@ -224,16 +321,24 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
       return null;
     }
 
-    // Strip optional `/tcp`, `/udp`, `/sctp` protocol suffix.
-    const withoutProto = raw.replace(/\/[a-z0-9]+$/i, "");
+    // Extract optional `/tcp`, `/udp`, `/sctp` protocol suffix.
+    let withoutProto = raw;
+    let protocol: string | undefined;
+    const protoMatch = /\/([a-z0-9]+)$/i.exec(raw);
+    if (protoMatch?.[1]) {
+      protocol = protoMatch[1].toLowerCase();
+      withoutProto = raw.slice(0, protoMatch.index);
+    }
 
     // Handle bracketed IPv6 host IP prefix such as `[::1]:5432:5432`.
     let remainder = withoutProto;
+    let hostIp: string | undefined;
     let hasBracketedHost = false;
     if (remainder.startsWith("[")) {
       const closeBracket = remainder.indexOf("]");
       if (closeBracket !== -1 && remainder[closeBracket + 1] === ":") {
         hasBracketedHost = true;
+        hostIp = remainder.slice(1, closeBracket).trim();
         remainder = remainder.slice(closeBracket + 2);
       }
     }
@@ -243,11 +348,15 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
     if (segments.length === 1 && !hasBracketedHost) {
       // Container port only (e.g. "5432", "5432/tcp", "5432-5435") — no host binding.
       const containerSpec = segments[0]?.trim() ?? "";
+      const cRange = parsePortRangeSpec(containerSpec);
       return {
+        syntax: "short",
         raw,
         hasHostPort: false,
-        containerPort: parsePositivePortNumber(containerSpec),
+        containerPort: cRange && cRange.start === cRange.end ? cRange.start : undefined,
+        ...(cRange ? { containerPortStart: cRange.start, containerPortEnd: cRange.end } : {}),
         containerSpec,
+        ...(protocol ? { protocol } : {}),
       };
     }
 
@@ -258,21 +367,36 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
       containerSpec = segments[1]?.trim() ?? "";
     } else if (segments.length >= 3) {
       // `<host_ip>:<host_port>:<container_port>`
+      if (!hasBracketedHost) {
+        const ipPart = segments
+          .slice(0, segments.length - 2)
+          .join(":")
+          .trim();
+        if (ipPart.length > 0) {
+          hostIp = ipPart;
+        }
+      }
       hostPortSegment = segments[segments.length - 2]?.trim() ?? "";
       containerSpec = segments[segments.length - 1]?.trim() ?? "";
     } else {
       return null;
     }
 
-    // Empty hostPortSegment (e.g. `127.0.0.1::5432`, `:5432`) or dynamic port `0`
-    // (e.g. `0:5432`, `127.0.0.1:0:5432`) requests an ephemeral host port.
     const hasHostPort = !isDynamicHostPort(hostPortSegment);
+    const hRange = hasHostPort ? parsePortRangeSpec(hostPortSegment) : undefined;
+    const cRange = parsePortRangeSpec(containerSpec);
+
     return {
+      syntax: "short",
       raw,
       hasHostPort,
+      ...(hostIp ? { hostIp } : {}),
       ...(hasHostPort ? { hostPort: hostPortSegment } : {}),
-      containerPort: parsePositivePortNumber(containerSpec),
+      ...(hRange ? { hostPortStart: hRange.start, hostPortEnd: hRange.end } : {}),
+      containerPort: cRange && cRange.start === cRange.end ? cRange.start : undefined,
+      ...(cRange ? { containerPortStart: cRange.start, containerPortEnd: cRange.end } : {}),
       containerSpec,
+      ...(protocol ? { protocol } : {}),
     };
   }
 
@@ -282,28 +406,70 @@ export function parseComposePortEntry(entry: unknown): ParsedComposePort | null 
       rawPublished === undefined || rawPublished === null ? "" : String(rawPublished).trim();
     const rawTarget = entry.target;
     const targetStr = rawTarget === undefined || rawTarget === null ? "" : String(rawTarget).trim();
-    const containerPort =
-      typeof rawTarget === "number" && Number.isInteger(rawTarget)
-        ? rawTarget >= 1 && rawTarget <= 65535
-          ? rawTarget
-          : undefined
-        : parsePositivePortNumber(targetStr);
+    const cRange =
+      typeof rawTarget === "number" &&
+      Number.isInteger(rawTarget) &&
+      rawTarget >= 1 &&
+      rawTarget <= 65535
+        ? { start: rawTarget, end: rawTarget }
+        : parsePortRangeSpec(targetStr);
 
     const hasHostPort = !isDynamicHostPort(publishedStr);
+    const hRange = hasHostPort ? parsePortRangeSpec(publishedStr) : undefined;
+    const hostIp =
+      typeof entry.host_ip === "string" && entry.host_ip.trim().length > 0
+        ? entry.host_ip.trim()
+        : undefined;
+    const protocol =
+      typeof entry.protocol === "string" && entry.protocol.trim().length > 0
+        ? entry.protocol.trim().toLowerCase()
+        : undefined;
+    const mode =
+      typeof entry.mode === "string" && entry.mode.trim().length > 0
+        ? entry.mode.trim()
+        : undefined;
+    const appProtocol =
+      typeof entry.app_protocol === "string" && entry.app_protocol.trim().length > 0
+        ? entry.app_protocol.trim()
+        : undefined;
+
+    const extraLongFields: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(entry)) {
+      if (!KNOWN_LONG_PORT_KEYS.has(k) && v !== undefined) {
+        extraLongFields[k] = v;
+      }
+    }
+
     const rawLabel = hasHostPort
       ? `${publishedStr}:${targetStr || "?"}`
       : targetStr || JSON.stringify(entry);
 
     return {
+      syntax: "long",
       raw: rawLabel,
       hasHostPort,
+      ...(hostIp ? { hostIp } : {}),
       ...(hasHostPort ? { hostPort: publishedStr } : {}),
-      containerPort,
+      ...(hRange ? { hostPortStart: hRange.start, hostPortEnd: hRange.end } : {}),
+      containerPort: cRange && cRange.start === cRange.end ? cRange.start : undefined,
+      ...(cRange ? { containerPortStart: cRange.start, containerPortEnd: cRange.end } : {}),
       containerSpec: targetStr || undefined,
+      ...(protocol ? { protocol } : {}),
+      ...(mode ? { mode } : {}),
+      ...(appProtocol ? { appProtocol } : {}),
+      ...(Object.keys(extraLongFields).length > 0 ? { extraLongFields } : {}),
     };
   }
 
   return null;
+}
+
+/**
+ * Backward-compatible wrapper returning `ParsedComposePort` (now returning full
+ * `NormalizedComposePort` fields as a superset).
+ */
+export function parseComposePortEntry(entry: unknown): ParsedComposePort | null {
+  return normalizeComposePortEntry(entry);
 }
 
 function sanitizePortRefSuggestion(serviceName: string, containerPort?: number): string {
@@ -355,7 +521,7 @@ interface MergedContainerName {
 
 interface MergedPortEntry {
   readonly file: string;
-  readonly parsed: ParsedComposePort;
+  readonly parsed: NormalizedComposePort;
 }
 
 interface MergedVolumeState {
@@ -365,14 +531,356 @@ interface MergedVolumeState {
   file: string;
 }
 
+interface MergedNetworkState {
+  external: boolean;
+  externalName?: string;
+  subnets: string[];
+  file: string;
+}
+
+interface HardcodedIpFinding {
+  readonly service: string;
+  readonly network: string;
+  readonly address: string;
+  readonly file: string;
+}
+
+function extractServiceNetworkNames(rawNetworks: unknown): string[] {
+  if (Array.isArray(rawNetworks)) {
+    return rawNetworks
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => item.trim());
+  }
+  if (isPlainRecord(rawNetworks)) {
+    return Object.keys(rawNetworks);
+  }
+  return [];
+}
+
+function extractServiceReplicas(rawServiceDef: Record<string, unknown>): number | undefined {
+  const deploy = rawServiceDef.deploy;
+  if (isPlainRecord(deploy)) {
+    const raw = deploy.replicas;
+    if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+      return raw;
+    }
+    if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+      return Number.parseInt(raw.trim(), 10);
+    }
+  }
+  const scale = rawServiceDef.scale;
+  if (typeof scale === "number" && Number.isInteger(scale) && scale >= 0) {
+    return scale;
+  }
+  return undefined;
+}
+
+interface ParsedComposeModel {
+  readonly serviceOrder: string[];
+  readonly containerNames: Map<string, MergedContainerName>;
+  readonly serviceReplicas: Map<string, number>;
+  readonly serviceNetworks: Map<string, string[]>;
+  readonly servicePorts: Map<string, MergedPortEntry[]>;
+  readonly volumes: Map<string, MergedVolumeState>;
+  readonly networks: Map<string, MergedNetworkState>;
+  readonly hardcodedIps: HardcodedIpFinding[];
+  hasExtendsOrInclude: boolean;
+}
+
+function createEmptyComposeModel(): ParsedComposeModel {
+  return {
+    serviceOrder: [],
+    containerNames: new Map(),
+    serviceReplicas: new Map(),
+    serviceNetworks: new Map(),
+    servicePorts: new Map(),
+    volumes: new Map(),
+    networks: new Map(),
+    hardcodedIps: [],
+    hasExtendsOrInclude: false,
+  };
+}
+
+function ingestComposeRecord(params: {
+  readonly parsedDoc: Record<string, unknown>;
+  readonly relFile: string;
+  readonly doc?: ReturnType<typeof parseDocument>;
+  readonly stateName: string;
+  readonly model: ParsedComposeModel;
+  readonly isFlattenedConfig?: boolean;
+  readonly staticFixedVolumeNames?: ReadonlySet<string>;
+}): void {
+  const { parsedDoc, relFile, doc, stateName, model, isFlattenedConfig, staticFixedVolumeNames } =
+    params;
+  const flatProjectName =
+    isFlattenedConfig && typeof parsedDoc.name === "string" && parsedDoc.name.trim().length > 0
+      ? parsedDoc.name.trim()
+      : undefined;
+  const seenServices = new Set(model.serviceOrder);
+
+  if (
+    Object.hasOwn(parsedDoc, "include") &&
+    parsedDoc.include !== undefined &&
+    parsedDoc.include !== null
+  ) {
+    model.hasExtendsOrInclude = true;
+  }
+
+  // 1. Inspect services
+  const rawServices = parsedDoc.services;
+  if (rawServices !== undefined && rawServices !== null) {
+    if (!isPlainRecord(rawServices)) {
+      throw new DriverError(
+        "COMPOSE_YAML_INVALID",
+        "docker-compose",
+        `Top-level "services" in "${relFile}" must be a YAML mapping`,
+        { stateName },
+      );
+    }
+
+    for (const [serviceName, rawServiceDef] of Object.entries(rawServices)) {
+      if (!seenServices.has(serviceName)) {
+        seenServices.add(serviceName);
+        model.serviceOrder.push(serviceName);
+      }
+
+      if (!isPlainRecord(rawServiceDef)) {
+        continue;
+      }
+
+      if (
+        Object.hasOwn(rawServiceDef, "extends") &&
+        rawServiceDef.extends !== undefined &&
+        rawServiceDef.extends !== null
+      ) {
+        model.hasExtendsOrInclude = true;
+      }
+
+      const replicas = extractServiceReplicas(rawServiceDef);
+      if (replicas !== undefined) {
+        model.serviceReplicas.set(serviceName, replicas);
+      }
+
+      // Check `container_name`
+      if (Object.hasOwn(rawServiceDef, "container_name")) {
+        const containerNameTag = doc
+          ? getAstNodeTag(doc, ["services", serviceName, "container_name"])
+          : null;
+        const rawContainerName = rawServiceDef.container_name;
+        if (
+          containerNameTag === "!reset" ||
+          rawContainerName === null ||
+          rawContainerName === undefined ||
+          (typeof rawContainerName === "string" && rawContainerName.trim().length === 0)
+        ) {
+          model.containerNames.delete(serviceName);
+        } else {
+          model.containerNames.set(serviceName, {
+            value: String(rawContainerName).trim(),
+            file: relFile,
+          });
+        }
+      }
+
+      // Check `networks` on service (and hardcoded ipv4_address / ipv6_address)
+      if (
+        Object.hasOwn(rawServiceDef, "networks") &&
+        rawServiceDef.networks !== undefined &&
+        rawServiceDef.networks !== null
+      ) {
+        const svcNets = extractServiceNetworkNames(rawServiceDef.networks);
+        if (svcNets.length > 0) {
+          const existingNets = new Set(model.serviceNetworks.get(serviceName) ?? []);
+          for (const net of svcNets) {
+            existingNets.add(net);
+          }
+          model.serviceNetworks.set(serviceName, Array.from(existingNets));
+        }
+
+        if (isPlainRecord(rawServiceDef.networks)) {
+          for (const [netName, netConfig] of Object.entries(rawServiceDef.networks)) {
+            if (!isPlainRecord(netConfig)) {
+              continue;
+            }
+            if (
+              typeof netConfig.ipv4_address === "string" &&
+              netConfig.ipv4_address.trim().length > 0
+            ) {
+              model.hardcodedIps.push({
+                service: serviceName,
+                network: netName,
+                address: netConfig.ipv4_address.trim(),
+                file: relFile,
+              });
+            }
+            if (
+              typeof netConfig.ipv6_address === "string" &&
+              netConfig.ipv6_address.trim().length > 0
+            ) {
+              model.hardcodedIps.push({
+                service: serviceName,
+                network: netName,
+                address: netConfig.ipv6_address.trim(),
+                file: relFile,
+              });
+            }
+          }
+        }
+      }
+
+      // Check `ports` (Compose merges lists across files unless `!override` or `!reset` is set)
+      if (Object.hasOwn(rawServiceDef, "ports")) {
+        const portsTag = doc ? getAstNodeTag(doc, ["services", serviceName, "ports"]) : null;
+        if (portsTag === "!reset") {
+          model.servicePorts.delete(serviceName);
+        } else {
+          const rawPorts = rawServiceDef.ports;
+          const existingList =
+            portsTag === "!override" ? [] : (model.servicePorts.get(serviceName) ?? []);
+          if (Array.isArray(rawPorts)) {
+            for (const entry of rawPorts) {
+              const parsedPort = normalizeComposePortEntry(entry);
+              if (parsedPort) {
+                existingList.push({ file: relFile, parsed: parsedPort });
+              }
+            }
+          }
+          model.servicePorts.set(serviceName, existingList);
+        }
+      }
+    }
+  }
+
+  // 2. Inspect top-level volumes
+  const rawVolumes = parsedDoc.volumes;
+  if (rawVolumes !== undefined && rawVolumes !== null) {
+    if (!isPlainRecord(rawVolumes)) {
+      throw new DriverError(
+        "COMPOSE_YAML_INVALID",
+        "docker-compose",
+        `Top-level "volumes" in "${relFile}" must be a YAML mapping`,
+        { stateName },
+      );
+    }
+
+    const volumesAst = doc ? doc.get("volumes", true) : undefined;
+    for (const [volName, rawVolDef] of Object.entries(rawVolumes)) {
+      const current: MergedVolumeState = model.volumes.get(volName) ?? {
+        external: false,
+        file: relFile,
+      };
+
+      if (isPlainRecord(rawVolDef)) {
+        if (Object.hasOwn(rawVolDef, "external")) {
+          const ext = rawVolDef.external;
+          if (ext === true) {
+            current.external = true;
+            current.file = relFile;
+          } else if (isPlainRecord(ext)) {
+            current.external = true;
+            if (typeof ext.name === "string" && ext.name.trim().length > 0) {
+              current.externalName = ext.name.trim();
+            }
+            current.file = relFile;
+          } else if (ext === false || ext === null) {
+            current.external = false;
+            current.externalName = undefined;
+          }
+        }
+
+        if (Object.hasOwn(rawVolDef, "name")) {
+          const volNameTag =
+            doc && isMap(volumesAst) ? getAstNodeTag(doc, ["volumes", volName, "name"]) : null;
+          const rawName = rawVolDef.name;
+          const trimmedName =
+            rawName === null || rawName === undefined ? "" : String(rawName).trim();
+          const isComposeSynthesizedProjectVolumeName =
+            Boolean(isFlattenedConfig && flatProjectName) &&
+            trimmedName === `${flatProjectName}_${volName}` &&
+            !staticFixedVolumeNames?.has(volName);
+
+          if (
+            volNameTag === "!reset" ||
+            trimmedName.length === 0 ||
+            isComposeSynthesizedProjectVolumeName
+          ) {
+            current.fixedName = undefined;
+          } else {
+            current.fixedName = trimmedName;
+            current.file = relFile;
+          }
+        }
+      }
+
+      model.volumes.set(volName, current);
+    }
+  }
+
+  // 3. Inspect top-level networks (external networks & hardcoded ipam subnets)
+  const rawNetworks = parsedDoc.networks;
+  if (rawNetworks !== undefined && rawNetworks !== null) {
+    if (!isPlainRecord(rawNetworks)) {
+      throw new DriverError(
+        "COMPOSE_YAML_INVALID",
+        "docker-compose",
+        `Top-level "networks" in "${relFile}" must be a YAML mapping`,
+        { stateName },
+      );
+    }
+
+    for (const [netName, rawNetDef] of Object.entries(rawNetworks)) {
+      const current: MergedNetworkState = model.networks.get(netName) ?? {
+        external: false,
+        subnets: [],
+        file: relFile,
+      };
+
+      if (isPlainRecord(rawNetDef)) {
+        if (Object.hasOwn(rawNetDef, "external")) {
+          const ext = rawNetDef.external;
+          if (ext === true) {
+            current.external = true;
+            current.file = relFile;
+          } else if (isPlainRecord(ext)) {
+            current.external = true;
+            if (typeof ext.name === "string" && ext.name.trim().length > 0) {
+              current.externalName = ext.name.trim();
+            }
+            current.file = relFile;
+          } else if (ext === false || ext === null) {
+            current.external = false;
+            current.externalName = undefined;
+          }
+        }
+
+        const ipam = rawNetDef.ipam;
+        if (isPlainRecord(ipam) && Array.isArray(ipam.config)) {
+          for (const cfgEntry of ipam.config) {
+            if (isPlainRecord(cfgEntry) && typeof cfgEntry.subnet === "string") {
+              const subnet = cfgEntry.subnet.trim();
+              if (subnet.length > 0 && !current.subnets.includes(subnet)) {
+                current.subnets.push(subnet);
+                current.file = relFile;
+              }
+            }
+          }
+        }
+      }
+
+      model.networks.set(netName, current);
+    }
+  }
+}
+
 /**
  * Statically analyzes one or more Docker Compose YAML files (supporting
- * multi-file merged semantics) for isolation hazards:
- * 1. Hardcoded `container_name` (error)
+ * multi-file merged semantics, and optional `docker compose config --format json`
+ * flattening when `extends` or `include` is used) for isolation hazards:
+ * 1. Hardcoded `container_name` (downgraded to informational warning when auto-resettable)
  * 2. Unmanaged hardcoded host port bindings (warning + wtlane.toml snippet)
  * 3. External or fixed-name top-level volumes (governed by `volumes.external_policy`)
- *
- * Reusable by M3 `docker-compose` driver provisioning and M5 `wtlane doctor`.
+ * 4. External shared networks (`EXTERNAL_NETWORK_SHARED`)
+ * 5. Hardcoded IPAM subnets or static container IPs (`HARDCODED_SUBNET`)
  */
 export async function analyzeComposeFiles(
   input: AnalyzeComposeFilesInput,
@@ -407,11 +915,7 @@ export async function analyzeComposeFiles(
     resolvedComposeFiles.push(resolved);
   }
 
-  const serviceOrder: string[] = [];
-  const seenServices = new Set<string>();
-  const containerNames = new Map<string, MergedContainerName>();
-  const servicePorts = new Map<string, MergedPortEntry[]>();
-  const volumes = new Map<string, MergedVolumeState>();
+  let model = createEmptyComposeModel();
 
   for (let i = 0; i < config.compose_files.length; i += 1) {
     const relFile = config.compose_files[i];
@@ -464,152 +968,99 @@ export async function analyzeComposeFiles(
       );
     }
 
-    // 1. Inspect services
-    const rawServices = parsedDoc.services;
-    if (rawServices !== undefined && rawServices !== null) {
-      if (!isPlainRecord(rawServices)) {
-        throw new DriverError(
-          "COMPOSE_YAML_INVALID",
-          "docker-compose",
-          `Top-level "services" in "${relFile}" must be a YAML mapping`,
-          { stateName },
-        );
-      }
+    ingestComposeRecord({ parsedDoc, relFile, doc, stateName, model });
+  }
 
-      for (const [serviceName, rawServiceDef] of Object.entries(rawServices)) {
-        if (!seenServices.has(serviceName)) {
-          seenServices.add(serviceName);
-          serviceOrder.push(serviceName);
-        }
-
-        if (!isPlainRecord(rawServiceDef)) {
-          continue;
-        }
-
-        // Check `container_name`
-        if (Object.hasOwn(rawServiceDef, "container_name")) {
-          const containerNameTag = getAstNodeTag(doc, ["services", serviceName, "container_name"]);
-          const rawContainerName = rawServiceDef.container_name;
-          if (
-            containerNameTag === "!reset" ||
-            rawContainerName === null ||
-            rawContainerName === undefined ||
-            (typeof rawContainerName === "string" && rawContainerName.trim().length === 0)
-          ) {
-            containerNames.delete(serviceName);
-          } else {
-            containerNames.set(serviceName, {
-              value: String(rawContainerName).trim(),
-              file: relFile,
-            });
-          }
-        }
-
-        // Check `ports` (Compose merges lists across files unless `!override` or `!reset` is set)
-        if (Object.hasOwn(rawServiceDef, "ports")) {
-          const portsTag = getAstNodeTag(doc, ["services", serviceName, "ports"]);
-          if (portsTag === "!reset") {
-            servicePorts.delete(serviceName);
-          } else {
-            const rawPorts = rawServiceDef.ports;
-            const existingList =
-              portsTag === "!override" ? [] : (servicePorts.get(serviceName) ?? []);
-            if (Array.isArray(rawPorts)) {
-              for (const entry of rawPorts) {
-                const parsedPort = parseComposePortEntry(entry);
-                if (parsedPort) {
-                  existingList.push({ file: relFile, parsed: parsedPort });
-                }
-              }
-            }
-            servicePorts.set(serviceName, existingList);
-          }
-        }
-      }
+  // When `extends` or `include` is detected and a runner is available, prefer
+  // `docker compose -f ... config --format json` for the authoritative flattened model.
+  let usedFlattenedConfig = false;
+  if (model.hasExtendsOrInclude && input.configRunner) {
+    const configArgs: string[] = ["compose"];
+    for (const absFile of resolvedComposeFiles) {
+      configArgs.push("-f", absFile);
     }
+    for (const profile of config.profiles) {
+      configArgs.push("--profile", profile);
+    }
+    configArgs.push("config", "--format", "json");
 
-    // 2. Inspect top-level volumes
-    const rawVolumes = parsedDoc.volumes;
-    if (rawVolumes !== undefined && rawVolumes !== null) {
-      if (!isPlainRecord(rawVolumes)) {
-        throw new DriverError(
-          "COMPOSE_YAML_INVALID",
-          "docker-compose",
-          `Top-level "volumes" in "${relFile}" must be a YAML mapping`,
-          { stateName },
-        );
-      }
-
-      const volumesAst = doc.get("volumes", true);
-      for (const [volName, rawVolDef] of Object.entries(rawVolumes)) {
-        const current: MergedVolumeState = volumes.get(volName) ?? {
-          external: false,
-          file: relFile,
-        };
-
-        if (isPlainRecord(rawVolDef)) {
-          if (Object.hasOwn(rawVolDef, "external")) {
-            const ext = rawVolDef.external;
-            if (ext === true) {
-              current.external = true;
-              current.file = relFile;
-            } else if (isPlainRecord(ext)) {
-              current.external = true;
-              if (typeof ext.name === "string" && ext.name.trim().length > 0) {
-                current.externalName = ext.name.trim();
-              }
-              current.file = relFile;
-            } else if (ext === false || ext === null) {
-              current.external = false;
-              current.externalName = undefined;
-            }
-          }
-
-          if (Object.hasOwn(rawVolDef, "name")) {
-            const volNameTag = isMap(volumesAst)
-              ? getAstNodeTag(doc, ["volumes", volName, "name"])
-              : null;
-            const rawName = rawVolDef.name;
-            if (
-              volNameTag === "!reset" ||
-              rawName === null ||
-              rawName === undefined ||
-              (typeof rawName === "string" && rawName.trim().length === 0)
-            ) {
-              current.fixedName = undefined;
-            } else {
-              current.fixedName = String(rawName).trim();
-              current.file = relFile;
-            }
+    try {
+      const flattenedRes = await input.configRunner("docker", configArgs, {
+        cwd: worktreePath,
+        ...(input.env ? { env: input.env } : {}),
+        timeoutMs: 30_000,
+      });
+      const parsedFlat: unknown = JSON.parse(flattenedRes.stdout);
+      if (isPlainRecord(parsedFlat)) {
+        const staticFixedVolumeNames = new Set<string>();
+        for (const [volName, volInfo] of model.volumes.entries()) {
+          if (volInfo.fixedName) {
+            staticFixedVolumeNames.add(volName);
           }
         }
-
-        volumes.set(volName, current);
+        const flatModel = createEmptyComposeModel();
+        flatModel.hasExtendsOrInclude = true;
+        ingestComposeRecord({
+          parsedDoc: parsedFlat,
+          relFile: config.compose_files[0] ?? "docker-compose.yml",
+          stateName,
+          model: flatModel,
+          isFlattenedConfig: true,
+          staticFixedVolumeNames,
+        });
+        model = flatModel;
+        usedFlattenedConfig = true;
       }
+    } catch {
+      // Gracefully fall back to static YAML model if `docker compose config` fails.
     }
   }
 
   const findings: ComposeStaticFinding[] = [];
+  const autoResetEnabled = Boolean(input.composeVersion || input.allowAutoResetContainerName);
+  const canUseResetTag = input.composeVersion ? supportsResetTag(input.composeVersion) : true;
 
-  // Finding 1: Hardcoded `container_name` -> always error
-  for (const serviceName of serviceOrder) {
-    const cn = containerNames.get(serviceName);
+  // Finding 1: Hardcoded `container_name`
+  for (const serviceName of model.serviceOrder) {
+    const cn = model.containerNames.get(serviceName);
     if (!cn) {
       continue;
     }
-    findings.push({
-      id: "HARDCODED_CONTAINER_NAME",
-      severity: "error",
-      file: cn.file,
-      service: serviceName,
-      message: `Service "${serviceName}" in "${cn.file}" defines hardcoded container_name "${cn.value}", which collides across parallel worktrees.`,
-      fixHint: `Remove "container_name" from service "${serviceName}" in "${cn.file}" so Docker Compose namespaces containers by project name.`,
-    });
+    const replicas = model.serviceReplicas.get(serviceName) ?? 1;
+    const canAutoResolve = autoResetEnabled && (canUseResetTag || replicas <= 1);
+
+    if (canAutoResolve) {
+      const strategyDesc = canUseResetTag
+        ? 'auto-resetting via "container_name: !reset null"'
+        : `falling back to scalar override "<project>-${serviceName}" (upgrade Docker Compose to >= 2.24.4 for "!reset null")`;
+      findings.push({
+        id: "HARDCODED_CONTAINER_NAME",
+        severity: "warning",
+        file: cn.file,
+        service: serviceName,
+        message: `Service "${serviceName}" in "${cn.file}" defines hardcoded container_name "${cn.value}"; wtlane is ${strategyDesc}.`,
+        fixHint: canUseResetTag
+          ? `Optional: remove "container_name" from "${cn.file}" so Docker Compose natively namespaces containers.`
+          : "Upgrade Docker Compose to >= 2.24.4 to enable native `container_name: !reset null`.",
+      });
+    } else {
+      findings.push({
+        id: "HARDCODED_CONTAINER_NAME",
+        severity: "error",
+        file: cn.file,
+        service: serviceName,
+        message:
+          autoResetEnabled && replicas > 1
+            ? `Service "${serviceName}" in "${cn.file}" defines hardcoded container_name "${cn.value}" with deploy.replicas=${replicas} on Docker Compose < 2.24.4, which cannot be safely scalar-overridden.`
+            : `Service "${serviceName}" in "${cn.file}" defines hardcoded container_name "${cn.value}", which collides across parallel worktrees.`,
+        fixHint: `Remove "container_name" from service "${serviceName}" in "${cn.file}" so Docker Compose namespaces containers by project name.`,
+      });
+    }
   }
 
   // Finding 2: Unmanaged hardcoded host ports -> warning
-  for (const serviceName of serviceOrder) {
-    const entries = servicePorts.get(serviceName);
+  for (const serviceName of model.serviceOrder) {
+    const entries = model.servicePorts.get(serviceName);
     if (!entries || entries.length === 0) {
       continue;
     }
@@ -651,7 +1102,7 @@ export async function analyzeComposeFiles(
     const volumeSeverity: ComposeFindingSeverity =
       config.volumes.external_policy === "error" ? "error" : "warning";
 
-    for (const [volName, volInfo] of volumes.entries()) {
+    for (const [volName, volInfo] of model.volumes.entries()) {
       if (!volInfo.external && !volInfo.fixedName) {
         continue;
       }
@@ -676,16 +1127,90 @@ export async function analyzeComposeFiles(
     }
   }
 
+  // Finding 4: External shared networks -> warning
+  const externalNetworks: string[] = [];
+  for (const [netName, netInfo] of model.networks.entries()) {
+    if (netInfo.external) {
+      externalNetworks.push(netName);
+      const label = netInfo.externalName ? `${netName} (name: "${netInfo.externalName}")` : netName;
+      findings.push({
+        id: "EXTERNAL_NETWORK_SHARED",
+        severity: "warning",
+        file: netInfo.file,
+        message: `Top-level network "${label}" in "${netInfo.file}" is marked external: true and will be shared across parallel worktrees.`,
+        fixHint: `Use a project-scoped (non-external) network in "${netInfo.file}" for full network isolation between worktrees.`,
+      });
+    }
+
+    // Finding 5a: Hardcoded IPAM subnet -> warning
+    for (const subnet of netInfo.subnets) {
+      findings.push({
+        id: "HARDCODED_SUBNET",
+        severity: "warning",
+        file: netInfo.file,
+        message: `Top-level network "${netName}" in "${netInfo.file}" declares hardcoded IPAM subnet "${subnet}", which can collide across parallel worktrees.`,
+        fixHint: `Remove static ipam.config.subnet from network "${netName}" so Docker allocates a non-overlapping subnet per worktree.`,
+      });
+    }
+  }
+
+  // Finding 5b: Hardcoded static container IP (`ipv4_address` / `ipv6_address`) -> warning
+  for (const ipFinding of model.hardcodedIps) {
+    findings.push({
+      id: "HARDCODED_SUBNET",
+      severity: "warning",
+      file: ipFinding.file,
+      service: ipFinding.service,
+      message: `Service "${ipFinding.service}" on network "${ipFinding.network}" in "${ipFinding.file}" assigns static IP "${ipFinding.address}", which may collide across parallel worktrees.`,
+      fixHint: `Remove hardcoded ipv4_address/ipv6_address from service "${ipFinding.service}" and rely on Compose DNS service names.`,
+    });
+  }
+
   const errors = findings.filter((f) => f.severity === "error");
   const warnings = findings.filter((f) => f.severity === "warning");
+
+  const containerNamesObj: Record<string, string> = {};
+  for (const [svc, cn] of model.containerNames.entries()) {
+    containerNamesObj[svc] = cn.value;
+  }
+
+  const serviceReplicasObj: Record<string, number> = {};
+  for (const [svc, rep] of model.serviceReplicas.entries()) {
+    serviceReplicasObj[svc] = rep;
+  }
+
+  const serviceNetworksObj: Record<string, readonly string[]> = {};
+  for (const [svc, nets] of model.serviceNetworks.entries()) {
+    serviceNetworksObj[svc] = nets;
+  }
+
+  const servicePortsObj: Record<string, readonly NormalizedComposePort[]> = {};
+  for (const [svc, entries] of model.servicePorts.entries()) {
+    servicePortsObj[svc] = entries.map((e) => e.parsed);
+  }
+
+  const managedNamedVolumes: string[] = [];
+  for (const [volName, volInfo] of model.volumes.entries()) {
+    if (!volInfo.external && !volInfo.fixedName) {
+      managedNamedVolumes.push(volName);
+    }
+  }
 
   return {
     findings,
     errors,
     warnings,
-    serviceNames: serviceOrder,
+    serviceNames: model.serviceOrder,
     resolvedComposeFiles,
     resolvedOverrideFile,
+    containerNames: containerNamesObj,
+    serviceReplicas: serviceReplicasObj,
+    serviceNetworks: serviceNetworksObj,
+    externalNetworks,
+    managedNamedVolumes,
+    servicePorts: servicePortsObj,
+    hasExtendsOrInclude: model.hasExtendsOrInclude,
+    usedFlattenedConfig,
   };
 }
 

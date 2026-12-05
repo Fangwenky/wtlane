@@ -635,7 +635,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     const templateVars = buildSqliteTemplateVars(verifiedTargetPath);
     let lifecycleCommands: LifecycleCommandExecution[] | undefined;
 
-    if (config.migrate_cmd) {
+    if (config.migrate_cmd && !ctx.skipLifecycleCommands) {
       const isolatedEnv: NodeJS.ProcessEnv = {
         ...ctx.hostEnv,
         ...ctx.baseVars,

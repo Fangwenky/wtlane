@@ -1,6 +1,13 @@
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { access } from "node:fs/promises";
+import path from "node:path";
 import type { Client as PgClient } from "pg";
-import { WTLANE_DB_PREFIX } from "../config/constants.js";
+import {
+  type PgOnTemplateBusyMode,
+  type PgUrlSchemaStyle,
+  WTLANE_DB_PREFIX,
+} from "../config/constants.js";
 import type { PostgresStateConfig } from "../config/schema.js";
 import { safeDecodeURIComponent } from "../core/primary-fuse.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
@@ -52,10 +59,111 @@ export interface PostgresClientLike {
 export type PostgresClientFactory = (connectionString: string) => PostgresClientLike;
 export type SleepFn = (ms: number) => Promise<void>;
 
+export interface PgToolExecOptions {
+  readonly env: NodeJS.ProcessEnv;
+  readonly input?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface PgToolExecResult {
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export type PgToolRunner = (
+  command: string,
+  args: readonly string[],
+  options: PgToolExecOptions,
+) => Promise<PgToolExecResult>;
+
 export interface PostgresDriverOptions {
   readonly clientFactory?: PostgresClientFactory;
   readonly sleep?: SleepFn;
   readonly commandRunner?: LifecycleCommandRunner;
+  /** Override `pg_dump` / `psql` invocation for `on_template_busy = "schema-dump"` testing. */
+  readonly pgToolRunner?: PgToolRunner;
+}
+
+function defaultPgToolRunner(
+  command: string,
+  args: readonly string[],
+  options: PgToolExecOptions,
+): Promise<PgToolExecResult> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  if (options.input === undefined) {
+    return new Promise<PgToolExecResult>((resolve, reject) => {
+      execFile(
+        command,
+        [...args],
+        {
+          env: options.env,
+          encoding: "utf8",
+          timeout: timeoutMs,
+          maxBuffer: 20 * 1024 * 1024,
+        },
+        (error, stdout, stderr) => {
+          const outStr = typeof stdout === "string" ? stdout : String(stdout ?? "");
+          const errStr = typeof stderr === "string" ? stderr : String(stderr ?? "");
+          if (error) {
+            const detail = errStr.trim() || error.message;
+            reject(new Error(`${command} failed: ${detail}`));
+            return;
+          }
+          resolve({ stdout: outStr, stderr: errStr });
+        },
+      );
+    });
+  }
+
+  return new Promise<PgToolExecResult>((resolve, reject) => {
+    const child = spawn(command, [...args], {
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+        reject(new Error(`${command} timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    child.once("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(
+            new Error(`${command} exited with code ${code}: ${stderr.trim() || stdout.trim()}`),
+          );
+          return;
+        }
+        resolve({ stdout, stderr });
+      }
+    });
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child exits early; close handler reports the real error.
+    });
+    child.stdin.end(options.input, "utf8");
+  });
 }
 
 interface PgErrorShape {
@@ -113,6 +221,72 @@ export function resolvePostgresStrategy(config: PostgresStateConfig): "template"
     return "schema";
   }
   return "template";
+}
+
+export function resolvePostgresOnTemplateBusy(
+  config: PostgresStateConfig,
+  forceTerminate?: boolean,
+): PgOnTemplateBusyMode {
+  if (forceTerminate) {
+    return "terminate";
+  }
+  if (config.on_template_busy) {
+    return config.on_template_busy;
+  }
+  if (config.terminate_template_connections === true) {
+    return "terminate";
+  }
+  return "error";
+}
+
+async function hasPrismaSchemaFile(
+  worktreePath?: string,
+  primaryWorktreePath?: string,
+): Promise<boolean> {
+  const candidates = [worktreePath, primaryWorktreePath].filter(
+    (dir): dir is string => typeof dir === "string" && dir.length > 0,
+  );
+  for (const dir of candidates) {
+    try {
+      await access(path.join(dir, "prisma", "schema.prisma"));
+      return true;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return false;
+}
+
+function urlHasSchemaQueryParam(url: URL): boolean {
+  for (const key of url.searchParams.keys()) {
+    const lower = key.toLowerCase();
+    if (lower === "schema" || lower === "currentschema") {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function resolvePostgresUrlSchemaStyle(params: {
+  readonly baseUrl: URL;
+  readonly configuredStyle?: PgUrlSchemaStyle;
+  readonly worktreePath?: string;
+  readonly primaryWorktreePath?: string;
+}): Promise<"search_path" | "query-schema"> {
+  const style = params.configuredStyle ?? "auto";
+  if (style === "query-schema") {
+    return "query-schema";
+  }
+  if (style === "search_path") {
+    return "search_path";
+  }
+  if (urlHasSchemaQueryParam(params.baseUrl)) {
+    return "query-schema";
+  }
+  if (await hasPrismaSchemaFile(params.worktreePath, params.primaryWorktreePath)) {
+    return "query-schema";
+  }
+  return "search_path";
 }
 
 function sanitizeIdentSegment(raw: string): string {
@@ -499,21 +673,24 @@ function stripExistingSearchPathOption(rawOptions: string): string {
 /**
  * Builds the isolated PostgreSQL connection URL for `{{state.<name>.url}}`:
  * - `template` strategy replaces the database pathname while preserving auth & query params.
- * - `schema` strategy preserves existing query params (e.g. `sslmode=require`, `connect_timeout=5`)
- *   and sets URL-encoded `options=-csearch_path%3D<schema>`.
+ * - `schema` strategy preserves existing query params (e.g. `sslmode=require`, `connect_timeout=5`):
+ *   - `urlSchemaStyle = "query-schema"` sets `?schema=<schema>` and strips conflicting `options=-csearch_path`.
+ *   - `urlSchemaStyle = "search_path"` (default for direct callers) sets `options=-csearch_path%3D<schema>`
+ *     and strips conflicting `?schema=` / `?currentSchema=`.
  */
 export function buildPostgresConnectionUrl(params: {
   readonly baseUrl: URL;
   readonly strategy: "template" | "schema";
   readonly database: string;
   readonly schema?: string;
+  readonly urlSchemaStyle?: "search_path" | "query-schema";
 }): string {
   const url = new URL(params.baseUrl.toString());
   url.pathname = `/${encodeURIComponent(params.database)}`;
 
   if (params.strategy === "schema" && params.schema) {
-    // Remove stale `schema` / `currentSchema` query params (case-insensitive)
-    // so Prisma / pg / primary-fuse consistently see the isolated schema.
+    // Always remove stale `schema` / `currentSchema` query params (case-insensitive)
+    // and strip any existing `search_path` flag from `options` to prevent conflicts.
     for (const key of Array.from(url.searchParams.keys())) {
       const lower = key.toLowerCase();
       if (lower === "schema" || lower === "currentschema") {
@@ -521,7 +698,6 @@ export function buildPostgresConnectionUrl(params: {
       }
     }
 
-    // Preserve any existing options flags other than search_path.
     let existingOptions = "";
     for (const key of Array.from(url.searchParams.keys())) {
       if (key.toLowerCase() === "options") {
@@ -530,10 +706,18 @@ export function buildPostgresConnectionUrl(params: {
       }
     }
     const remainingOptions = stripExistingSearchPathOption(existingOptions);
-    const searchPathFlag = `-csearch_path=${params.schema}`;
-    const combinedOptions =
-      remainingOptions.length > 0 ? `${remainingOptions} ${searchPathFlag}` : searchPathFlag;
-    url.searchParams.set("options", combinedOptions);
+
+    if (params.urlSchemaStyle === "query-schema") {
+      if (remainingOptions.length > 0) {
+        url.searchParams.set("options", remainingOptions);
+      }
+      url.searchParams.set("schema", params.schema);
+    } else {
+      const searchPathFlag = `-csearch_path=${params.schema}`;
+      const combinedOptions =
+        remainingOptions.length > 0 ? `${remainingOptions} ${searchPathFlag}` : searchPathFlag;
+      url.searchParams.set("options", combinedOptions);
+    }
   }
 
   return url.toString();
@@ -542,12 +726,14 @@ export function buildPostgresConnectionUrl(params: {
 function buildTemplateVars(
   meta: PostgresResourceMeta,
   templateBaseUrl: URL,
+  urlSchemaStyle: "search_path" | "query-schema" = "search_path",
 ): Record<string, string> {
   const url = buildPostgresConnectionUrl({
     baseUrl: templateBaseUrl,
     strategy: meta.strategy,
     database: meta.database,
     schema: meta.schema,
+    urlSchemaStyle,
   });
 
   return {
@@ -614,11 +800,13 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
   private readonly clientFactory: PostgresClientFactory;
   private readonly sleep: SleepFn;
   private readonly commandRunner?: LifecycleCommandRunner;
+  private readonly pgToolRunner: PgToolRunner;
 
   constructor(options: PostgresDriverOptions = {}) {
     this.clientFactory = options.clientFactory ?? defaultClientFactory;
     this.sleep = options.sleep ?? defaultSleep;
     this.commandRunner = options.commandRunner;
+    this.pgToolRunner = options.pgToolRunner ?? defaultPgToolRunner;
   }
 
   validateConfig(name: string, config: PostgresStateConfig): void {
@@ -765,7 +953,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         ? await this.provisionSchema(name, config, conn, ctx)
         : await this.provisionTemplateDatabase(name, config, conn, ctx);
 
-    if (result.created && (config.migrate_cmd || config.seed_cmd)) {
+    if (result.created && !ctx.skipLifecycleCommands && (config.migrate_cmd || config.seed_cmd)) {
       try {
         const lifecycleCommands = await this.runPostCreateCommands(
           name,
@@ -822,6 +1010,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
 
     const maintenanceDb = resolveMaintenanceDatabase(config, conn.adminUrl, templateDb, targetDb);
     const maintenanceUrl = withDatabasePathname(conn.connectBaseUrl, maintenanceDb);
+    const warnings: string[] = [];
 
     const created = await this.withClient(maintenanceUrl, name, async (client) => {
       const existsRes = await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [
@@ -841,17 +1030,17 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           throw error;
         }
 
-        const allowTerminate =
-          config.terminate_template_connections === true || ctx.forceTerminate === true;
+        const busyPolicy = resolvePostgresOnTemplateBusy(config, ctx.forceTerminate);
 
-        if (!allowTerminate) {
+        if (busyPolicy === "error") {
           throw new DriverError(
             "PG_TEMPLATE_IN_USE",
             "postgres",
             `PostgreSQL template database "${templateDb}" has active connections (error 55006) while provisioning state "${name}". ` +
               "wtlane will not terminate template connections by default. " +
               'Use a dedicated template database (`template = "..."`), close active sessions on the template DB, ' +
-              "set `terminate_template_connections = true` in wtlane.toml, or re-run with `--force-terminate`.",
+              'set `on_template_busy = "schema-dump"` (safe DDL clone without killing sessions), ' +
+              'set `on_template_busy = "terminate"` / `terminate_template_connections = true` in wtlane.toml, or re-run with `--force-terminate`.',
             {
               stateName: name,
               details: { pg_code: PG_ERROR_OBJECT_IN_USE, template_db: templateDb },
@@ -859,7 +1048,90 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           );
         }
 
-        // Explicitly authorized to terminate connections on the template database and retry.
+        if (busyPolicy === "schema-dump") {
+          if (
+            !targetDb.startsWith(WTLANE_DB_PREFIX) ||
+            !MANAGED_PG_IDENT_PATTERN.test(targetDb) ||
+            PROTECTED_PG_DATABASES.has(targetDb.toLowerCase()) ||
+            targetDb === templateDb
+          ) {
+            throw new DriverError(
+              "DRIVER_GUARDRAIL_BLOCKED",
+              "postgres",
+              `Refusing schema-dump fallback into unsafe target database "${targetDb}"`,
+              { stateName: name },
+            );
+          }
+
+          await client.query(`CREATE DATABASE ${quotePgIdentifier(targetDb, "database")}`);
+
+          try {
+            const username = safeDecodeURIComponent(conn.connectBaseUrl.username).trim();
+            const password = safeDecodeURIComponent(conn.connectBaseUrl.password);
+            const sslMode = conn.connectBaseUrl.searchParams.get("sslmode")?.trim();
+
+            // Credentials are strictly passed via environment variables, NEVER in CLI argv!
+            const toolEnv: NodeJS.ProcessEnv = {
+              ...ctx.hostEnv,
+              ...(password.length > 0 ? { PGPASSWORD: password } : {}),
+              ...(sslMode ? { PGSSLMODE: sslMode } : {}),
+            };
+
+            const pgDumpArgs: string[] = [
+              "--schema-only",
+              "--no-owner",
+              "--no-privileges",
+              "-h",
+              conn.host,
+              "-p",
+              String(conn.port),
+              ...(username.length > 0 ? ["-U", username] : []),
+              templateDb,
+            ];
+
+            const dumpResult = await this.pgToolRunner("pg_dump", pgDumpArgs, {
+              env: toolEnv,
+              timeoutMs: 120_000,
+            });
+
+            const psqlArgs: string[] = [
+              "-v",
+              "ON_ERROR_STOP=1",
+              "-h",
+              conn.host,
+              "-p",
+              String(conn.port),
+              ...(username.length > 0 ? ["-U", username] : []),
+              "-d",
+              targetDb,
+            ];
+
+            await this.pgToolRunner("psql", psqlArgs, {
+              env: toolEnv,
+              input: dumpResult.stdout,
+              timeoutMs: 120_000,
+            });
+
+            warnings.push(
+              `PostgreSQL template database "${templateDb}" was busy (55006); cloned schema into "${targetDb}" via pg_dump --schema-only fallback.`,
+            );
+            return true;
+          } catch (dumpError) {
+            // Roll back the freshly created empty/partial database so no orphan DB leaks.
+            await client
+              .query(`DROP DATABASE IF EXISTS ${quotePgIdentifier(targetDb, "database")}`)
+              .catch(() => {});
+            throw new DriverError(
+              "PG_OPERATION_FAILED",
+              "postgres",
+              `PostgreSQL schema-dump fallback failed for state "${name}" (rolled back "${targetDb}"): ${formatSanitizedError(dumpError)}`,
+              { stateName: name, cause: dumpError },
+            );
+          }
+        }
+
+        // Explicitly authorized (`on_template_busy = "terminate"` / `--force-terminate`)
+        // to terminate connections on the template database and retry.
         for (let attempt = 0; attempt <= PG_DROP_RETRY_BACKOFF_MS.length; attempt += 1) {
           await client.query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
@@ -896,6 +1168,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
       meta,
       templateVars: buildTemplateVars(meta, conn.templateBaseUrl),
       created,
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
@@ -951,9 +1224,16 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
       port: conn.port,
     };
 
+    const urlSchemaStyle = await resolvePostgresUrlSchemaStyle({
+      baseUrl: conn.templateBaseUrl,
+      configuredStyle: config.url_schema_style,
+      worktreePath: ctx.worktreePath,
+      primaryWorktreePath: ctx.primaryWorktreePath,
+    });
+
     return {
       meta,
-      templateVars: buildTemplateVars(meta, conn.templateBaseUrl),
+      templateVars: buildTemplateVars(meta, conn.templateBaseUrl, urlSchemaStyle),
       created,
     };
   }
@@ -1171,6 +1451,13 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     const strategy = resolvePostgresStrategy(config);
     const conn = resolvePostgresConnectionInfo(name, config, meta, ctx);
 
+    const urlSchemaStyle = await resolvePostgresUrlSchemaStyle({
+      baseUrl: conn.templateBaseUrl,
+      configuredStyle: config.url_schema_style,
+      worktreePath: ctx.worktreePath,
+      primaryWorktreePath: ctx.primaryWorktreePath,
+    });
+
     if (meta) {
       return buildTemplateVars(
         {
@@ -1182,6 +1469,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           port: meta.port ?? conn.port,
         },
         conn.templateBaseUrl,
+        urlSchemaStyle,
       );
     }
 
@@ -1208,6 +1496,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           port: conn.port,
         },
         conn.templateBaseUrl,
+        urlSchemaStyle,
       );
     }
 
@@ -1220,6 +1509,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         port: conn.port,
       },
       conn.templateBaseUrl,
+      urlSchemaStyle,
     );
   }
 }
