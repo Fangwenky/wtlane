@@ -157,8 +157,7 @@ function defaultKill(pid: number, signal: NodeJS.Signals | 0): void {
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref();
+    setTimeout(resolve, ms);
   });
 }
 

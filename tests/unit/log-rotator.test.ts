@@ -307,4 +307,67 @@ describe("log-rotator & red-team credential redaction", () => {
       handle.close();
     }
   });
+
+  it("redacts Authorization Bearer/Basic headers cleanly and idempotently without extra ']' or double [REDACTED]", () => {
+    const jwt = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ].join(".");
+    const bearerSecret = "secret_token_123";
+    const basicSecret = "dXNlcjpwYXNz";
+    const skSecret = ["sk-", "123456"].join("");
+
+    const cases: ReadonlyArray<{
+      readonly input: string;
+      readonly expected: string;
+      readonly forbidden: string;
+    }> = [
+      {
+        input: `Authorization: Bearer ${jwt}`,
+        expected: "Authorization: Bearer [REDACTED]",
+        forbidden: jwt,
+      },
+      {
+        input: `authorization: bearer ${bearerSecret}`,
+        expected: "authorization: bearer [REDACTED]",
+        forbidden: bearerSecret,
+      },
+      {
+        input: `Authorization: Basic ${basicSecret}`,
+        expected: "Authorization: Basic [REDACTED]",
+        forbidden: basicSecret,
+      },
+      {
+        input: `(Authorization: Bearer ${jwt})`,
+        expected: "(Authorization: Bearer [REDACTED])",
+        forbidden: jwt,
+      },
+      {
+        input: `[Authorization: Bearer ${skSecret}]`,
+        expected: "[Authorization: Bearer [REDACTED]]",
+        forbidden: skSecret,
+      },
+      {
+        input: `API_KEY=${["sk-proj-", "1234567890abcdef"].join("")}`,
+        expected: "API_KEY=[REDACTED]",
+        forbidden: "1234567890abcdef",
+      },
+    ];
+
+    for (const c of cases) {
+      const pass1 = redactTextLine(c.input);
+      const pass2 = redactTextLine(pass1);
+
+      expect(pass1).toBe(c.expected);
+      // Must be 100% idempotent (e.g. write-time redaction followed by read/SSE redaction).
+      expect(pass2).toBe(c.expected);
+      expect(pass1).not.toContain(c.forbidden);
+      expect(pass1).not.toContain("[REDACTED] [REDACTED]");
+      expect(pass1).not.toContain("[REDACTED]]]");
+      if (!c.expected.endsWith("]]")) {
+        expect(pass1).not.toContain("[REDACTED]]");
+      }
+    }
+  });
 });

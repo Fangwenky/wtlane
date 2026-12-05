@@ -1074,4 +1074,179 @@ setInterval(() => {}, 1000);
     });
     expect(snapResp.status).toBe(200);
   });
+
+  it("renders Primary lane cards with empty states without leaking '0' before Stop Lane and keeps page <= 34 KB", async () => {
+    const csrf = generateCsrfToken();
+    const nonce = generateCspNonce();
+    const html = renderControlTowerPage(csrf, nonce);
+    const bytes = Buffer.byteLength(html, "utf8");
+    expect(bytes).toBeLessThan(35 * 1024);
+    expect(bytes).toBeLessThanOrEqual(34 * 1024);
+
+    const scriptMatch = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
+    const code = scriptMatch?.[1] ?? "";
+
+    interface DomNode {
+      nodeType: number;
+      tagName?: string;
+      id: string;
+      className: string;
+      textContent: string;
+      childNodes: DomNode[];
+      hidden: boolean;
+      disabled: boolean;
+      value: string;
+      dataset: Record<string, string>;
+      appendChild: (c: DomNode) => DomNode;
+      append: (...cs: DomNode[]) => void;
+      replaceChildren: (...cs: DomNode[]) => void;
+      addEventListener: () => void;
+      setAttribute: (k: string, v: string) => void;
+      removeAttribute: () => void;
+      getAttribute: (k: string) => string | null;
+      remove: () => void;
+    }
+
+    const makeEl = (tag: string): DomNode => {
+      const attrs = new Map<string, string>();
+      return {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        childNodes: [],
+        hidden: false,
+        disabled: false,
+        value: "",
+        dataset: {},
+        appendChild(c) {
+          this.childNodes.push(c);
+          return c;
+        },
+        append(...cs) {
+          this.childNodes.push(...cs);
+        },
+        replaceChildren(...cs) {
+          this.childNodes = [...cs];
+        },
+        addEventListener() {},
+        setAttribute(k, v) {
+          attrs.set(k, v);
+        },
+        removeAttribute() {},
+        getAttribute(k) {
+          return k === "content" ? csrf : (attrs.get(k) ?? null);
+        },
+        remove() {},
+      };
+    };
+
+    const byId = new Map<string, DomNode>();
+    const fakeDoc = {
+      documentElement: makeEl("html"),
+      querySelector: () => makeEl("meta"),
+      getElementById: (id: string) => {
+        let found = byId.get(id);
+        if (!found) {
+          found = makeEl("div");
+          found.id = id;
+          byId.set(id, found);
+        }
+        return found;
+      },
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (text: string): DomNode => ({
+        ...makeEl("#text"),
+        nodeType: 3,
+        tagName: undefined,
+        textContent: text,
+      }),
+      createDocumentFragment: () => makeEl("#fragment"),
+      addEventListener() {},
+    };
+
+    const primaryNoStateLane = {
+      workspace_id: "ws-primary-main",
+      slug: "main",
+      repo_name: "acme-web",
+      repo_common_dir: "/tmp/acme/.git",
+      worktree_path: "/tmp/acme",
+      branch: "feat/auth-passkeys-very-long-branch-name",
+      slot: 400,
+      status: "active",
+      is_primary: true,
+      is_current: true,
+      primary_fuse_protected: true,
+      config_source: "repo",
+      requests_60s: 0,
+      ports: [{ service: "web", port: 14000, listening: true, latency_ms: 1 }],
+      routes: [],
+      states: [],
+      processes: [],
+    };
+
+    const snapshotPayload = {
+      proxy: { backend: "builtin", running: true, port: 1355, telemetry_available: true },
+      summary: { active_lanes: 1, stopped_lanes: 0, orphaned_lanes: 0, total_requests_60s: 0 },
+      repos: [
+        {
+          repo_name: "acme-web",
+          repo_root: "/tmp/acme",
+          repo_common_dir: "/tmp/acme/.git",
+          lanes: [primaryNoStateLane],
+        },
+      ],
+      lanes: [primaryNoStateLane],
+      recent_requests: [],
+    };
+
+    vm.runInNewContext(code, {
+      window: { matchMedia: () => ({ matches: false, addEventListener() {} }) },
+      document: fakeDoc,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => ({ ok: true, json: async () => snapshotPayload }),
+      URL,
+      setTimeout,
+      clearTimeout,
+      navigator: {},
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+
+    const collectAll = (root: DomNode): DomNode[] => {
+      const out: DomNode[] = [root];
+      for (const child of root.childNodes) {
+        out.push(...collectAll(child));
+      }
+      return out;
+    };
+    const collectText = (node: DomNode): string =>
+      node.childNodes.length > 0 ? node.childNodes.map(collectText).join("") : node.textContent;
+
+    const lrRoot = byId.get("lr") as DomNode;
+    const allNodes = collectAll(lrRoot);
+    const footer = allNodes.find((n) => n.className.includes("cf"));
+    expect(footer).toBeDefined();
+
+    // Footer must NEVER contain a stray "0" text node (regression for "0 Stop Lane").
+    const footerNodes = collectAll(footer as DomNode);
+    const zeroTextNodes = footerNodes.filter((n) => n.nodeType === 3 && n.textContent === "0");
+    expect(zeroTextNodes).toHaveLength(0);
+    expect(collectText(footer as DomNode)).not.toContain("0Stop Lane");
+    expect(collectText(footer as DomNode)).not.toContain("0 Stop Lane");
+
+    const footerButtons = footerNodes
+      .filter((n) => n.tagName === "BUTTON")
+      .map((n) => collectText(n));
+    expect(footerButtons).toEqual(["Logs", "Copy Env", "Doctor", "Stop Lane"]);
+
+    // Subtitle renders as a non-flex `.sb` block so CSS text-overflow:ellipsis works properly.
+    const subtitle = allNodes.find((n) => n.className.split(" ").includes("sb"));
+    expect(subtitle).toBeDefined();
+    expect(subtitle?.className.split(" ")).not.toContain("fr");
+    expect(collectText(subtitle as DomNode)).toContain("slot 400");
+    expect(collectText(subtitle as DomNode)).toContain("✓ DB fuse");
+    expect(collectText(subtitle as DomNode)).toContain("repo config");
+  });
 });
