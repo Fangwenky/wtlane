@@ -633,4 +633,170 @@ volumes:
     expect(volDown).toBeDefined();
     expect(volDown?.includes("-v")).toBe(true);
   });
+
+  it("excludes fixed-name shared volumes from managedNamedVolumes, avoids misclassifying flattened extends/include project volumes, and preserves long-syntax port ranges in manual mode", async () => {
+    // 1. P0: Fixed-name shared volumes are NEVER labeled with com.wtlane.managed="true"
+    const fixedVolDir = await makeTempDir("wtlane-compose-fixed-vol-");
+    await writeFile(
+      path.join(fixedVolDir, "docker-compose.yml"),
+      `services:
+  db:
+    image: postgres:16
+volumes:
+  pg_data: {}
+  shared_corp:
+    name: corp_shared_pg_volume
+  ext_vol:
+    external: true
+`,
+      "utf8",
+    );
+
+    const fixedAnalysis = await analyzeComposeFiles({
+      worktreePath: fixedVolDir,
+      stateName: "infra",
+      config: makeComposeConfig({
+        volumes: { strategy: "project_scoped", external_policy: "warn", down_volumes: false },
+      }),
+      allowAutoResetContainerName: true,
+    });
+    expect(fixedAnalysis.managedNamedVolumes).toEqual(["pg_data"]);
+    expect(fixedAnalysis.managedNamedVolumes).not.toContain("shared_corp");
+    expect(fixedAnalysis.managedNamedVolumes).not.toContain("ext_vol");
+    expect(fixedAnalysis.warnings.some((f) => f.id === "EXTERNAL_OR_FIXED_VOLUME")).toBe(true);
+
+    const overrideYaml = renderComposeOverrideYaml({
+      serviceNames: fixedAnalysis.serviceNames,
+      managedPortsByService: {},
+      projectName: "wtlane_demo_a1b2",
+      workspaceId: "a".repeat(64),
+      worktreePath: fixedVolDir,
+      repoCommonDir: path.join(fixedVolDir, ".git"),
+      managedNamedVolumes: fixedAnalysis.managedNamedVolumes,
+    });
+    const parsedOverride = parseDocument(overrideYaml);
+    expect(parsedOverride.getIn(["volumes", "pg_data", "labels", "com.wtlane.managed"])).toBe(
+      "true",
+    );
+    expect(
+      parsedOverride.getIn(["volumes", "pg_data", "labels", "com.wtlane.repo_common_dir"]),
+    ).toBe(path.join(fixedVolDir, ".git"));
+    expect(parsedOverride.getIn(["services", "db", "labels", "com.wtlane.repo_common_dir"])).toBe(
+      path.join(fixedVolDir, ".git"),
+    );
+    expect(parsedOverride.getIn(["volumes", "shared_corp"])).toBeUndefined();
+    expect(parsedOverride.getIn(["volumes", "ext_vol"])).toBeUndefined();
+
+    // 2. P0: `extends`/`include` flattened JSON with Compose-synthesized `<project>_<vol>` name
+    // MUST NOT be misclassified as fixedName, while genuinely fixed shared volumes ARE still excluded.
+    const flatDir = await makeTempDir("wtlane-compose-flat-vol-");
+    await writeFile(
+      path.join(flatDir, "docker-compose.yml"),
+      `include:
+  - ./base.yml
+services:
+  api:
+    image: node:22
+`,
+      "utf8",
+    );
+
+    const flatAnalysis = await analyzeComposeFiles({
+      worktreePath: flatDir,
+      stateName: "infra",
+      config: makeComposeConfig({
+        volumes: { strategy: "project_scoped", external_policy: "error", down_volumes: false },
+      }),
+      allowAutoResetContainerName: true,
+      configRunner: async () => ({
+        stdout: JSON.stringify({
+          name: "myflatapp",
+          services: {
+            api: { image: "node:22" },
+            db: { image: "postgres:16" },
+          },
+          volumes: {
+            // Synthesized by `docker compose config --format json` -> NOT fixedName!
+            pg_data: { name: "myflatapp_pg_data" },
+            // Explicitly fixed name differing from `<project>_<vol>` -> MUST be fixedName!
+            shared_cache: { name: "global_shared_cache" },
+          },
+        }),
+        stderr: "",
+      }),
+    });
+    expect(flatAnalysis.usedFlattenedConfig).toBe(true);
+    expect(flatAnalysis.managedNamedVolumes).toEqual(["pg_data"]);
+    expect(flatAnalysis.managedNamedVolumes).not.toContain("shared_cache");
+    const volFindings = flatAnalysis.findings.filter((f) => f.id === "EXTERNAL_OR_FIXED_VOLUME");
+    expect(volFindings).toHaveLength(1);
+    expect(volFindings[0]?.message).toContain("shared_cache");
+    expect(volFindings[0]?.message).not.toContain("pg_data");
+
+    // 3. P1-4: `ports_mode = "manual"` preserves unmanaged long-syntax port ranges without truncating!
+    const manualRangeDir = await makeTempDir("wtlane-compose-manual-range-");
+    await writeFile(
+      path.join(manualRangeDir, "docker-compose.yml"),
+      `services:
+  app:
+    image: myapp:dev
+    ports:
+      - "5432:5432"
+      - target: "8000-8002"
+        published: "8000-8002"
+        protocol: tcp
+        mode: host
+      - target: 9000
+        published: 9000
+        protocol: tcp
+`,
+      "utf8",
+    );
+
+    const rangeAnalysis = await analyzeComposeFiles({
+      worktreePath: manualRangeDir,
+      stateName: "infra",
+      config: makeComposeConfig({
+        ports_mode: "manual",
+        services: {
+          app: {
+            ports: [{ container: 5432, port_ref: "db", bind_host: "127.0.0.1" }],
+          },
+        },
+      }),
+      allowAutoResetContainerName: true,
+    });
+    const rangeRemap = resolveAutoRemappedComposePorts({
+      stateName: "infra",
+      config: makeComposeConfig({
+        ports_mode: "manual",
+        services: {
+          app: {
+            ports: [{ container: 5432, port_ref: "db", bind_host: "127.0.0.1" }],
+          },
+        },
+      }),
+      analysis: rangeAnalysis,
+      ctx: makeDriverContext(manualRangeDir, { ports: { db: 15432 } }),
+    });
+
+    const appPorts = rangeRemap.portOverridesByService.app;
+    expect(appPorts).toHaveLength(3);
+    expect(appPorts?.[0]).toEqual({ syntax: "short", spec: "127.0.0.1:15432:5432" });
+    // Long-syntax port range MUST remain "8000-8002", NEVER truncated to 8000!
+    expect(appPorts?.[1]).toMatchObject({
+      syntax: "long",
+      target: "8000-8002",
+      published: "8000-8002",
+      protocol: "tcp",
+      mode: "host",
+    });
+    // Single-port long-syntax preserves numeric published value 9000
+    expect(appPorts?.[2]).toMatchObject({
+      syntax: "long",
+      target: 9000,
+      published: 9000,
+      protocol: "tcp",
+    });
+  });
 });

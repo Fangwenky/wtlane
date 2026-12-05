@@ -3,11 +3,13 @@ import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { ConfigSource } from "../config/constants.js";
-import { resolveEffectiveConfig } from "../config/resolver.js";
+import { isTrustedSidecarConfigFile, resolveEffectiveConfig } from "../config/resolver.js";
 import type { WtlaneConfig } from "../config/schema.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import {
+  type ConfigPathOptions,
   ensureStateDir,
+  resolveRepoConfigsDir,
   resolveStateDir,
   resolveTrustPath,
   type StatePathOptions,
@@ -301,28 +303,37 @@ export async function evaluateRepoTrust(params: {
   readonly repoKey: string;
   readonly worktree: Pick<WorktreeInfo, "path" | "primaryWorktreePath">;
   readonly stateOptions?: StatePathOptions;
+  readonly configPathOptions?: ConfigPathOptions;
 }): Promise<RepoTrustEvaluation> {
-  const { config, configSource, configPath, repoKey, worktree, stateOptions } = params;
+  const { config, configSource, configPath, repoKey, worktree, stateOptions, configPathOptions } =
+    params;
   const trustPath = resolveTrustPath(stateOptions);
   const scripts = extractRepoScripts(config);
   const commands = listTrustCommands(scripts);
 
-  if (configSource === "sidecar") {
-    return {
-      status: "sidecar-trusted",
-      allowed: true,
-      repoKey,
-      configSource,
-      configPath,
-      canonicalConfigPath: configPath ? await canonicalizePath(configPath) : null,
-      fingerprint: null,
-      storedFingerprint: null,
-      trustedAt: null,
-      scripts,
-      commands,
-      trustPath,
-      message: "Sidecar configuration under $WTLANE_CONFIG_DIR/repos/ is trusted by default.",
-    };
+  if (configSource === "sidecar" && configPath) {
+    const reposDir = resolveRepoConfigsDir({
+      env: configPathOptions?.env ?? stateOptions?.env,
+      homeDir: configPathOptions?.homeDir ?? stateOptions?.homeDir,
+      configDir: configPathOptions?.configDir,
+    });
+    if (await isTrustedSidecarConfigFile(reposDir, configPath)) {
+      return {
+        status: "sidecar-trusted",
+        allowed: true,
+        repoKey,
+        configSource,
+        configPath,
+        canonicalConfigPath: await canonicalizePath(configPath),
+        fingerprint: null,
+        storedFingerprint: null,
+        trustedAt: null,
+        scripts,
+        commands,
+        trustPath,
+        message: "Sidecar configuration under $WTLANE_CONFIG_DIR/repos/ is trusted by default.",
+      };
+    }
   }
 
   if (configSource === "zero-config" || !configPath || !hasAnyRepoScripts(scripts)) {
@@ -417,6 +428,12 @@ export async function runTrust(options: TrustCommandOptions = {}): Promise<Trust
     env: hostEnv,
   });
 
+  const configPathOptions: ConfigPathOptions = {
+    env: hostEnv,
+    homeDir: options.homeDir,
+    configDir: options.configDir,
+  };
+
   const before = await evaluateRepoTrust({
     config: resolved.config,
     configSource: resolved.configSource,
@@ -424,6 +441,7 @@ export async function runTrust(options: TrustCommandOptions = {}): Promise<Trust
     repoKey: resolved.repoKey,
     worktree,
     stateOptions,
+    configPathOptions,
   });
 
   if (options.status) {
@@ -473,6 +491,7 @@ export async function runTrust(options: TrustCommandOptions = {}): Promise<Trust
       repoKey: resolved.repoKey,
       worktree,
       stateOptions,
+      configPathOptions,
     });
 
     return {
@@ -523,6 +542,7 @@ export async function runTrust(options: TrustCommandOptions = {}): Promise<Trust
     repoKey: resolved.repoKey,
     worktree,
     stateOptions,
+    configPathOptions,
   });
 
   return {

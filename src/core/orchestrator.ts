@@ -622,6 +622,11 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         repoKey,
         worktree,
         stateOptions: registryOptions,
+        configPathOptions: {
+          env: hostEnv,
+          homeDir: options.homeDir,
+          configDir: options.configDir,
+        },
       });
       const hasStateLifecycleCmds =
         Object.keys(repoTrust.scripts.migrate_cmds).length > 0 ||
@@ -774,6 +779,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         config,
         configSource,
         resolvedConfigPath: configPath,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
         repoKey,
         existingBootstrappedAt: effectiveBootstrappedAt,
         hookEnv: { ...hostEnv, ...rendered.mergedVars },
@@ -865,9 +872,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         });
     }
 
-    // Step 8: Optional trusted `bootstrap.post_up` hook (skipped if --skip-bootstrap).
+    // Step 8: Optional trusted `bootstrap.post_up` hook (skipped on primary worktree or if --skip-bootstrap).
     let postUpHook: BootstrapHookExecution | undefined;
-    if (!options.skipBootstrap && config.bootstrap?.post_up) {
+    if (!worktree.isPrimary && !options.skipBootstrap && config.bootstrap?.post_up) {
       const hookRes = await executeTrustedBootstrapHook({
         step: "post_up",
         command: config.bootstrap.post_up,
@@ -878,6 +885,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         repoKey,
         env: { ...hostEnv, ...rendered.mergedVars },
         registryOptions,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
       });
       postUpHook = hookRes.execution;
       if (hookRes.warnings.length > 0) {
@@ -980,8 +989,8 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     warnings: [],
   };
 
-  // Run trusted `bootstrap.pre_down` hook before tearing down state resources.
-  if (resolved?.config.bootstrap?.pre_down) {
+  // Run trusted `bootstrap.pre_down` hook before tearing down state resources (never on primary worktree).
+  if (!worktree.isPrimary && resolved?.config.bootstrap?.pre_down) {
     const hookRes = await executeTrustedBootstrapHook({
       step: "pre_down",
       command: resolved.config.bootstrap.pre_down,
@@ -992,6 +1001,8 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
       repoKey: resolved.repoKey,
       env: hostEnv,
       registryOptions,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
     });
     preDownHook = hookRes.execution;
     if (hookRes.warnings.length > 0) {

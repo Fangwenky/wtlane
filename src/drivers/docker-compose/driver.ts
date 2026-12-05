@@ -1078,7 +1078,12 @@ export function resolveAutoRemappedComposePorts(params: {
           syntax: "long",
           target: orig.containerPort ?? orig.containerSpec ?? "",
           ...(orig.hostPort !== undefined
-            ? { published: orig.hostPortStart ?? orig.hostPort }
+            ? {
+                published:
+                  orig.hostPortStart !== undefined && orig.hostPortStart === orig.hostPortEnd
+                    ? orig.hostPortStart
+                    : orig.hostPort,
+              }
             : {}),
           ...(orig.hostIp ? { host_ip: orig.hostIp } : {}),
           ...(orig.protocol ? { protocol: orig.protocol } : {}),
@@ -1367,6 +1372,7 @@ export class DockerComposeDriver
 
     const writtenOverride = await writeComposeOverrideFile({
       worktreePath: ctx.worktreePath,
+      repoCommonDir: ctx.repoCommonDir,
       overrideFile: config.override_file,
       stateName: name,
       serviceNames: analysis.serviceNames,

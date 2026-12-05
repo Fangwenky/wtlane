@@ -84,6 +84,7 @@ export interface GcDockerLabelOrphan {
   readonly project_name: string;
   readonly workspace_id?: string;
   readonly worktree_path?: string;
+  readonly repo_common_dir?: string;
   readonly containers: readonly string[];
   readonly volumes: readonly string[];
 }
@@ -219,6 +220,7 @@ async function scanAndCleanDockerLabelOrphans(params: {
   readonly hostEnv: NodeJS.ProcessEnv;
   readonly activeRegistryWorkspaces: Readonly<Record<string, WorkspaceRegistryEntry>>;
   readonly currentWorktree: WorktreeInfo | null;
+  readonly scope: "repo" | "all";
   readonly pathChecker: PathAccessChecker;
   readonly dryRun: boolean;
   readonly force: boolean;
@@ -233,6 +235,7 @@ async function scanAndCleanDockerLabelOrphans(params: {
     hostEnv,
     activeRegistryWorkspaces,
     currentWorktree,
+    scope,
     pathChecker,
     dryRun,
     force,
@@ -266,6 +269,7 @@ async function scanAndCleanDockerLabelOrphans(params: {
     readonly projectName: string;
     workspaceId?: string;
     worktreePath?: string;
+    repoCommonDir?: string;
     readonly containers: string[];
     readonly volumes: string[];
   }
@@ -294,12 +298,31 @@ async function scanAndCleanDockerLabelOrphans(params: {
       return;
     }
 
+    // Hard volume guardrail (P0): never delete fixed-name shared volumes or cross-project volumes.
+    if (kind === "volume") {
+      if (!resourceId.startsWith(`${projectName}_`)) {
+        warnings.push(
+          `Skipped Docker volume "${resourceId}" for project "${projectName}": volume name does not start with "${projectName}_" (refusing to delete fixed-name or shared volume).`,
+        );
+        return;
+      }
+      const composeProjectLabel = labels["com.docker.compose.project"]?.trim();
+      if (composeProjectLabel && composeProjectLabel !== projectName) {
+        warnings.push(
+          `Skipped Docker volume "${resourceId}" for project "${projectName}": com.docker.compose.project="${composeProjectLabel}" does not match "${projectName}".`,
+        );
+        return;
+      }
+    }
+
+    const repoCommonDir = labels["com.wtlane.repo_common_dir"]?.trim() || undefined;
     let group = groups.get(projectName);
     if (!group) {
       group = {
         projectName,
         workspaceId: labels["com.wtlane.workspace_id"]?.trim() || undefined,
         worktreePath: labels["com.wtlane.worktree_path"]?.trim() || undefined,
+        repoCommonDir,
         containers: [],
         volumes: [],
       };
@@ -310,6 +333,9 @@ async function scanAndCleanDockerLabelOrphans(params: {
       }
       if (!group.worktreePath && labels["com.wtlane.worktree_path"]?.trim()) {
         group.worktreePath = labels["com.wtlane.worktree_path"].trim();
+      }
+      if (!group.repoCommonDir && repoCommonDir) {
+        group.repoCommonDir = repoCommonDir;
       }
     }
 
@@ -350,6 +376,43 @@ async function scanAndCleanDockerLabelOrphans(params: {
     }
   }
 
+  const canonicalCurrentRepoCommonDir = currentWorktree
+    ? await canonicalizePath(currentWorktree.gitCommonDir)
+    : null;
+  const labelRepoWorktreesCache = new Map<string, readonly GitWorktreeEntry[] | null>();
+
+  async function resolveRepoWorktreesForGroup(
+    repoCommonDir: string,
+  ): Promise<readonly GitWorktreeEntry[] | null> {
+    const canonicalRepoDir = await canonicalizePath(repoCommonDir);
+    if (
+      currentWorktree &&
+      canonicalCurrentRepoCommonDir &&
+      canonicalRepoDir === canonicalCurrentRepoCommonDir
+    ) {
+      return currentWorktree.worktrees;
+    }
+    if (labelRepoWorktreesCache.has(canonicalRepoDir)) {
+      return labelRepoWorktreesCache.get(canonicalRepoDir) ?? null;
+    }
+
+    const probeDirs = [repoCommonDir, path.dirname(repoCommonDir)];
+    for (const dir of probeDirs) {
+      if (await pathExists(dir, pathChecker)) {
+        try {
+          const list = await listGitWorktrees(dir);
+          labelRepoWorktreesCache.set(canonicalRepoDir, list);
+          return list;
+        } catch {
+          // Try next probe directory.
+        }
+      }
+    }
+
+    labelRepoWorktreesCache.set(canonicalRepoDir, null);
+    return null;
+  }
+
   const dockerOrphans: GcDockerLabelOrphan[] = [];
   const cleanedDockerOrphans: GcDockerLabelOrphan[] = [];
 
@@ -364,51 +427,91 @@ async function scanAndCleanDockerLabelOrphans(params: {
       continue;
     }
 
+    // Scope isolation (P1-1): in repo-scoped GC, only touch groups belonging to the current repo.
+    if (scope === "repo") {
+      if (!canonicalCurrentRepoCommonDir) {
+        warnings.push(
+          `Skipped Docker label orphan "${group.projectName}": unable to determine current repository common dir in repo-scoped GC.`,
+        );
+        continue;
+      }
+      if (!group.repoCommonDir) {
+        warnings.push(
+          `Skipped Docker label orphan "${group.projectName}": missing com.wtlane.repo_common_dir label (fail-closed in repo-scoped GC).`,
+        );
+        continue;
+      }
+      const canonicalGroupRepo = await canonicalizePath(group.repoCommonDir);
+      if (canonicalGroupRepo !== canonicalCurrentRepoCommonDir) {
+        continue;
+      }
+    }
+
+    // Fail-closed (P1-1): never delete a group lacking com.wtlane.worktree_path.
+    if (!group.worktreePath) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}": missing com.wtlane.worktree_path label (fail-closed protection).`,
+      );
+      continue;
+    }
+
     // Guardrail 3b: inspect worktree_path disk existence, git worktree list, and `git worktree lock`
-    if (group.worktreePath) {
-      const canonicalWtPath = await canonicalizePath(group.worktreePath);
+    const canonicalWtPath = await canonicalizePath(group.worktreePath);
+    const accessRes = await pathChecker(group.worktreePath);
+    if (accessRes.state === "error") {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): unable to inspect worktree directory (${accessRes.message}).`,
+      );
+      continue;
+    }
 
-      // Check current repo worktrees for locked/active protection even if dir is missing on disk
-      const currentMatch = currentWorktree?.worktrees.find((wt) => wt.path === canonicalWtPath);
-      if (currentMatch?.locked) {
-        warnings.push(
-          `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
-        );
-        continue;
-      }
+    // Verify git worktree lock / live status via the owning repository's git common dir (fail-closed if unverifiable).
+    if (!group.repoCommonDir) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): missing com.wtlane.repo_common_dir label; unable to verify git worktree lock status (fail-closed protection).`,
+      );
+      continue;
+    }
 
-      const accessRes = await pathChecker(group.worktreePath);
-      if (accessRes.state === "error") {
-        warnings.push(
-          `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): unable to inspect worktree directory (${accessRes.message}).`,
-        );
-        continue;
-      }
+    const repoWorktrees = await resolveRepoWorktreesForGroup(group.repoCommonDir);
+    if (repoWorktrees === null) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): unable to query git worktree list for "${group.repoCommonDir}" to verify lock status (fail-closed protection).`,
+      );
+      continue;
+    }
 
-      if (accessRes.state === "exists") {
-        // Directory still exists: verify whether it is still a live git worktree (or locked)
-        let isLiveOrLocked = false;
-        if (currentMatch && !currentMatch.prunable) {
-          isLiveOrLocked = true;
-        } else {
-          try {
-            const liveWorktrees = await listGitWorktrees(group.worktreePath);
-            const matched = liveWorktrees.find((wt) => wt.path === canonicalWtPath);
-            if (matched?.locked) {
-              warnings.push(
-                `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
-              );
-              isLiveOrLocked = true;
-            } else if (matched && !matched.prunable) {
-              isLiveOrLocked = true;
-            }
-          } catch {
-            // Not inside a valid git worktree -> eligible for cleanup
+    const repoMatch = repoWorktrees.find((wt) => wt.path === canonicalWtPath);
+    if (repoMatch?.locked) {
+      warnings.push(
+        `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
+      );
+      continue;
+    }
+
+    if (accessRes.state === "exists") {
+      // Directory still exists: verify whether it is still a live git worktree (or locked)
+      let isLiveOrLocked = false;
+      if (repoMatch && !repoMatch.prunable) {
+        isLiveOrLocked = true;
+      } else {
+        try {
+          const liveWorktrees = await listGitWorktrees(group.worktreePath);
+          const matched = liveWorktrees.find((wt) => wt.path === canonicalWtPath);
+          if (matched?.locked) {
+            warnings.push(
+              `Skipped Docker label orphan "${group.projectName}" (${group.worktreePath}): worktree is protected by "git worktree lock".`,
+            );
+            isLiveOrLocked = true;
+          } else if (matched && !matched.prunable) {
+            isLiveOrLocked = true;
           }
+        } catch {
+          // Not inside a valid git worktree -> eligible for cleanup
         }
-        if (isLiveOrLocked) {
-          continue;
-        }
+      }
+      if (isLiveOrLocked) {
+        continue;
       }
     }
 
@@ -416,6 +519,7 @@ async function scanAndCleanDockerLabelOrphans(params: {
       project_name: group.projectName,
       ...(group.workspaceId ? { workspace_id: group.workspaceId } : {}),
       ...(group.worktreePath ? { worktree_path: group.worktreePath } : {}),
+      ...(group.repoCommonDir ? { repo_common_dir: group.repoCommonDir } : {}),
       containers: [...group.containers],
       volumes: [...group.volumes],
     };
@@ -772,6 +876,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
           hostEnv,
           activeRegistryWorkspaces: registrySnapshot.workspaces,
           currentWorktree,
+          scope,
           pathChecker,
           dryRun: true,
           force,
@@ -803,6 +908,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
           hostEnv,
           activeRegistryWorkspaces: registrySnapshot.workspaces,
           currentWorktree,
+          scope,
           pathChecker,
           dryRun: false,
           force,
@@ -1093,6 +1199,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
         hostEnv,
         activeRegistryWorkspaces: latestRegistryAfterGc.workspaces,
         currentWorktree,
+        scope,
         pathChecker,
         dryRun: false,
         force,

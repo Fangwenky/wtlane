@@ -127,6 +127,7 @@ export {
 } from "./loader.js";
 export {
   type EffectiveConfigResolution,
+  isTrustedSidecarConfigFile,
   type ResolveConfigWorktreeInput,
   type ResolveEffectiveConfigOptions,
   resolveEffectiveConfig,

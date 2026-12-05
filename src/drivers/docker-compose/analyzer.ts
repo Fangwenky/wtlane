@@ -607,8 +607,15 @@ function ingestComposeRecord(params: {
   readonly doc?: ReturnType<typeof parseDocument>;
   readonly stateName: string;
   readonly model: ParsedComposeModel;
+  readonly isFlattenedConfig?: boolean;
+  readonly staticFixedVolumeNames?: ReadonlySet<string>;
 }): void {
-  const { parsedDoc, relFile, doc, stateName, model } = params;
+  const { parsedDoc, relFile, doc, stateName, model, isFlattenedConfig, staticFixedVolumeNames } =
+    params;
+  const flatProjectName =
+    isFlattenedConfig && typeof parsedDoc.name === "string" && parsedDoc.name.trim().length > 0
+      ? parsedDoc.name.trim()
+      : undefined;
   const seenServices = new Set(model.serviceOrder);
 
   if (
@@ -785,15 +792,21 @@ function ingestComposeRecord(params: {
           const volNameTag =
             doc && isMap(volumesAst) ? getAstNodeTag(doc, ["volumes", volName, "name"]) : null;
           const rawName = rawVolDef.name;
+          const trimmedName =
+            rawName === null || rawName === undefined ? "" : String(rawName).trim();
+          const isComposeSynthesizedProjectVolumeName =
+            Boolean(isFlattenedConfig && flatProjectName) &&
+            trimmedName === `${flatProjectName}_${volName}` &&
+            !staticFixedVolumeNames?.has(volName);
+
           if (
             volNameTag === "!reset" ||
-            rawName === null ||
-            rawName === undefined ||
-            (typeof rawName === "string" && rawName.trim().length === 0)
+            trimmedName.length === 0 ||
+            isComposeSynthesizedProjectVolumeName
           ) {
             current.fixedName = undefined;
           } else {
-            current.fixedName = String(rawName).trim();
+            current.fixedName = trimmedName;
             current.file = relFile;
           }
         }
@@ -979,6 +992,12 @@ export async function analyzeComposeFiles(
       });
       const parsedFlat: unknown = JSON.parse(flattenedRes.stdout);
       if (isPlainRecord(parsedFlat)) {
+        const staticFixedVolumeNames = new Set<string>();
+        for (const [volName, volInfo] of model.volumes.entries()) {
+          if (volInfo.fixedName) {
+            staticFixedVolumeNames.add(volName);
+          }
+        }
         const flatModel = createEmptyComposeModel();
         flatModel.hasExtendsOrInclude = true;
         ingestComposeRecord({
@@ -986,6 +1005,8 @@ export async function analyzeComposeFiles(
           relFile: config.compose_files[0] ?? "docker-compose.yml",
           stateName,
           model: flatModel,
+          isFlattenedConfig: true,
+          staticFixedVolumeNames,
         });
         model = flatModel;
         usedFlattenedConfig = true;
@@ -1170,7 +1191,7 @@ export async function analyzeComposeFiles(
 
   const managedNamedVolumes: string[] = [];
   for (const [volName, volInfo] of model.volumes.entries()) {
-    if (!volInfo.external) {
+    if (!volInfo.external && !volInfo.fixedName) {
       managedNamedVolumes.push(volName);
     }
   }

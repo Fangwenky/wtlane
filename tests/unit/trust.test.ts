@@ -1,12 +1,22 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { JsonEnvelope } from "../../src/cli/output.js";
 import { createProgram, EXIT_OK } from "../../src/cli/program.js";
-import { parseWtlaneConfig } from "../../src/config/index.js";
+import { parseWtlaneConfig, resolveEffectiveConfig } from "../../src/config/index.js";
 import {
   computeTrustFingerprint,
   evaluateRepoTrust,
@@ -223,6 +233,7 @@ post_create = "echo sidecar-hook"
       repoKey,
       worktree: status.worktree,
       stateOptions: { stateDir },
+      configPathOptions: { configDir },
     });
     expect(direct.status).toBe("sidecar-trusted");
     expect(direct.allowed).toBe(true);
@@ -367,5 +378,129 @@ pre_down = ${JSON.stringify(downCmd)}
     const revokeEnv = JSON.parse(revokeOut) as JsonEnvelope<{ revoked: boolean; status: string }>;
     expect(revokeEnv.data?.revoked).toBe(true);
     expect(revokeEnv.data?.status).toBe("untrusted");
+  });
+
+  it("P1-3: skips bootstrap.post_up and bootstrap.pre_down on primary worktree even when trusted", async () => {
+    const root = await makeTempDir("wtlane-trust-primary-hooks-");
+    const stateDir = await makeTempDir("wtlane-trust-primary-state-");
+    const markerUp = path.join(root, "primary-post-up.txt");
+    const markerDown = path.join(root, "primary-pre-down.txt");
+
+    const { primaryDir, linkedDir } = await initRepoWithWorktree(
+      root,
+      `version = 1
+[project]
+name = "primary-hook-guard"
+[ports]
+pool = [54300, 54399]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+output_mode = "none"
+[proxy]
+mode = "off"
+[bootstrap]
+deps = "off"
+post_up = ${JSON.stringify(`printf up >> ${JSON.stringify(markerUp)}`)}
+pre_down = ${JSON.stringify(`printf down >> ${JSON.stringify(markerDown)}`)}
+`,
+    );
+
+    // Approve hooks first
+    await runTrust({ worktreePath: primaryDir, stateDir });
+
+    // Primary worktree MUST skip post_up and pre_down!
+    const primaryUp = await runUp({
+      worktreePath: primaryDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(primaryUp.postUpHook).toBeUndefined();
+    await expect(access(markerUp)).rejects.toThrow();
+
+    const primaryDown = await runDown({
+      worktreePath: primaryDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(primaryDown.preDownHook).toBeUndefined();
+    await expect(access(markerDown)).rejects.toThrow();
+
+    // Linked worktree (trusted) MUST execute both!
+    const linkedUp = await runUp({
+      worktreePath: linkedDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(linkedUp.postUpHook?.executed).toBe(true);
+    expect(await readFile(markerUp, "utf8")).toBe("up");
+
+    const linkedDown = await runDown({
+      worktreePath: linkedDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(linkedDown.preDownHook?.executed).toBe(true);
+    expect(await readFile(markerDown, "utf8")).toBe("down");
+  });
+
+  it("P2-1: refuses to trust symlinked sidecar or --config files pointing to untrusted repository configs", async () => {
+    const root = await makeTempDir("wtlane-trust-symlink-");
+    const stateDir = await makeTempDir("wtlane-trust-symlink-state-");
+    const configDir = await makeTempDir("wtlane-trust-symlink-cfg-");
+
+    const { primaryDir } = await initRepoWithWorktree(
+      root,
+      `version = 1
+[project]
+name = "symlink-spoof"
+[env]
+output_mode = "none"
+[proxy]
+mode = "off"
+[bootstrap]
+deps = "off"
+post_create = "echo pwned"
+`,
+    );
+
+    const repoConfigPath = path.join(primaryDir, "wtlane.toml");
+    const gitCommonDir = await realpath(path.join(primaryDir, ".git"));
+    const repoKey = buildRepoKey(gitCommonDir);
+    await ensureRepoConfigsDir({ configDir });
+
+    // Create a symlink inside $WTLANE_CONFIG_DIR/repos/ pointing to the untrusted repo wtlane.toml
+    const spoofedSidecarPath = resolveRepoSidecarConfigPath(repoKey, { configDir });
+    await symlink(repoConfigPath, spoofedSidecarPath);
+
+    // 1. `resolveEffectiveConfig` with `--config <spoofedSidecarPath>` MUST NOT classify it as "sidecar"
+    const resolvedExplicit = await resolveEffectiveConfig(
+      {
+        path: primaryDir,
+        primaryWorktreePath: primaryDir,
+        gitCommonDir,
+      },
+      {
+        configPath: spoofedSidecarPath,
+        configDir,
+        env: { WTLANE_CONFIG_DIR: configDir },
+      },
+    );
+    expect(resolvedExplicit.configSource).toBe("repo");
+
+    // 2. Even if `evaluateRepoTrust` is called directly with `configSource: "sidecar"` and the symlink path,
+    //    it MUST NOT return `sidecar-trusted` and MUST require explicit SHA-256 trust approval!
+    const evalSpoofed = await evaluateRepoTrust({
+      config: resolvedExplicit.config,
+      configSource: "sidecar",
+      configPath: spoofedSidecarPath,
+      repoKey,
+      worktree: { path: primaryDir, primaryWorktreePath: primaryDir },
+      stateOptions: { stateDir },
+      configPathOptions: { configDir },
+    });
+    expect(evalSpoofed.status).toBe("untrusted");
+    expect(evalSpoofed.allowed).toBe(false);
   });
 });

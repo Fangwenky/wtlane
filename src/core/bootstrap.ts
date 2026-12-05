@@ -8,6 +8,7 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -186,6 +187,9 @@ export function checkForbiddenBootstrapPath(
   }
   if (segments.includes(".venv") || segments.includes("venv")) {
     return { forbidden: true, reason: "python_venv" };
+  }
+  if (segments.includes("node_modules")) {
+    return { forbidden: true, reason: "node_modules" };
   }
   if (isEnvSecretPath(normalized)) {
     return { forbidden: true, reason: "env_file" };
@@ -466,6 +470,30 @@ async function listGitIgnoredEntries(
   }
 }
 
+function formatForbiddenBootstrapWarning(
+  relPath: string,
+  reason: string,
+  resolvedTargetRel?: string,
+): string | null {
+  const targetDetail =
+    resolvedTargetRel && normalizeRelPosix(resolvedTargetRel) !== normalizeRelPosix(relPath)
+      ? ` (resolves to "${normalizeRelPosix(resolvedTargetRel)}")`
+      : "";
+  if (reason === "python_venv") {
+    return `Refused to copy Python virtualenv "${relPath}"${targetDetail}: copying .venv/venv breaks absolute interpreter paths. Use "uv sync --frozen --offline" in [bootstrap].post_create instead.`;
+  }
+  if (reason === "node_modules") {
+    return `Skipped copying "${relPath}"${targetDetail}: node_modules is excluded from file copy and managed by [bootstrap].deps.`;
+  }
+  if (reason === "env_file" || reason === "configured_env_file") {
+    return `Skipped copying "${relPath}"${targetDetail}: .env* and configured base/target env files are excluded to protect Primary-State Fuse.`;
+  }
+  if (resolvedTargetRel) {
+    return `Skipped copying "${relPath}"${targetDetail}: resolved path is excluded from bootstrap copy (${reason}).`;
+  }
+  return null;
+}
+
 async function copyFileOrDirSafely(params: {
   readonly primaryRoot: string;
   readonly targetRoot: string;
@@ -474,6 +502,8 @@ async function copyFileOrDirSafely(params: {
   readonly copiedFiles: string[];
   readonly skippedFiles: string[];
   readonly warnings: string[];
+  readonly canonicalPrimaryRoot?: string;
+  readonly visitedRealDirs?: Set<string>;
 }): Promise<void> {
   const { primaryRoot, targetRoot, relPath, extraExcluded, copiedFiles, skippedFiles, warnings } =
     params;
@@ -481,14 +511,9 @@ async function copyFileOrDirSafely(params: {
   const forbidden = checkForbiddenBootstrapPath(relPath, extraExcluded);
   if (forbidden.forbidden) {
     skippedFiles.push(relPath);
-    if (forbidden.reason === "python_venv") {
-      warnings.push(
-        `Refused to copy Python virtualenv "${relPath}": copying .venv/venv breaks absolute interpreter paths. Use "uv sync --frozen --offline" in [bootstrap].post_create instead.`,
-      );
-    } else if (forbidden.reason === "env_file" || forbidden.reason === "configured_env_file") {
-      warnings.push(
-        `Skipped copying "${relPath}": .env* and configured base/target env files are excluded to protect Primary-State Fuse.`,
-      );
+    const warning = formatForbiddenBootstrapWarning(relPath, forbidden.reason);
+    if (warning) {
+      warnings.push(warning);
     }
     return;
   }
@@ -518,9 +543,44 @@ async function copyFileOrDirSafely(params: {
     throw error;
   }
 
+  // Re-verify realpath target inside primaryRoot against forbidden rules so intra-repo
+  // symlinks (or symlinks nested inside copied directories) cannot bypass .env*/.venv/node_modules rules.
+  const canonicalPrimaryRoot = params.canonicalPrimaryRoot ?? (await realpath(primaryRoot));
+  let realSrc: string;
+  try {
+    realSrc = await realpath(safeSrc);
+  } catch {
+    skippedFiles.push(relPath);
+    return;
+  }
+
+  const resolvedSrcRel = path.relative(canonicalPrimaryRoot, realSrc);
+  if (
+    resolvedSrcRel === "" ||
+    resolvedSrcRel === "." ||
+    resolvedSrcRel === ".." ||
+    resolvedSrcRel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(resolvedSrcRel)
+  ) {
+    skippedFiles.push(relPath);
+    warnings.push(
+      `Blocked unsafe bootstrap copy path "${relPath}": resolved target escapes primary worktree root.`,
+    );
+    return;
+  }
+
+  const realForbidden = checkForbiddenBootstrapPath(resolvedSrcRel, extraExcluded);
+  if (realForbidden.forbidden) {
+    skippedFiles.push(relPath);
+    const warning = formatForbiddenBootstrapWarning(relPath, realForbidden.reason, resolvedSrcRel);
+    if (warning) {
+      warnings.push(warning);
+    }
+    return;
+  }
+
   if (srcStat.isSymbolicLink()) {
-    // resolvePathInsideRoot already verified target containment, check real target type
-    const targetStat = await stat(safeSrc).catch(() => null);
+    const targetStat = await stat(realSrc).catch(() => null);
     if (!targetStat) {
       skippedFiles.push(relPath);
       return;
@@ -529,7 +589,14 @@ async function copyFileOrDirSafely(params: {
   }
 
   if (srcStat.isDirectory()) {
-    const children = (await readdir(safeSrc)).sort((a, b) => a.localeCompare(b));
+    const visitedRealDirs = params.visitedRealDirs ?? new Set<string>();
+    if (visitedRealDirs.has(realSrc)) {
+      skippedFiles.push(relPath);
+      return;
+    }
+    visitedRealDirs.add(realSrc);
+
+    const children = (await readdir(realSrc)).sort((a, b) => a.localeCompare(b));
     for (const child of children) {
       const childRel = path.posix.join(normalizeRelPosix(relPath), child);
       await copyFileOrDirSafely({
@@ -540,6 +607,8 @@ async function copyFileOrDirSafely(params: {
         copiedFiles,
         skippedFiles,
         warnings,
+        canonicalPrimaryRoot,
+        visitedRealDirs,
       });
     }
     return;
@@ -555,7 +624,7 @@ async function copyFileOrDirSafely(params: {
   }
 
   await mkdir(path.dirname(safeDst), { recursive: true });
-  await copyFile(safeSrc, safeDst);
+  await copyFile(realSrc, safeDst);
   copiedFiles.push(normalizeRelPosix(relPath));
 }
 
@@ -618,6 +687,8 @@ export async function executeTrustedBootstrapHook(params: {
   readonly repoKey: string;
   readonly env: NodeJS.ProcessEnv;
   readonly registryOptions?: RegistryOptions;
+  readonly configDir?: string;
+  readonly homeDir?: string;
   readonly lifecycleRunner?: LifecycleCommandRunner;
 }): Promise<{ readonly execution: BootstrapHookExecution; readonly warnings: readonly string[] }> {
   const warnings: string[] = [];
@@ -628,6 +699,11 @@ export async function executeTrustedBootstrapHook(params: {
     repoKey: params.repoKey,
     worktree: params.worktree,
     stateOptions: params.registryOptions,
+    configPathOptions: {
+      env: params.registryOptions?.env ?? params.env,
+      homeDir: params.homeDir ?? params.registryOptions?.homeDir,
+      configDir: params.configDir,
+    },
   });
 
   if (!trust.allowed) {
@@ -803,10 +879,9 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
           const forbidden = checkForbiddenBootstrapPath(normalized, extraExcluded);
           if (forbidden.forbidden) {
             skippedFiles.push(normalized);
-            if (forbidden.reason === "env_file" || forbidden.reason === "configured_env_file") {
-              warnings.push(
-                `Skipped "${normalized}" from .worktreeinclude: .env* files are excluded to protect Primary-State Fuse.`,
-              );
+            const warning = formatForbiddenBootstrapWarning(normalized, forbidden.reason);
+            if (warning) {
+              warnings.push(warning);
             }
             continue;
           }
@@ -917,15 +992,25 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
       repoKey,
       env: options.hookEnv ?? hostEnv,
       registryOptions,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
       lifecycleRunner: options.lifecycleRunner,
     });
     postCreate = hookRes.execution;
     warnings.push(...hookRes.warnings);
   }
 
-  const bootstrappedAt = new Date().toISOString();
+  // P2-2: If `post_create` was skipped because repo hooks are untrusted/changed, do NOT mark
+  // `bootstrapped_at` complete so running `wtlane trust` followed by `wtlane up`/`wtlane bootstrap`
+  // naturally runs `post_create` without needing `--force`.
+  const postCreateBlockedByTrust = Boolean(
+    postCreate &&
+      !postCreate.executed &&
+      (postCreate.skippedReason === "untrusted" || postCreate.skippedReason === "changed"),
+  );
+  const bootstrappedAt = postCreateBlockedByTrust ? null : new Date().toISOString();
 
-  if (!options.skipRegistryWrite) {
+  if (!options.skipRegistryWrite && bootstrappedAt !== null) {
     await updateRegistry((current) => {
       const existing = current.workspaces[worktree.workspaceId];
       if (!existing) {
@@ -1094,6 +1179,14 @@ async function runBootstrapDeps(params: {
       return tryOfflineInstall("skipped_unsupported_fs");
     }
   } else if (platform === "linux") {
+    // P2-4: Cross-volume pre-check before reflink probing (reflinks require same filesystem).
+    if (srcStat.dev !== dstParentStat.dev) {
+      warnings.push(
+        `Skipped node_modules CoW clone: primary worktree and linked worktree are on different volumes (dev ${srcStat.dev} vs ${dstParentStat.dev}); refusing byte-by-byte physical copy.`,
+      );
+      return tryOfflineInstall("skipped_different_volume");
+    }
+
     const reflinkSupported = await probeLinuxReflinkSupport({
       targetDir: worktreePath,
       dev: dstParentStat.dev,

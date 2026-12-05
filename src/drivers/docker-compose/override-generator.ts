@@ -57,6 +57,8 @@ export interface RenderComposeOverrideInput {
   readonly workspaceId: string;
   /** Optional worktree path added as `com.wtlane.worktree_path` label on services and managed volumes. */
   readonly worktreePath?: string;
+  /** Optional git common dir added as `com.wtlane.repo_common_dir` label for repo-scoped and cross-repo GC lock checks. */
+  readonly repoCommonDir?: string;
   /** Full-fidelity short/long port override lists per service (takes precedence over `managedPortsByService`). */
   readonly portOverridesByService?: Readonly<Record<string, readonly RenderedComposePortItem[]>>;
   /** Original Compose port counts per service, enforced via invariant `output.length >= original`. */
@@ -184,6 +186,7 @@ export function renderComposeOverrideYaml(input: RenderComposeOverrideInput): st
     projectName,
     workspaceId,
     worktreePath,
+    repoCommonDir,
     portOverridesByService,
     originalPortCounts,
     containerNameOverrides,
@@ -297,6 +300,9 @@ export function renderComposeOverrideYaml(input: RenderComposeOverrideInput): st
     if (worktreePath) {
       labelsMap.set("com.wtlane.worktree_path", createDoubleQuotedScalar(worktreePath));
     }
+    if (repoCommonDir) {
+      labelsMap.set("com.wtlane.repo_common_dir", createDoubleQuotedScalar(repoCommonDir));
+    }
     serviceMap.set("labels", labelsMap);
 
     servicesMap.set(serviceName, serviceMap);
@@ -315,6 +321,9 @@ export function renderComposeOverrideYaml(input: RenderComposeOverrideInput): st
       volLabels.set("com.wtlane.workspace_id", createDoubleQuotedScalar(workspaceId));
       if (worktreePath) {
         volLabels.set("com.wtlane.worktree_path", createDoubleQuotedScalar(worktreePath));
+      }
+      if (repoCommonDir) {
+        volLabels.set("com.wtlane.repo_common_dir", createDoubleQuotedScalar(repoCommonDir));
       }
       volEntry.set("labels", volLabels);
       volumesMap.set(volName, volEntry);
@@ -429,6 +438,7 @@ export async function writeComposeOverrideFile(
     projectName: input.projectName,
     workspaceId: input.workspaceId,
     ...(input.includeWorktreePathLabel === false ? {} : { worktreePath: input.worktreePath }),
+    ...(input.repoCommonDir ? { repoCommonDir: input.repoCommonDir } : {}),
     ...(input.portOverridesByService
       ? { portOverridesByService: input.portOverridesByService }
       : {}),

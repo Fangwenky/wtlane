@@ -533,4 +533,182 @@ deps = "off"
     const bootstrapVenvCheck = doctorRes.checks.find((c) => c.id === "git.bootstrap.venv");
     expect(bootstrapVenvCheck?.severity).toBe("error");
   });
+
+  it("blocks intra-repo symlinks to .env/.venv (top-level & nested in copied dirs), excludes node_modules from copy, and pre-checks Linux cross-volume CoW", async () => {
+    const root = await makeTempDir("wtlane-boot-p12-");
+    const outsideDir = await makeTempDir("wtlane-boot-p12-outside-");
+    const stateDir = await makeTempDir("wtlane-boot-p12-state-");
+    const outsideFile = path.join(outsideDir, "outside-secret.txt");
+    await writeFile(outsideFile, "OUTSIDE_SECRET", "utf8");
+
+    const { primaryDir, linkedDir } = await initRepoWithLinkedWorktree(root, {
+      ".gitignore": [
+        ".env",
+        ".venv/",
+        "node_modules/",
+        "packages/app/node_modules/",
+        "sneaky-env-link.txt",
+        "sneaky-venv-link",
+        "local-assets/",
+      ].join("\n"),
+      ".worktreeinclude": [
+        "sneaky-env-link.txt",
+        "sneaky-venv-link",
+        "local-assets",
+        "node_modules",
+        "packages/app/node_modules",
+        "*",
+      ].join("\n"),
+      "wtlane.toml": `version = 1
+[project]
+name = "p12-boot"
+[env]
+base_files = [".env"]
+output_mode = "none"
+[proxy]
+mode = "off"
+[bootstrap]
+respect_worktreeinclude = true
+copy_files = ["sneaky-env-link.txt", "sneaky-venv-link", "local-assets", "node_modules"]
+deps = "cow"
+`,
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    });
+
+    // Populate primary files & intra-repo symlinks targeting .env and .venv
+    await writeFile(path.join(primaryDir, ".env"), "DATABASE_URL=postgres://primary\n", "utf8");
+    await mkdir(path.join(primaryDir, ".venv/bin"), { recursive: true });
+    await writeFile(path.join(primaryDir, ".venv/bin/python"), "fake-py", "utf8");
+    await mkdir(path.join(primaryDir, "node_modules/pkg"), { recursive: true });
+    await writeFile(
+      path.join(primaryDir, "node_modules/pkg/index.js"),
+      "module.exports={};",
+      "utf8",
+    );
+    await mkdir(path.join(primaryDir, "packages/app/node_modules/foo"), { recursive: true });
+    await writeFile(path.join(primaryDir, "packages/app/node_modules/foo/index.js"), "1", "utf8");
+
+    await symlink(".env", path.join(primaryDir, "sneaky-env-link.txt"));
+    await symlink(".venv", path.join(primaryDir, "sneaky-venv-link"));
+
+    await mkdir(path.join(primaryDir, "local-assets"), { recursive: true });
+    await writeFile(path.join(primaryDir, "local-assets/good.txt"), "SAFE_DATA", "utf8");
+    await symlink("../.env", path.join(primaryDir, "local-assets/nested-env-link.txt"));
+    await symlink("../.venv", path.join(primaryDir, "local-assets/nested-venv-link"));
+    await symlink(outsideFile, path.join(primaryDir, "local-assets/nested-outside-link.txt"));
+
+    // P2-4: Linux cross-volume `stat.dev` mismatch MUST return skipped_different_volume BEFORE probing `cp --reflink=always`
+    const linuxCrossVolCalls: Array<readonly string[]> = [];
+    const res = await runBootstrap({
+      worktreePath: linkedDir,
+      registry: { stateDir },
+      platform: "linux",
+      reflinkCache: new Map<number, boolean>(),
+      statFn: async (p) => ({
+        dev: p.includes("primary") ? 111 : 222,
+        isDirectory: () => true,
+        isFile: () => false,
+      }),
+      commandRunner: async (cmd, args) => {
+        linuxCrossVolCalls.push([cmd, ...args]);
+        if (cmd === "git") {
+          const { stdout, stderr } = await execFileAsync(cmd, [...args], {
+            cwd: primaryDir,
+            encoding: "utf8",
+          });
+          return { stdout, stderr };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    // Only legitimate file inside local-assets copied!
+    expect(res.copiedFiles).toEqual(["local-assets/good.txt"]);
+    expect(await readFile(path.join(linkedDir, "local-assets/good.txt"), "utf8")).toBe("SAFE_DATA");
+
+    // ALL intra-repo symlinks to .env/.venv, nested symlinks, and node_modules MUST NOT be copied!
+    for (const blocked of [
+      "sneaky-env-link.txt",
+      "sneaky-venv-link",
+      "local-assets/nested-env-link.txt",
+      "local-assets/nested-venv-link",
+      "local-assets/nested-outside-link.txt",
+      "node_modules",
+      "packages/app/node_modules",
+    ]) {
+      await expect(access(path.join(linkedDir, blocked))).rejects.toThrow();
+    }
+
+    // Warnings must mention symlink targets resolving to .env / .venv
+    expect(res.warnings.some((w) => w.includes("sneaky-env-link.txt") && w.includes(".env"))).toBe(
+      true,
+    );
+    expect(res.warnings.some((w) => w.includes("sneaky-venv-link") && w.includes(".venv"))).toBe(
+      true,
+    );
+    expect(res.warnings.some((w) => w.includes("nested-env-link.txt"))).toBe(true);
+    expect(res.warnings.some((w) => w.includes("nested-venv-link"))).toBe(true);
+    expect(res.warnings.some((w) => w.includes("nested-outside-link.txt"))).toBe(true);
+
+    // P2-4: Linux cross-volume skipped BEFORE calling `cp` at all!
+    expect(res.deps.action).toBe("skipped_different_volume");
+    expect(linuxCrossVolCalls.some((c) => c[0] === "cp")).toBe(false);
+  });
+
+  it("does not mark bootstrapped_at complete when post_create is skipped for untrusted repo hooks, allowing retry after wtlane trust without --force", async () => {
+    const root = await makeTempDir("wtlane-boot-p22-");
+    const stateDir = await makeTempDir("wtlane-boot-p22-state-");
+    const markerFile = path.join(root, "post-create-ran.txt");
+    const { primaryDir, linkedDir } = await initRepoWithLinkedWorktree(root, {
+      "wtlane.toml": `version = 1
+[project]
+name = "p22-retry"
+[ports]
+pool = [54200, 54299]
+slot_size = 10
+[ports.services]
+web = 0
+[env]
+output_mode = "none"
+[proxy]
+mode = "off"
+[bootstrap]
+deps = "off"
+post_create = ${JSON.stringify(`printf ran > ${JSON.stringify(markerFile)}`)}
+`,
+    });
+
+    // 1. First `runUp` without trust: post_create is skipped and bootstrapped_at MUST remain unset
+    const firstUp = await runUp({
+      worktreePath: linkedDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(firstUp.bootstrap?.postCreate?.executed).toBe(false);
+    expect(firstUp.bootstrap?.bootstrappedAt).toBeNull();
+    expect(firstUp.warnings.some((w) => w.includes('Run "wtlane trust"'))).toBe(true);
+    await expect(access(markerFile)).rejects.toThrow();
+
+    const regBeforeTrust = await readRegistry({ stateDir });
+    expect(
+      regBeforeTrust.workspaces[firstUp.worktree.workspaceId]?.bootstrapped_at,
+    ).toBeUndefined();
+
+    // 2. Approve repo hooks via `wtlane trust`
+    const { runTrust } = await import("../../src/core/index.js");
+    await runTrust({ worktreePath: primaryDir, stateDir });
+
+    // 3. Simply re-run `runUp` (NO `--force` needed!): post_create now executes and sets bootstrapped_at
+    const secondUp = await runUp({
+      worktreePath: linkedDir,
+      registry: { stateDir },
+      env: { ...process.env, WTLANE_STATE_DIR: stateDir },
+    });
+    expect(secondUp.bootstrap?.postCreate?.executed).toBe(true);
+    expect(secondUp.bootstrap?.bootstrappedAt).toBeTruthy();
+    expect(await readFile(markerFile, "utf8")).toBe("ran");
+
+    const regAfterTrust = await readRegistry({ stateDir });
+    expect(regAfterTrust.workspaces[secondUp.worktree.workspaceId]?.bootstrapped_at).toBeTruthy();
+  });
 });
