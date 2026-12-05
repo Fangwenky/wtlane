@@ -38,15 +38,36 @@ const ANSI_BOLD_YELLOW = "\x1b[1;33m";
 
 const ESC_CHAR = String.fromCharCode(0x1b);
 const BEL_CHAR = String.fromCharCode(0x07);
+const C1_ST_CHAR = String.fromCharCode(0x9c);
+const C1_OSC_CHAR = String.fromCharCode(0x9d);
+const C1_CSI_CHAR = String.fromCharCode(0x9b);
+const C1_DCS_CLASS = `[${String.fromCharCode(0x90)}${String.fromCharCode(0x98)}${String.fromCharCode(0x9e)}${String.fromCharCode(0x9f)}]`;
+// Closed or unclosed 7-bit/8-bit OSC, DCS/SOS/PM/APC, CSI (C1 & non-SGR 7-bit), charset nF (e.g. ESC(0), and 2-byte ESC (e.g. ESCc)
 const OSC_RE = new RegExp(
-  `${ESC_CHAR}\\][^${BEL_CHAR}${ESC_CHAR}]*(?:${BEL_CHAR}|${ESC_CHAR}\\\\)`,
+  `${ESC_CHAR}\\][^${BEL_CHAR}${ESC_CHAR}]*(?:${BEL_CHAR}|${ESC_CHAR}\\\\|$)`,
   "g",
 );
-const DCS_RE = new RegExp(`${ESC_CHAR}[P^_][^${ESC_CHAR}]*${ESC_CHAR}\\\\`, "g");
+const C1_OSC_RE = new RegExp(
+  `${C1_OSC_CHAR}[^${BEL_CHAR}${C1_ST_CHAR}${ESC_CHAR}]*(?:${BEL_CHAR}|${C1_ST_CHAR}|${ESC_CHAR}\\\\|$)`,
+  "g",
+);
+const DCS_RE = new RegExp(`${ESC_CHAR}[PX^_][^${ESC_CHAR}]*(?:${ESC_CHAR}\\\\|$)`, "g");
+const C1_DCS_RE = new RegExp(
+  `${C1_DCS_CLASS}[^${C1_ST_CHAR}${ESC_CHAR}]*(?:${C1_ST_CHAR}|${ESC_CHAR}\\\\|$)`,
+  "g",
+);
+const C1_CSI_RE = new RegExp(`${C1_CSI_CHAR}[0-?]*[ -/]*[@-~]?`, "g");
 const CSI_RE = new RegExp(`${ESC_CHAR}\\[[0-?]*[ -/]*[@-~]`, "g");
+const CSI_UNCLOSED_RE = new RegExp(`${ESC_CHAR}\\[[0-?]*[ -/]*$`, "g");
+const ESC_NF_RE = new RegExp(`${ESC_CHAR}[ -/]+[0-~]`, "g");
+const ESC_2BYTE_RE = new RegExp(`${ESC_CHAR}[0-Z\\\\^_-~]`, "g");
 const SGR_RE = new RegExp(`${ESC_CHAR}\\[([0-9;]*)m`, "g");
-const CTRL_RE = new RegExp(
-  `[${String.fromCharCode(0x00)}-${String.fromCharCode(0x08)}${String.fromCharCode(0x0b)}-${String.fromCharCode(0x1a)}${String.fromCharCode(0x1c)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}]`,
+const CTRL_AND_C1_RE = new RegExp(
+  `[${String.fromCharCode(0x00)}-${String.fromCharCode(0x08)}${String.fromCharCode(0x0b)}-${String.fromCharCode(0x1a)}${String.fromCharCode(0x1c)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}]`,
+  "g",
+);
+const ORPHAN_ESC_AND_CTRL_RE = new RegExp(
+  `[${String.fromCharCode(0x00)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}]`,
   "g",
 );
 
@@ -356,10 +377,24 @@ function renderRecentRequestLine(req: ProxyTelemetryRecord, width: number, color
   return `  ${style(time, ANSI_DIM, color)}  ${proto}  ${status}  ${method}  ${safePath}  ${style(target, ANSI_DIM, color)}  ${dur}`;
 }
 
+function stripUnsafeTextControls(segment: string): string {
+  return segment
+    .replace(OSC_RE, "")
+    .replace(C1_OSC_RE, "")
+    .replace(DCS_RE, "")
+    .replace(C1_DCS_RE, "")
+    .replace(C1_CSI_RE, "")
+    .replace(CSI_UNCLOSED_RE, "")
+    .replace(ESC_NF_RE, "")
+    .replace(ESC_2BYTE_RE, "")
+    .replace(ORPHAN_ESC_AND_CTRL_RE, "");
+}
+
 /**
  * Sanitizes a single terminal log line:
  * 1. Redacts secrets via `redactTextLine`
- * 2. Strips OSC (including OSC 52/8), DCS/PM/APC, non-SGR CSI, carriage-return overwrites, and C0 controls
+ * 2. Strips 7-bit/8-bit OSC (incl. unclosed OSC 52/8), DCS/SOS/PM/APC, C1 CSI (`\x9b`),
+ *    non-SGR CSI, charset/2-byte ESC (`\x1bc`, `\x1b(0`), carriage-return overwrites, C0 and C1 (`[\x80-\x9f]`) controls
  * 3. Preserves ONLY standard 16-color foreground + basic style SGR when `color: true` (zero backgrounds,
  *    zero 256-color/truecolor); strips ALL escape codes when `color: false` (NO_COLOR)
  * 4. Truncates by visible width without splitting escape sequences and terminates colored lines with `\x1b[0m`
@@ -370,17 +405,24 @@ function sanitizeTerminalLogLine(rawLine: string, maxWidth: number, color: boole
   }
   let text = redactTextLine(rawLine)
     .replace(OSC_RE, "")
+    .replace(C1_OSC_RE, "")
     .replace(DCS_RE, "")
+    .replace(C1_DCS_RE, "")
+    .replace(C1_CSI_RE, "")
     .replace(CSI_RE, (seq) => (seq.endsWith("m") ? seq : ""))
+    .replace(CSI_UNCLOSED_RE, "")
+    .replace(ESC_NF_RE, "")
+    .replace(ESC_2BYTE_RE, "")
     .replace(/\r+$/, "");
   const lastCr = text.lastIndexOf("\r");
   if (lastCr !== -1) {
     text = text.slice(lastCr + 1);
   }
-  text = text.replace(CTRL_RE, "");
+  text = text.replace(CTRL_AND_C1_RE, "");
 
   if (!color) {
-    return truncateText(text.replace(SGR_RE, ""), maxWidth);
+    const plain = stripUnsafeTextControls(text.replace(SGR_RE, ""));
+    return truncateText(plain, maxWidth);
   }
 
   // Filter SGR codes to safe 16-color foreground & text attributes only
@@ -390,7 +432,10 @@ function sanitizeTerminalLogLine(rawLine: string, maxWidth: number, color: boole
   let match = SGR_RE.exec(text);
   while (match !== null) {
     if (match.index > lastIndex) {
-      tokens.push({ kind: "text", value: text.slice(lastIndex, match.index) });
+      const safeText = stripUnsafeTextControls(text.slice(lastIndex, match.index));
+      if (safeText.length > 0) {
+        tokens.push({ kind: "text", value: safeText });
+      }
     }
     const rawCodes = (match[1] || "0").split(";").map((part) => Number.parseInt(part, 10));
     const safeCodes: number[] = [];
@@ -427,7 +472,10 @@ function sanitizeTerminalLogLine(rawLine: string, maxWidth: number, color: boole
     match = SGR_RE.exec(text);
   }
   if (lastIndex < text.length) {
-    tokens.push({ kind: "text", value: text.slice(lastIndex) });
+    const safeTail = stripUnsafeTextControls(text.slice(lastIndex));
+    if (safeTail.length > 0) {
+      tokens.push({ kind: "text", value: safeTail });
+    }
   }
 
   let totalVisible = 0;
@@ -603,7 +651,8 @@ function formatConfirmBar(
 }
 
 function formatNoticeBar(notice: string, width: number, color: boolean): string {
-  const safe = truncateText(notice, Math.max(16, width - 4));
+  const cleaned = clean(stripUnsafeTextControls(notice));
+  const safe = truncateText(cleaned, Math.max(16, width - 4));
   const lower = safe.toLowerCase();
   if (lower.startsWith("stopping ") || lower.startsWith("running ")) {
     return `  ${style(`⠋ ${safe}`, ANSI_DIM, color)}`;

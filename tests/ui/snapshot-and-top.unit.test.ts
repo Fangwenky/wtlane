@@ -414,6 +414,65 @@ describe("renderTopFrame", () => {
     expect(logs3).not.toMatch(forbiddenAnsiRe);
   });
 
+  it("strips non-CSI escapes (RIS, charset, unclosed OSC) and C1 8-bit controls in logs and notices under both color and NO_COLOR", () => {
+    const base = makeSampleSnapshot();
+    const lanes = base.repos.flatMap((r) => r.lanes);
+    const activeLane = lanes[0];
+    if (!activeLane) {
+      throw new Error("Expected active lane");
+    }
+    const snapshot: ControlTowerSnapshot = { ...base, lanes };
+    const c1ControlRe = new RegExp(`[${String.fromCharCode(0x80)}-${String.fromCharCode(0x9f)}]`);
+    const evilLines = [
+      "\x1bc\x1b(0alpha\x1b]52;c;abc",
+      "before\x9b2Jafter\x85mid",
+      "\x1b[32mok\x1b[0m-\x1bc\x1b(0\x9b2Jclean\x1b]8;;http://evil",
+    ];
+
+    const noColorFrame = renderTopFrame(snapshot, {
+      color: false,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      notice: "Stopped \x1bc\x1b(0\x9b2Jfeat-top\x1b]52;c;leak",
+      expandedLogs: {
+        workspaceId: activeLane.workspace_id,
+        slug: activeLane.slug,
+        lines: evilLines,
+      },
+    });
+    expect(noColorFrame).not.toContain("\x1b");
+    expect(noColorFrame).not.toMatch(c1ControlRe);
+    expect(noColorFrame).toContain("alpha");
+    expect(noColorFrame).toContain("beforeaftermid");
+    expect(noColorFrame).toContain("ok-clean");
+    expect(noColorFrame).toContain("Stopped feat-top");
+    expect(noColorFrame).not.toContain("52;c;");
+    expect(noColorFrame).not.toContain("2J");
+
+    const colorFrame = renderTopFrame(snapshot, {
+      color: true,
+      width: 110,
+      live: true,
+      selectedIndex: 0,
+      notice: "Stopped \x1bc\x1b(0\x9b2Jfeat-top\x1b]52;c;leak",
+      expandedLogs: {
+        workspaceId: activeLane.workspace_id,
+        slug: activeLane.slug,
+        lines: evilLines,
+      },
+    });
+    expect(colorFrame).not.toMatch(c1ControlRe);
+    expect(colorFrame).not.toContain("\x1bc");
+    expect(colorFrame).not.toContain("\x1b(0");
+    expect(colorFrame).not.toContain("52;c;");
+    expect(colorFrame).not.toContain("2J");
+    expect(colorFrame).not.toContain("http://evil");
+    // Valid 16-color SGR is preserved in color mode and terminated with reset
+    expect(colorFrame).toContain("\x1b[32mok\x1b[0m-clean\x1b[0m");
+    expect(colorFrame).toContain("Stopped feat-top");
+  });
+
   it("shows concise hint when telemetry_available is false", () => {
     const base = makeSampleSnapshot({
       proxy: {

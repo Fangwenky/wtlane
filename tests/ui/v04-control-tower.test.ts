@@ -738,4 +738,283 @@ setInterval(() => {}, 1000);
     const metaSpan = redactedRow.childNodes.find((n) => n.className === "dm it ul");
     expect(metaSpan?.textContent).toBe("meta");
   });
+
+  it("renders Live Traffic thead/tbody cleanly via el(), keeps <input> textContent empty, and guards oG against modal race conditions", async () => {
+    const csrf = generateCsrfToken();
+    const nonce = generateCspNonce();
+    const html = renderControlTowerPage(csrf, nonce);
+    const scriptMatch = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
+    const code = scriptMatch?.[1] ?? "";
+
+    interface DomNode {
+      nodeType: number;
+      tagName?: string;
+      id: string;
+      className: string;
+      textContent: string;
+      childNodes: DomNode[];
+      hidden: boolean;
+      disabled: boolean;
+      checked: boolean;
+      value: string;
+      title: string;
+      dataset: Record<string, string>;
+      listeners: Record<string, Array<(ev: unknown) => void>>;
+      appendChild: (c: DomNode) => DomNode;
+      append: (...cs: DomNode[]) => void;
+      prepend: (...cs: DomNode[]) => void;
+      replaceChildren: (...cs: DomNode[]) => void;
+      addEventListener: (ev: string, fn: (e: unknown) => void) => void;
+      setAttribute: (k: string, v: string) => void;
+      removeAttribute: (k: string) => void;
+      getAttribute: (k: string) => string | null;
+      remove: () => void;
+      focus: () => void;
+    }
+
+    const makeEl = (tag: string): DomNode => {
+      const attrs = new Map<string, string>();
+      const node: DomNode = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        id: "",
+        className: "",
+        textContent: "",
+        childNodes: [],
+        hidden: false,
+        disabled: false,
+        checked: false,
+        value: "",
+        title: "",
+        dataset: {},
+        listeners: {},
+        appendChild(c) {
+          this.childNodes.push(c);
+          return c;
+        },
+        append(...cs) {
+          this.childNodes.push(...cs);
+        },
+        prepend(...cs) {
+          this.childNodes.unshift(...cs);
+        },
+        replaceChildren(...cs) {
+          this.childNodes = [...cs];
+        },
+        addEventListener(ev, fn) {
+          this.listeners[ev] = this.listeners[ev] ?? [];
+          this.listeners[ev].push(fn);
+        },
+        setAttribute(k, v) {
+          attrs.set(k, v);
+        },
+        removeAttribute(k) {
+          attrs.delete(k);
+        },
+        getAttribute(k) {
+          return k === "content" ? csrf : (attrs.get(k) ?? null);
+        },
+        remove() {},
+        focus() {},
+      };
+      return node;
+    };
+
+    const byId = new Map<string, DomNode>();
+    const fakeDoc = {
+      documentElement: makeEl("html"),
+      querySelector: () => makeEl("meta"),
+      getElementById: (id: string) => {
+        let found = byId.get(id);
+        if (!found) {
+          found = makeEl("div");
+          found.id = id;
+          byId.set(id, found);
+        }
+        return found;
+      },
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (text: string): DomNode => ({
+        ...makeEl("#text"),
+        nodeType: 3,
+        tagName: undefined,
+        textContent: text,
+      }),
+      createDocumentFragment: () => makeEl("#fragment"),
+      addEventListener() {},
+    };
+
+    const gcDeferred: { resolve?: (val: unknown) => void } = {};
+    const gcPreviewPromise = new Promise((resolve) => {
+      gcDeferred.resolve = resolve;
+    });
+
+    const sampleLane = {
+      workspace_id: "ws-lane-1",
+      slug: "feat-billing",
+      repo_name: "acme-web",
+      repo_common_dir: "/tmp/acme/.git",
+      worktree_path: "/tmp/acme/feat-billing",
+      branch: "feat-billing",
+      slot: 599,
+      status: "active",
+      is_primary: false,
+      is_current: true,
+      requests_60s: 2,
+      ports: [{ service: "web", port: 19990, listening: true, latency_ms: 2 }],
+      routes: [
+        {
+          service: "web",
+          hostname: "feat-billing.localhost",
+          url: "http://feat-billing.localhost:1355",
+          path: "/",
+        },
+      ],
+      states: [{ name: "db", driver: "postgres", summary: "postgres · wtl_feat_billing_599" }],
+      processes: [
+        {
+          procId: "p1",
+          pid: 41822,
+          pgid: 41822,
+          alive: true,
+          mode: "managed",
+          commandDisplay: "pnpm dev",
+        },
+      ],
+    };
+
+    const snapshotPayload = {
+      proxy: {
+        backend: "builtin",
+        running: true,
+        port: 1355,
+        uptime_ms: 12000,
+        telemetry_available: true,
+      },
+      summary: { active_lanes: 1, stopped_lanes: 0, orphaned_lanes: 1, total_requests_60s: 2 },
+      repos: [
+        {
+          repo_name: "acme-web",
+          repo_root: "/tmp/acme",
+          repo_common_dir: "/tmp/acme/.git",
+          lanes: [sampleLane],
+        },
+      ],
+      lanes: [sampleLane],
+      recent_requests: [
+        {
+          ts: "2026-12-05T08:00:01.000Z",
+          workspace_id: "ws-lane-1",
+          slug: "feat-billing",
+          method: "GET",
+          pathname: "/api/orders",
+          status: 200,
+          duration_ms: 14,
+          protocol: "http",
+        },
+        {
+          ts: "2026-12-05T08:00:02.000Z",
+          workspace_id: "ws-lane-1",
+          slug: "feat-billing",
+          method: "POST",
+          pathname: "/api/fail",
+          status: 500,
+          duration_ms: 82,
+          protocol: "http",
+        },
+      ],
+    };
+
+    const fakeWindow: Record<string, unknown> = {
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+
+    vm.runInNewContext(code, {
+      window: fakeWindow,
+      document: fakeDoc,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async (url: string) => {
+        if (url === "/api/gc/preview") {
+          const data = await gcPreviewPromise;
+          return { ok: true, json: async () => data };
+        }
+        return { ok: true, json: async () => snapshotPayload };
+      },
+      URL,
+      setTimeout,
+      clearTimeout,
+      navigator: {},
+    });
+
+    // Wait for initial ref(0) snapshot fetch & render
+    await new Promise((r) => setTimeout(r, 20));
+
+    const collectAll = (root: DomNode): DomNode[] => {
+      const out: DomNode[] = [root];
+      for (const child of root.childNodes) {
+        out.push(...collectAll(child));
+      }
+      return out;
+    };
+
+    const collectText = (node: DomNode): string =>
+      node.childNodes.length > 0 ? node.childNodes.map(collectText).join("") : node.textContent;
+
+    const tbRoot = byId.get("tb");
+    const lrRoot = byId.get("lr");
+    expect(tbRoot).toBeDefined();
+    expect(lrRoot).toBeDefined();
+
+    // Verify zero malformed className (e.g. "[object Object]") across entire rendered traffic & lanes DOM
+    const allNodes = [...collectAll(tbRoot as DomNode), ...collectAll(lrRoot as DomNode)];
+    for (const node of allNodes) {
+      expect(typeof node.className).toBe("string");
+      expect(node.className).not.toContain("[object");
+    }
+
+    // Verify Live Traffic table has 6 <th> headers and 2 <tbody> rows
+    const thead = allNodes.find((n) => n.tagName === "THEAD");
+    const tbody = allNodes.find((n) => n.tagName === "TBODY");
+    expect(thead).toBeDefined();
+    expect(tbody).toBeDefined();
+    const thHeaders = collectAll(thead as DomNode)
+      .filter((n) => n.tagName === "TH")
+      .map((n) => n.textContent);
+    expect(thHeaders).toEqual(["Time", "Method", "Lane", "Path", "Status", "Duration"]);
+
+    const bodyRows = (tbody as DomNode).childNodes.filter((n) => n.tagName === "TR");
+    expect(bodyRows).toHaveLength(2);
+    expect(collectText(bodyRows[0] as DomNode)).toContain("/api/orders");
+    expect(collectText(bodyRows[0] as DomNode)).toContain("200");
+    expect(bodyRows[1]?.className).toBe("r5");
+    expect(collectText(bodyRows[1] as DomNode)).toContain("/api/fail");
+    expect(collectText(bodyRows[1] as DomNode)).toContain("500");
+
+    // Verify P2-1 (oG async race guard) & P2-2 (<input> checkbox textContent is empty, not "0")
+    const gcBtn = byId.get("b-gc");
+    expect(gcBtn?.listeners.click?.length).toBeGreaterThan(0);
+    gcBtn?.listeners.click?.[0]?.({ currentTarget: gcBtn });
+
+    // Switch immediately to Stop Lane modal while /api/gc/preview is still pending
+    const stopBtn = collectAll(lrRoot as DomNode).find(
+      (n) => n.tagName === "BUTTON" && n.textContent === "Stop Lane",
+    );
+    expect(stopBtn).toBeDefined();
+    stopBtn?.listeners.click?.[0]?.({ currentTarget: stopBtn });
+
+    const modalBody = byId.get("my") as DomNode;
+    const modalTitle = byId.get("mt") as DomNode;
+    expect(modalTitle.textContent).toBe("Stop feat-billing?");
+    const checkbox = collectAll(modalBody).find((n) => n.tagName === "INPUT");
+    expect(checkbox).toBeDefined();
+    expect(checkbox?.textContent).toBe("");
+
+    // Now resolve the stale /api/gc/preview response — must NOT overwrite Stop Lane modal!
+    gcDeferred.resolve?.({
+      orphans: [{ slug: "stale-orphan", worktree_path: "/tmp/old", slot: 1 }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(modalTitle.textContent).toBe("Stop feat-billing?");
+    expect(collectText(modalBody)).not.toContain("stale-orphan");
+  });
 });
