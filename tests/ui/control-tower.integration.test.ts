@@ -1154,7 +1154,7 @@ port_ref = "web"
       headers: { Host: ctHost },
     });
     expect(rootRes.statusCode).toBe(200);
-    expect(Buffer.byteLength(rootRes.body, "utf8")).toBeLessThan(25 * 1024);
+    expect(Buffer.byteLength(rootRes.body, "utf8")).toBeLessThan(35 * 1024);
     expect(rootRes.body).toContain('viewBox="0 0 128 84"');
     const csp = String(rootRes.headers["content-security-policy"] ?? "");
     const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);

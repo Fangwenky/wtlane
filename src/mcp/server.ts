@@ -14,12 +14,28 @@ import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { runDoctor } from "../core/doctor.js";
 import { runEnv, runStatus, runUp } from "../core/orchestrator.js";
-import { PrimaryFuseError, sanitizeDiagnosticText } from "../core/primary-fuse.js";
+import { PrimaryFuseError } from "../core/primary-fuse.js";
 import type { RegistryOptions } from "../core/registry.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree } from "../core/worktree.js";
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
+import {
+  REDACTED_PLACEHOLDER,
+  redactEnvMap,
+  redactEnvValue,
+  redactUriCredentials,
+  SENSITIVE_KEY_PATTERN,
+  sanitizeDiagnosticText,
+} from "../utils/redact.js";
 import { resolveGlobalConfigPath } from "../utils/xdg.js";
+
+export {
+  REDACTED_PLACEHOLDER,
+  redactEnvMap,
+  redactEnvValue,
+  redactUriCredentials,
+  SENSITIVE_KEY_PATTERN,
+};
 
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26" as const;
@@ -32,195 +48,6 @@ export const JSONRPC_INTERNAL_ERROR = -32603;
 
 /** Maximum allowed size (in UTF-8 bytes) for a single newline-delimited JSON-RPC frame. */
 export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
-
-export const REDACTED_PLACEHOLDER = "[REDACTED]" as const;
-
-/**
- * Matches sensitive environment variable key names across UPPER_SNAKE_CASE,
- * concatenated prefixes (`PGPASSWORD`, `DBPASSWORD`, `CLIENTSECRET`, `APPTOKEN`,
- * `PGPASS`), and camelCase boundaries while avoiding false positives on benign
- * identifiers such as `COMPASS`, `BYPASS`, `PASSPORT`, `AUTHOR`, `TOKENIZER`,
- * `DATABASE_URL`, `PORT`, and `APP_URL`.
- */
-export const SENSITIVE_KEY_PATTERN =
-  /(?:(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|SECRETS|TOKEN|TOKENS|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY|MASTER_?KEY|ENCRYPTION_?KEY|SESSION_?KEY|CLIENT_?KEY|CREDENTIAL|CREDENTIALS|HMAC_?KEY|CERT(?:IFICATE)?_?KEY)(?:$|_)|(?:^|_)(?:(?:PG|DB|REDIS|MYSQL|MONGO|SMTP|MAIL|FTP|SSH|ADMIN|USER|APP|ROOT|CLIENT)PASS|PASS)(?:$|_)|(?:^|_)AUTH(?:ORIZATION)?(?:$|_))/i;
-
-const SENSITIVE_QUERY_KEYS = new Set([
-  "password",
-  "passwd",
-  "pwd",
-  "token",
-  "secret",
-  "auth",
-  "api_key",
-  "apikey",
-  "access_token",
-  "x-amz-signature",
-  "signature",
-  "sig",
-]);
-
-const URI_WITH_SCHEME_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi;
-const CREDENTIAL_URI_PATTERN = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
-const SENSITIVE_QUERY_PARAM_PATTERN =
-  /[?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=[^&#\s]+/i;
-const SENSITIVE_QUERY_PARAM_REPLACE_PATTERN =
-  /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=)[^&#\s"'`]+/gi;
-const KV_PASSWORD_PATTERN = /(^|[\s;])(password|passwd|pwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;]+)/gi;
-const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
-const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
-const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
-const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
-const KNOWN_SECRET_TOKEN_PREFIX_PATTERN =
-  /(?:^|[\s"'`=:,;([{])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?=$|[\s"'`,;)\]}])/i;
-
-function normalizeKeyForSensitivityCheck(key: string): string {
-  return key
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-    .replace(/[^A-Za-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
-}
-
-function isSensitiveEnvKey(key: string): boolean {
-  const normalized = normalizeKeyForSensitivityCheck(key);
-  if (normalized.length === 0) {
-    return false;
-  }
-  return SENSITIVE_KEY_PATTERN.test(normalized);
-}
-
-function isCanonicalBase64BasicCredential(token: string): boolean {
-  if (token.length < 4 || token.length % 4 === 1) {
-    return false;
-  }
-  const normalized = token.replace(/=+$/, "");
-  const padded =
-    token.length % 4 === 0 ? token : token.padEnd(token.length + (4 - (token.length % 4)), "=");
-  const decoded = Buffer.from(padded, "base64");
-  if (decoded.length === 0) {
-    return false;
-  }
-  if (decoded.toString("base64").replace(/=+$/, "") !== normalized) {
-    return false;
-  }
-  const text = decoded.toString("utf8");
-  if (!text.includes(":") || text.includes("\uFFFD")) {
-    return false;
-  }
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function containsBasicAuthSecret(value: string): boolean {
-  if (AUTH_HEADER_BASIC_PATTERN.test(value)) {
-    return true;
-  }
-  BASIC_TOKEN_CANDIDATE_PATTERN.lastIndex = 0;
-  let match = BASIC_TOKEN_CANDIDATE_PATTERN.exec(value);
-  while (match !== null) {
-    const candidate = match[1];
-    if (candidate && (isCanonicalBase64BasicCredential(candidate) || candidate.length >= 12)) {
-      return true;
-    }
-    match = BASIC_TOKEN_CANDIDATE_PATTERN.exec(value);
-  }
-  return false;
-}
-
-/**
- * Redacts userinfo credentials in a URI to `scheme://***:***@host/...` and
- * masks sensitive query parameters (`password`, `token`, `secret`, `api_key`, etc.).
- */
-export function redactUriCredentials(rawUri: string): string {
-  try {
-    const parsed = new URL(rawUri);
-    let mutated = false;
-    if (parsed.username || parsed.password) {
-      parsed.username = "***";
-      parsed.password = "***";
-      mutated = true;
-    }
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
-        parsed.searchParams.set(key, "***");
-        mutated = true;
-      }
-    }
-    return mutated ? parsed.toString() : rawUri;
-  } catch {
-    return rawUri
-      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***:***@")
-      .replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
-  }
-}
-
-/**
- * Strictly redacts a single environment variable value for MCP responses:
- * - Any non-empty value under a sensitive key name -> `"[REDACTED]"` (no URI exemption)
- * - PEM private keys, HTTP Basic/Bearer credentials, and known API token prefixes -> `"[REDACTED]"`
- * - Credential-bearing URIs & sensitive query params (`password`, `token`, `x-amz-signature`, `signature`, `sig`, etc.) -> `scheme://***:***@host/...` / `param=***`
- * - libpq / ODBC key-value connection string passwords (`password=...`, `passwd=...`, `pwd=...`) -> `password=***`
- */
-export function redactEnvValue(
-  key: string,
-  value: string,
-): { readonly value: string; readonly redacted: boolean } {
-  if (isSensitiveEnvKey(key)) {
-    if (value.length === 0) {
-      return { value: "", redacted: false };
-    }
-    return { value: REDACTED_PLACEHOLDER, redacted: true };
-  }
-
-  if (
-    PEM_PRIVATE_KEY_PATTERN.test(value) ||
-    BEARER_TOKEN_PATTERN.test(value) ||
-    containsBasicAuthSecret(value) ||
-    KNOWN_SECRET_TOKEN_PREFIX_PATTERN.test(value)
-  ) {
-    return { value: REDACTED_PLACEHOLDER, redacted: true };
-  }
-
-  let scrubbed = value;
-
-  if (CREDENTIAL_URI_PATTERN.test(scrubbed) || SENSITIVE_QUERY_PARAM_PATTERN.test(scrubbed)) {
-    scrubbed = scrubbed.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
-    scrubbed = scrubbed.replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
-  }
-
-  KV_PASSWORD_PATTERN.lastIndex = 0;
-  if (KV_PASSWORD_PATTERN.test(scrubbed)) {
-    KV_PASSWORD_PATTERN.lastIndex = 0;
-    scrubbed = scrubbed.replace(KV_PASSWORD_PATTERN, "$1$2$3***");
-  }
-
-  return { value: scrubbed, redacted: scrubbed !== value };
-}
-
-export function redactEnvMap(vars: Readonly<Record<string, string>>): {
-  readonly env: Record<string, string>;
-  readonly redactedKeys: readonly string[];
-} {
-  const env: Record<string, string> = {};
-  const redactedKeys: string[] = [];
-
-  for (const key of Object.keys(vars).sort((a, b) => a.localeCompare(b))) {
-    const raw = vars[key] ?? "";
-    const res = redactEnvValue(key, raw);
-    env[key] = res.value;
-    if (res.redacted) {
-      redactedKeys.push(key);
-    }
-  }
-
-  return { env, redactedKeys };
-}
 
 export interface McpToolAnnotations {
   readonly readOnlyHint: boolean;

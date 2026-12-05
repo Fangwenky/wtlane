@@ -75,6 +75,7 @@ export {
   type ControlTowerLane,
   type ControlTowerLaneStatus,
   type ControlTowerPortInfo,
+  type ControlTowerProcessInfo,
   type ControlTowerProxyInfo,
   type ControlTowerRepoGroup,
   type ControlTowerRouteInfo,

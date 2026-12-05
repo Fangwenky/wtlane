@@ -72,6 +72,7 @@ import {
 } from "./bootstrap.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
 import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
+import { type StoppedProcessSummary, stopWorkspaceProcesses } from "./process-manager.js";
 import {
   type RegistryOptions,
   readRegistry,
@@ -931,6 +932,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
 export interface DownOptions extends CommonWorkflowOptions {
   readonly keepState?: boolean;
   readonly volumes?: boolean;
+  readonly stopTimeoutMs?: number;
 }
 
 export interface DownResult {
@@ -940,6 +942,7 @@ export interface DownResult {
   readonly workspaceState: "removed" | "stopped" | "unregistered";
   readonly releasedSlot: number | null;
   readonly releasedPorts: Record<string, number>;
+  readonly stoppedProcs: readonly StoppedProcessSummary[];
   readonly tornDownResources: Record<string, ResourceMetadata>;
   readonly keptResources: Record<string, ResourceMetadata>;
   readonly unregisteredAliases: readonly string[];
@@ -988,6 +991,24 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     targetPath: null,
     warnings: [],
   };
+
+  // Stop all managed process groups for this workspace BEFORE tearing down
+  // databases, Compose stacks, proxy routes, or artifact directories (zero zombies).
+  let stoppedProcs: StoppedProcessSummary[] = [];
+  if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+    try {
+      stoppedProcs = await stopWorkspaceProcesses(worktree.workspaceId, {
+        ...registryOptions,
+        ...(options.stopTimeoutMs !== undefined ? { stopTimeoutMs: options.stopTimeoutMs } : {}),
+      });
+    } catch (error) {
+      teardownWarnings.push(
+        `Failed to stop managed processes for "${worktree.baseSlug}": ${sanitizeDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+        )}`,
+      );
+    }
+  }
 
   // Run trusted `bootstrap.pre_down` hook before tearing down state resources (never on primary worktree).
   if (!worktree.isPrimary && resolved?.config.bootstrap?.pre_down) {
@@ -1162,6 +1183,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
     workspaceState,
     releasedSlot,
     releasedPorts,
+    stoppedProcs,
     tornDownResources,
     keptResources,
     unregisteredAliases,

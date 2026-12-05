@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-import os from "node:os";
 import { Command } from "commander";
 import pkg from "../../package.json" with { type: "json" };
 import {
@@ -18,6 +16,7 @@ import type { ProxyConfig } from "../config/schema.js";
 import { runBootstrap } from "../core/bootstrap.js";
 import { runDoctor } from "../core/doctor.js";
 import { runGc } from "../core/gc.js";
+import { followRotatingLog, readTailLines } from "../core/log-rotator.js";
 import {
   prepareExecContext,
   runConfigShow,
@@ -27,6 +26,14 @@ import {
   runStatus,
   runUp,
 } from "../core/orchestrator.js";
+import {
+  listManagedProcessesWithStatus,
+  listWorkspaceLogCandidates,
+  resolveExecMode,
+  runInteractivePassthroughProcess,
+  runManagedForegroundProcess,
+  startManagedDaemonProcess,
+} from "../core/process-manager.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { runTrust } from "../core/trust.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
@@ -44,10 +51,11 @@ import {
   ensureControlTowerRunning,
   type OpenBrowserResult,
   openBrowserSafely,
+  probePorts,
   startForegroundUiServer,
   stopStandaloneUiServer,
 } from "../ui/index.js";
-import { resolveGlobalConfigPath } from "../utils/xdg.js";
+import { assertValidProcId, resolveGlobalConfigPath } from "../utils/xdg.js";
 import {
   CliError,
   classifyCliError,
@@ -146,6 +154,16 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     description:
       "Hydrate a linked worktree with .worktreeinclude files, CoW node_modules, and trusted post_create hook",
   },
+  {
+    name: "ps",
+    description:
+      "List managed background/foreground processes and unmanaged listening ports across worktree lanes",
+  },
+  {
+    name: "logs",
+    description:
+      "Read or follow redacted rotating logs captured from managed processes in this worktree",
+  },
 ] as const;
 
 export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
@@ -207,62 +225,21 @@ function isEnvShellFormat(value: string): value is EnvShellFormat {
   return (ENV_SHELL_FORMATS as readonly string[]).includes(value);
 }
 
-function signalExitCode(signal: NodeJS.Signals | null): number {
-  if (!signal) {
-    return EXIT_ERROR;
+function formatUptimeSeconds(startedAtIso: string): string {
+  const startedMs = Date.parse(startedAtIso);
+  if (Number.isNaN(startedMs)) {
+    return "-";
   }
-  const num = os.constants.signals[signal];
-  return typeof num === "number" ? 128 + num : EXIT_ERROR;
-}
-
-function spawnInheritedCommand(
-  command: string,
-  args: readonly string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  writeStderr: (message: string) => void,
-): Promise<number> {
-  return new Promise((resolve) => {
-    const child = spawn(command, [...args], {
-      cwd,
-      env,
-      stdio: "inherit",
-    });
-
-    const forwardSigint = (): void => {
-      if (!child.killed) {
-        child.kill("SIGINT");
-      }
-    };
-    const forwardSigterm = (): void => {
-      if (!child.killed) {
-        child.kill("SIGTERM");
-      }
-    };
-
-    process.on("SIGINT", forwardSigint);
-    process.on("SIGTERM", forwardSigterm);
-
-    const cleanupSignals = (): void => {
-      process.off("SIGINT", forwardSigint);
-      process.off("SIGTERM", forwardSigterm);
-    };
-
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      cleanupSignals();
-      writeStderr(`wtlane exec: failed to spawn "${command}": ${error.message}\n`);
-      resolve(error.code === "ENOENT" ? 127 : EXIT_ERROR);
-    });
-
-    child.once("close", (code, signal) => {
-      cleanupSignals();
-      if (code !== null) {
-        resolve(code);
-      } else {
-        resolve(signalExitCode(signal));
-      }
-    });
-  });
+  const secs = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+  if (secs < 60) {
+    return `${secs}s`;
+  }
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) {
+    return `${mins}m${secs % 60}s`;
+  }
+  const hours = Math.floor(mins / 60);
+  return `${hours}h${mins % 60}m`;
 }
 
 async function tryLoadProxyConfigFromDir(
@@ -606,6 +583,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--volumes",
       "Also remove project-scoped Docker Compose named volumes (-v; never removes external volumes)",
     )
+    .option(
+      "--stop-timeout <ms>",
+      "Graceful SIGTERM-to-SIGKILL timeout in milliseconds for managed processes (default: 5000)",
+    )
     .option("--json", "Output machine-readable JSON envelope")
     .action(
       async (cmdOpts: {
@@ -613,10 +594,15 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         config?: string;
         keepState?: boolean;
         volumes?: boolean;
+        stopTimeout?: string;
         json?: boolean;
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const stopTimeoutMs =
+            cmdOpts.stopTimeout !== undefined
+              ? parsePositiveIntOption(cmdOpts.stopTimeout, "--stop-timeout")
+              : undefined;
           const result = await runDown({
             worktreePath: cmdOpts.worktree ?? baseCwd,
             configPath: cmdOpts.config,
@@ -624,6 +610,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             env: baseEnv,
             keepState: Boolean(cmdOpts.keepState),
             volumes: Boolean(cmdOpts.volumes),
+            ...(stopTimeoutMs !== undefined ? { stopTimeoutMs } : {}),
           });
 
           emitWarnings(result.warnings);
@@ -639,6 +626,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 workspace_state: result.workspaceState,
                 released_slot: result.releasedSlot,
                 released_ports: result.releasedPorts,
+                stopped_procs: result.stoppedProcs,
                 torn_down_resources: result.tornDownResources,
                 kept_resources: result.keptResources,
                 env_cleaned: result.cleanup.cleaned,
@@ -656,6 +644,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             const actionLabel =
               result.workspaceState === "stopped" ? "stopped (state kept)" : "torn down";
             writeStdout(`Workspace "${result.worktree.baseSlug}" ${actionLabel} (${slotNote})\n`);
+            if (result.stoppedProcs.length > 0) {
+              const procSummary = result.stoppedProcs
+                .map((p) => `${p.proc_id.slice(0, 8)}(pid=${p.pid},${p.status})`)
+                .join(", ");
+              writeStdout(`  Stopped procs: ${procSummary}\n`);
+            }
             const tornDownSummary = formatResourcesList(result.tornDownResources);
             if (tornDownSummary) {
               writeStdout(`  Destroyed state: ${tornDownSummary}\n`);
@@ -850,6 +844,23 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--unsafe-allow-primary-state",
       "Allow executing even if linked worktree points to primary database state",
     )
+    .option(
+      "-i, --interactive",
+      "Run in native TTY passthrough mode (detached=false, stdio=inherit; no log capture)",
+    )
+    .option(
+      "--managed",
+      "Force managed PGID mode with redacted rotating log capture even for interactive commands",
+    )
+    .option(
+      "--daemon",
+      "Run detached in the background with redacted rotating log capture and exit immediately",
+    )
+    .option(
+      "--stop-timeout <ms>",
+      "Graceful SIGTERM-to-SIGKILL timeout in milliseconds (default: 5000)",
+    )
+    .option("--json", "Output machine-readable JSON envelope (primarily for --daemon mode)")
     .argument("[cmd...]", "Command and arguments to execute (use `-- <cmd...>` to pass flags)")
     .action(
       async (
@@ -859,8 +870,14 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           config?: string;
           autoUp?: boolean;
           unsafeAllowPrimaryState?: boolean;
+          interactive?: boolean;
+          managed?: boolean;
+          daemon?: boolean;
+          stopTimeout?: string;
+          json?: boolean;
         },
       ) => {
+        const asJson = Boolean(cmdOpts.json && cmdOpts.daemon);
         try {
           if (!cmdArgs || cmdArgs.length === 0) {
             throw new CliError(
@@ -868,6 +885,26 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               "Missing command to execute. Usage: wtlane exec [options] -- <cmd...>",
             );
           }
+
+          const [command, ...args] = cmdArgs;
+          if (!command) {
+            throw new CliError("INVALID_ARGUMENT", "Missing command to execute.");
+          }
+
+          const stopTimeoutMs =
+            cmdOpts.stopTimeout !== undefined
+              ? parsePositiveIntOption(cmdOpts.stopTimeout, "--stop-timeout")
+              : undefined;
+
+          const execMode = resolveExecMode({
+            command,
+            args,
+            interactive: Boolean(cmdOpts.interactive),
+            managed: Boolean(cmdOpts.managed),
+            daemon: Boolean(cmdOpts.daemon),
+            stdinIsTTY: options.isTTY ?? Boolean(process.stdin.isTTY),
+            stdoutIsTTY: options.isTTY ?? Boolean(process.stdout.isTTY),
+          });
 
           const prepared = await prepareExecContext({
             worktreePath: cmdOpts.worktree ?? baseCwd,
@@ -880,23 +917,82 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
 
           emitWarnings(prepared.warnings);
 
-          const [command, ...args] = cmdArgs;
-          if (!command) {
-            throw new CliError("INVALID_ARGUMENT", "Missing command to execute.");
-          }
-
           const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
 
-          const childExitCode = await spawnInheritedCommand(
+          if (execMode === "managed_daemon") {
+            const started = await startManagedDaemonProcess({
+              workspaceId: prepared.worktree.workspaceId,
+              command,
+              args,
+              cwd: execCwd,
+              env: prepared.childEnv,
+              hostEnv: baseEnv,
+              stateOptions: registryOpts,
+            });
+            const workspace = toWorkspaceInfo(prepared.worktree, prepared.slug);
+            if (cmdOpts.json) {
+              const envelope = createSuccessEnvelope(
+                "exec",
+                workspace,
+                {
+                  mode: started.mode,
+                  proc_id: started.procId,
+                  pid: started.pid,
+                  pgid: started.pgid,
+                  log_path: started.logPath,
+                  command_display: started.commandDisplay,
+                  started_at: started.startedAt,
+                },
+                prepared.warnings,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              writeStdout(
+                `Started daemon proc_id=${started.procId} pid=${started.pid} pgid=${started.pgid} log=${started.logPath}\n`,
+              );
+            }
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          if (execMode === "interactive") {
+            const childExitCode = await runInteractivePassthroughProcess({
+              command,
+              args,
+              cwd: execCwd,
+              env: prepared.childEnv,
+              writeStderr,
+            });
+            setExitCode(childExitCode);
+            return;
+          }
+
+          const managedRes = await runManagedForegroundProcess({
+            workspaceId: prepared.worktree.workspaceId,
             command,
             args,
-            execCwd,
-            prepared.childEnv,
-            writeStderr,
-          );
-          setExitCode(childExitCode);
+            cwd: execCwd,
+            env: prepared.childEnv,
+            stateOptions: registryOpts,
+            ...(stopTimeoutMs !== undefined ? { stopTimeoutMs } : {}),
+            writeStdout: (chunk) => {
+              if (options.stdout) {
+                options.stdout(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+              } else {
+                process.stdout.write(chunk);
+              }
+            },
+            writeStderr: (chunk) => {
+              if (options.stderr) {
+                options.stderr(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+              } else {
+                process.stderr.write(chunk);
+              }
+            },
+          });
+          setExitCode(managedRes.exitCode);
         } catch (error) {
-          handleCommandError("exec", false, error);
+          handleCommandError("exec", asJson, error);
         }
       },
     );
@@ -2145,6 +2241,221 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           setExitCode(EXIT_OK);
         } catch (error) {
           handleCommandError("bootstrap", asJson, error);
+        }
+      },
+    );
+
+  // 19. ps
+  program
+    .command("ps")
+    .description(getSubcommandDescription("ps"))
+    .option("--all", "List managed processes across all registered repositories")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { all?: boolean; worktree?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const statusRes = await runStatus({
+          all: Boolean(cmdOpts.all),
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          registry: registryOpts,
+          env: baseEnv,
+        });
+
+        const allPorts: number[] = [];
+        for (const ws of statusRes.workspaces) {
+          for (const port of Object.values(ws.ports)) {
+            allPorts.push(port);
+          }
+        }
+        const probeResults = allPorts.length > 0 ? await probePorts(allPorts) : [];
+        const listeningPorts = new Set(probeResults.filter((r) => r.listening).map((r) => r.port));
+
+        const processRows: Array<{
+          readonly proc_id: string;
+          readonly workspace_id: string;
+          readonly lane: string;
+          readonly pid: number;
+          readonly pgid: number;
+          readonly mode: string;
+          readonly status: "running" | "stale";
+          readonly uptime: string;
+          readonly started_at: string;
+          readonly command: string;
+          readonly log_path: string;
+        }> = [];
+
+        const unmanagedPorts: Array<{
+          readonly workspace_id: string;
+          readonly lane: string;
+          readonly service: string;
+          readonly port: number;
+          readonly label: "External (unmanaged)";
+        }> = [];
+
+        for (const ws of statusRes.workspaces) {
+          const tracked = await listManagedProcessesWithStatus(ws.workspace_id, registryOpts);
+          const hasLiveManaged = tracked.some((item) => item.alive);
+          for (const item of tracked) {
+            processRows.push({
+              proc_id: item.entry.proc_id,
+              workspace_id: ws.workspace_id,
+              lane: ws.slug,
+              pid: item.entry.pid,
+              pgid: item.entry.pgid,
+              mode: item.entry.mode,
+              status: item.alive ? "running" : "stale",
+              uptime: item.alive ? formatUptimeSeconds(item.entry.started_at) : "-",
+              started_at: item.entry.started_at,
+              command: item.entry.command_display,
+              log_path: item.entry.log_path,
+            });
+          }
+
+          if (!hasLiveManaged) {
+            for (const [service, port] of Object.entries(ws.ports)) {
+              if (listeningPorts.has(port)) {
+                unmanagedPorts.push({
+                  workspace_id: ws.workspace_id,
+                  lane: ws.slug,
+                  service,
+                  port,
+                  label: "External (unmanaged)",
+                });
+              }
+            }
+          }
+        }
+
+        const currentEntry = statusRes.workspaces.find((w) => w.is_current);
+        const workspace = toWorkspaceInfo(statusRes.currentWorktree, currentEntry?.slug);
+
+        if (asJson) {
+          const envelope = createSuccessEnvelope("ps", workspace, {
+            scope: statusRes.scope,
+            processes: processRows,
+            unmanaged_ports: unmanagedPorts,
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else if (processRows.length === 0 && unmanagedPorts.length === 0) {
+          writeStdout(
+            statusRes.scope === "all"
+              ? "No managed processes running across registered repositories.\n"
+              : "No managed processes running for this repository.\n",
+          );
+        } else {
+          if (processRows.length > 0) {
+            writeStdout(
+              "PROC_ID   LANE                PID/PGID        MODE        STATUS   UPTIME  COMMAND\n",
+            );
+            for (const row of processRows) {
+              const idCol = row.proc_id.slice(0, 8).padEnd(9);
+              const laneCol = row.lane.slice(0, 18).padEnd(19);
+              const pidCol = `${row.pid}/${row.pgid}`.padEnd(15);
+              const modeCol = row.mode.padEnd(11);
+              const statusCol = row.status.padEnd(8);
+              const upCol = row.uptime.padEnd(7);
+              writeStdout(
+                `${idCol} ${laneCol} ${pidCol} ${modeCol} ${statusCol} ${upCol} ${row.command}\n`,
+              );
+            }
+          }
+          if (unmanagedPorts.length > 0) {
+            writeStdout("\nListening ports without managed processes (will not be killed):\n");
+            for (const ext of unmanagedPorts) {
+              writeStdout(`  - ${ext.lane} ${ext.service}:${ext.port}  ${ext.label}\n`);
+            }
+          }
+        }
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("ps", asJson, error);
+      }
+    });
+
+  // 20. logs
+  program
+    .command("logs")
+    .description(getSubcommandDescription("logs"))
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--proc <id>", "Specific managed process ID (defaults to latest process in this lane)")
+    .option("--tail <n>", "Number of trailing lines to display", "100")
+    .option("-f, --follow", "Stream new redacted log lines in real time (rotation-aware)")
+    .action(
+      async (cmdOpts: { worktree?: string; proc?: string; tail?: string; follow?: boolean }) => {
+        try {
+          const tail = parsePositiveIntOption(cmdOpts.tail ?? "100", "--tail");
+          const worktree = await detectWorktree(cmdOpts.worktree ?? baseCwd);
+          const candidates = await listWorkspaceLogCandidates(worktree.workspaceId, registryOpts);
+
+          let target = candidates[0];
+          if (cmdOpts.proc) {
+            const validProcId = assertValidProcId(cmdOpts.proc);
+            target = candidates.find(
+              (c) => c.procId === validProcId || c.procId.startsWith(validProcId),
+            );
+            if (!target) {
+              throw new CliError(
+                "PROCESS_NOT_FOUND",
+                `No logs found for process "${cmdOpts.proc}" in worktree "${worktree.baseSlug}".`,
+              );
+            }
+          }
+
+          if (!target) {
+            writeStdout(`No managed process logs found for worktree "${worktree.baseSlug}".\n`);
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          if (!cmdOpts.follow) {
+            const readRes = await readTailLines(target.logPath, tail);
+            if (!readRes.exists || readRes.lines.length === 0) {
+              writeStdout(`Log file is empty (${target.procId}).\n`);
+            } else {
+              writeStdout(`${readRes.lines.join("\n")}\n`);
+            }
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          const ac = new AbortController();
+          const onSig = (): void => {
+            ac.abort();
+          };
+          process.on("SIGINT", onSig);
+          process.on("SIGTERM", onSig);
+
+          try {
+            const handle = await followRotatingLog({
+              logPath: target.logPath,
+              tailLines: tail,
+              keepAlive: true,
+              signal: ac.signal,
+              onLine: (line) => {
+                writeStdout(`${line}\n`);
+              },
+              onError: (err) => {
+                writeStderr(`wtlane logs: ${err.message}\n`);
+              },
+            });
+
+            await new Promise<void>((resolve) => {
+              if (ac.signal.aborted) {
+                resolve();
+                return;
+              }
+              ac.signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            handle.close();
+          } finally {
+            process.off("SIGINT", onSig);
+            process.off("SIGTERM", onSig);
+          }
+
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("logs", false, error);
         }
       },
     );

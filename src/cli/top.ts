@@ -1,3 +1,7 @@
+import { runGc } from "../core/gc.js";
+import { readTailLines } from "../core/log-rotator.js";
+import { runDown } from "../core/orchestrator.js";
+import { listWorkspaceLogCandidates } from "../core/process-manager.js";
 import { GitWorktreeError } from "../core/worktree.js";
 import { type ProxyTelemetryRecord, stripAnsiAndControlChars } from "../proxy/telemetry.js";
 import {
@@ -6,6 +10,7 @@ import {
   type ControlTowerSnapshotOptions,
   collectControlTowerSnapshot,
 } from "../ui/snapshot.js";
+import { redactTextLine } from "../utils/redact.js";
 import { CliError } from "./output.js";
 
 export const DEFAULT_TOP_INTERVAL_MS = 1500;
@@ -27,6 +32,17 @@ const ANSI_GREEN = "\x1b[32m";
 const ANSI_YELLOW = "\x1b[33m";
 const ANSI_CYAN = "\x1b[36m";
 
+export interface TopExpandedLogs {
+  readonly workspaceId: string;
+  readonly slug: string;
+  readonly procId?: string | null;
+  readonly lines: readonly string[];
+}
+
+export type TopPendingConfirm =
+  | { readonly kind: "down"; readonly lane: ControlTowerLane }
+  | { readonly kind: "gc"; readonly repoOnly: boolean };
+
 export interface RenderTopFrameOptions {
   readonly color?: boolean;
   readonly width?: number;
@@ -34,6 +50,9 @@ export interface RenderTopFrameOptions {
   readonly intervalMs?: number;
   readonly live?: boolean;
   readonly notice?: string | null;
+  readonly selectedIndex?: number;
+  readonly expandedLogs?: TopExpandedLogs | null;
+  readonly pendingConfirm?: TopPendingConfirm | null;
 }
 
 export interface TopStdinLike {
@@ -62,6 +81,11 @@ export interface RunTopInteractiveOptions {
   readonly stdin?: TopStdinLike;
   readonly stdout?: TopStdoutLike;
   readonly collectSnapshot: (repoOnly: boolean) => Promise<ControlTowerSnapshot>;
+  readonly readLaneLogs?: (
+    lane: ControlTowerLane,
+  ) => Promise<{ readonly procId: string | null; readonly lines: readonly string[] }>;
+  readonly stopLane?: (lane: ControlTowerLane) => Promise<{ readonly message: string }>;
+  readonly runGcAction?: (repoOnly: boolean) => Promise<{ readonly message: string }>;
   readonly registerSignals?: boolean;
 }
 
@@ -434,7 +458,7 @@ export function renderTopFrame(
   const scopePart = `scope: ${style(scopeLabel, ANSI_BOLD, color)}`;
   const proxyPart = `proxy: ${formatProxyBadge(snapshot, color)}`;
   const modePart = live
-    ? `${intervalMs}ms  ${style("[q quit · r refresh · a scope]", ANSI_DIM, color)}`
+    ? `${intervalMs}ms  ${style("[↑↓/jk sel · l/Enter logs · d down · g gc · a scope · r ref · q quit]", ANSI_DIM, color)}`
     : style("snapshot", ANSI_DIM, color);
 
   lines.push(`${titlePart}  ${scopePart}  |  ${proxyPart}  |  ${modePart}`);
@@ -495,10 +519,23 @@ export function renderTopFrame(
         : 'No workspaces registered. Run "wtlane up" inside a git worktree to initialize one.';
     lines.push(style(`  ${emptyMsg}`, ANSI_DIM, color));
   } else {
-    for (const lane of snapshot.lanes) {
-      const marker = lane.is_current ? "*" : " ";
+    const selectedIndex =
+      live && typeof options.selectedIndex === "number"
+        ? Math.max(0, Math.min(snapshot.lanes.length - 1, options.selectedIndex))
+        : -1;
+
+    for (let idx = 0; idx < snapshot.lanes.length; idx += 1) {
+      const lane = snapshot.lanes[idx];
+      if (!lane) {
+        continue;
+      }
+      const isSelected = live && idx === selectedIndex;
+      const marker = isSelected ? ">" : lane.is_current ? "*" : " ";
       const repoSlugRaw = `${marker}${clean(lane.repo_name)}/${clean(lane.slug)}`;
-      const repoSlugCell = padRightVisible(truncateText(repoSlugRaw, cols.repoSlug), cols.repoSlug);
+      const repoSlugText = padRightVisible(truncateText(repoSlugRaw, cols.repoSlug), cols.repoSlug);
+      const repoSlugCell = isSelected
+        ? style(repoSlugText, `${ANSI_BOLD}${ANSI_CYAN}`, color)
+        : repoSlugText;
       const sourceCell = padRightVisible(
         truncateText(lane.config_source ? clean(lane.config_source) : "-", cols.source),
         cols.source,
@@ -519,6 +556,30 @@ export function renderTopFrame(
           "  ",
         ),
       );
+
+      if (options.expandedLogs && options.expandedLogs.workspaceId === lane.workspace_id) {
+        const procLabel = options.expandedLogs.procId
+          ? ` (${clean(options.expandedLogs.procId).slice(0, 8)})`
+          : "";
+        lines.push(
+          style(
+            `  Logs: ${clean(lane.slug)}${procLabel} (last 10 redacted lines)`,
+            `${ANSI_BOLD}${ANSI_CYAN}`,
+            color,
+          ),
+        );
+        if (options.expandedLogs.lines.length === 0) {
+          lines.push(style("    (no managed process logs captured yet)", ANSI_DIM, color));
+        } else {
+          for (const rawLogLine of options.expandedLogs.lines.slice(-10)) {
+            const safeLine = truncateText(
+              clean(redactTextLine(rawLogLine)),
+              Math.max(20, width - 4),
+            );
+            lines.push(`    ${safeLine}`);
+          }
+        }
+      }
     }
   }
 
@@ -547,7 +608,26 @@ export function renderTopFrame(
     }
   }
 
+  if (options.pendingConfirm) {
+    lines.push("");
+    const primaryNote =
+      options.pendingConfirm.kind === "down" && options.pendingConfirm.lane.is_primary
+        ? " (primary: databases preserved)"
+        : "";
+    const promptText =
+      options.pendingConfirm.kind === "down"
+        ? `Confirm: stop lane "${clean(options.pendingConfirm.lane.slug)}" (zero-zombie down)${primaryNote}? [y/N]`
+        : `Confirm: run orphan GC (${options.pendingConfirm.repoOnly ? "current repo" : "all repos"})? [y/N]`;
+    lines.push(style(promptText, `${ANSI_BOLD}${ANSI_YELLOW}`, color));
+  }
+
   if (options.height && options.height > 4 && lines.length > options.height) {
+    if (options.pendingConfirm) {
+      // Keep bottom confirmation prompt visible even in short terminals.
+      const keep = lines.slice(0, options.height - 1);
+      keep.push(lines[lines.length - 1] ?? "");
+      return keep.join("\n");
+    }
     return lines.slice(0, options.height).join("\n");
   }
 
@@ -568,6 +648,10 @@ function buildLiveFrameChunk(frame: string): string {
 export async function runTopInteractive(options: RunTopInteractiveOptions): Promise<void> {
   let repoOnly = options.initialRepoOnly;
   let notice: string | null = null;
+  let selectedIndex = 0;
+  let expandedLogs: TopExpandedLogs | null = null;
+  let pendingConfirm: TopPendingConfirm | null = null;
+  let actionBusy = false;
   let stopped = false;
   let refreshing = false;
   let pendingRefresh = false;
@@ -589,7 +673,32 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
     height: typeof stdout?.rows === "number" && stdout.rows > 0 ? stdout.rows : undefined,
   });
 
+  const clampSelection = (snapshot: ControlTowerSnapshot): void => {
+    if (snapshot.lanes.length === 0) {
+      selectedIndex = 0;
+      expandedLogs = null;
+      return;
+    }
+    if (selectedIndex < 0) {
+      selectedIndex = 0;
+    } else if (selectedIndex >= snapshot.lanes.length) {
+      selectedIndex = snapshot.lanes.length - 1;
+    }
+    if (expandedLogs && !snapshot.lanes.some((l) => l.workspace_id === expandedLogs?.workspaceId)) {
+      expandedLogs = null;
+    }
+  };
+
+  const getSelectedLane = (): ControlTowerLane | null => {
+    if (!lastSnapshot || lastSnapshot.lanes.length === 0) {
+      return null;
+    }
+    clampSelection(lastSnapshot);
+    return lastSnapshot.lanes[selectedIndex] ?? null;
+  };
+
   const paint = (snapshot: ControlTowerSnapshot): void => {
+    clampSelection(snapshot);
     const { width, height } = getTerminalSize();
     const frame = renderTopFrame(snapshot, {
       color,
@@ -598,8 +707,35 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
       intervalMs: options.intervalMs,
       live: true,
       notice,
+      selectedIndex,
+      expandedLogs,
+      pendingConfirm,
     });
     options.writeStdout(buildLiveFrameChunk(frame));
+  };
+
+  const refreshExpandedLogsIfOpen = async (snapshot: ControlTowerSnapshot): Promise<void> => {
+    if (!expandedLogs || !options.readLaneLogs) {
+      return;
+    }
+    const target = snapshot.lanes.find((l) => l.workspace_id === expandedLogs?.workspaceId);
+    if (!target) {
+      expandedLogs = null;
+      return;
+    }
+    try {
+      const res = await options.readLaneLogs(target);
+      if (!stopped && expandedLogs?.workspaceId === target.workspace_id) {
+        expandedLogs = {
+          workspaceId: target.workspace_id,
+          slug: target.slug,
+          procId: res.procId,
+          lines: res.lines.slice(-10),
+        };
+      }
+    } catch {
+      // Keep last captured lines on transient log read error.
+    }
   };
 
   let resolveDone: (() => void) | null = null;
@@ -645,7 +781,10 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
       const next = await options.collectSnapshot(repoOnly);
       if (!stopped) {
         lastSnapshot = next;
-        paint(next);
+        await refreshExpandedLogsIfOpen(next);
+        if (!stopped) {
+          paint(next);
+        }
       }
     } catch (error) {
       if (!stopped) {
@@ -681,6 +820,95 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
     }
   };
 
+  const toggleLogsForSelected = async (): Promise<void> => {
+    const lane = getSelectedLane();
+    if (!lane || !lastSnapshot) {
+      return;
+    }
+    if (expandedLogs && expandedLogs.workspaceId === lane.workspace_id) {
+      expandedLogs = null;
+      paint(lastSnapshot);
+      return;
+    }
+    if (!options.readLaneLogs) {
+      expandedLogs = {
+        workspaceId: lane.workspace_id,
+        slug: lane.slug,
+        procId: null,
+        lines: [],
+      };
+      paint(lastSnapshot);
+      return;
+    }
+    try {
+      const res = await options.readLaneLogs(lane);
+      if (!stopped && lastSnapshot) {
+        expandedLogs = {
+          workspaceId: lane.workspace_id,
+          slug: lane.slug,
+          procId: res.procId,
+          lines: res.lines.slice(-10),
+        };
+        paint(lastSnapshot);
+      }
+    } catch (error) {
+      if (!stopped && lastSnapshot) {
+        notice = `Logs error: ${error instanceof Error ? clean(error.message) : clean(String(error))}`;
+        paint(lastSnapshot);
+      }
+    }
+  };
+
+  const executeConfirmedAction = async (confirm: TopPendingConfirm): Promise<void> => {
+    if (actionBusy || stopped) {
+      return;
+    }
+    actionBusy = true;
+    try {
+      if (confirm.kind === "down") {
+        if (!options.stopLane) {
+          notice = "Stop lane action unavailable in this session.";
+        } else {
+          notice = `Stopping lane "${clean(confirm.lane.slug)}"…`;
+          if (lastSnapshot) paint(lastSnapshot);
+          const res = await options.stopLane(confirm.lane);
+          notice = res.message;
+        }
+      } else {
+        if (!options.runGcAction) {
+          notice = "GC action unavailable in this session.";
+        } else {
+          notice = "Running orphan GC…";
+          if (lastSnapshot) paint(lastSnapshot);
+          const res = await options.runGcAction(confirm.repoOnly);
+          notice = res.message;
+        }
+      }
+    } catch (error) {
+      notice = `Action failed: ${error instanceof Error ? clean(error.message) : clean(String(error))}`;
+    } finally {
+      actionBusy = false;
+      if (!stopped) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void triggerRefresh();
+      }
+    }
+  };
+
+  const moveSelection = (delta: number): void => {
+    if (!lastSnapshot || lastSnapshot.lanes.length === 0) {
+      return;
+    }
+    const nextIdx = Math.max(0, Math.min(lastSnapshot.lanes.length - 1, selectedIndex + delta));
+    if (nextIdx !== selectedIndex) {
+      selectedIndex = nextIdx;
+      paint(lastSnapshot);
+    }
+  };
+
   const onKeyData = (chunk: Buffer | string): void => {
     if (stopped) {
       return;
@@ -689,19 +917,34 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
     let i = 0;
     while (i < text.length) {
       const code = text.charCodeAt(i);
-      // Skip ANSI / terminal escape sequences (CSI arrows like `\x1b[A`, SS3 function
-      // keys like `\x1bOQ`/`\x1bOR`, OSC sequences, and Alt-prefixed chords) so their
-      // trailing bytes are never misinterpreted as `a`/`q`/`r` hotkeys.
+      // Handle Ctrl+C immediately even during confirmation prompts.
+      if (code === 0x03) {
+        requestStop();
+        return;
+      }
+
+      // Parse ANSI / terminal escape sequences:
+      // - Bare Arrow Up (`\x1b[A`) / Arrow Down (`\x1b[B`) move lane selection.
+      // - All other CSI/SS3/OSC/Alt sequences are safely skipped.
       if (code === 0x1b) {
         const next = text.charCodeAt(i + 1);
         if (next === 0x5b) {
           // CSI: ESC [ ... final byte 0x40..0x7e
+          const start = i + 2;
           i += 2;
           while (i < text.length) {
             const c = text.charCodeAt(i);
             i += 1;
             if (c >= 0x40 && c <= 0x7e) {
               break;
+            }
+          }
+          const seqBody = text.slice(start, i);
+          if (!pendingConfirm) {
+            if (seqBody === "A") {
+              moveSelection(-1);
+            } else if (seqBody === "B") {
+              moveSelection(1);
             }
           }
           continue;
@@ -728,14 +971,32 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
           }
           continue;
         }
-        // Any other ESC-prefixed chord (e.g. Alt+a/q/r) or bare ESC
+        // Bare ESC cancels any pending confirmation prompt; Alt+key chords are skipped.
+        if (i + 1 >= text.length && pendingConfirm) {
+          pendingConfirm = null;
+          notice = "Cancelled.";
+          if (lastSnapshot) paint(lastSnapshot);
+        }
         i += i + 1 < text.length ? 2 : 1;
         continue;
       }
 
       const ch = text[i];
       i += 1;
-      if (ch === "q" || ch === "Q" || ch === "\x03") {
+
+      if (pendingConfirm) {
+        const activeConfirm = pendingConfirm;
+        pendingConfirm = null;
+        if (ch === "y" || ch === "Y") {
+          void executeConfirmedAction(activeConfirm);
+        } else {
+          notice = "Cancelled.";
+          if (lastSnapshot) paint(lastSnapshot);
+        }
+        return;
+      }
+
+      if (ch === "q" || ch === "Q") {
         requestStop();
         return;
       }
@@ -756,6 +1017,35 @@ export async function runTopInteractive(options: RunTopInteractiveOptions): Prom
           timer = null;
         }
         void triggerRefresh();
+        return;
+      }
+      if (ch === "j") {
+        moveSelection(1);
+        continue;
+      }
+      if (ch === "k") {
+        moveSelection(-1);
+        continue;
+      }
+      if (ch === "l" || ch === "L" || ch === "\r" || ch === "\n") {
+        void toggleLogsForSelected();
+        return;
+      }
+      if (ch === "d" || ch === "D") {
+        const lane = getSelectedLane();
+        if (lane && lastSnapshot) {
+          pendingConfirm = { kind: "down", lane };
+          notice = null;
+          paint(lastSnapshot);
+        }
+        return;
+      }
+      if (ch === "g" || ch === "G") {
+        if (lastSnapshot) {
+          pendingConfirm = { kind: "gc", repoOnly };
+          notice = null;
+          paint(lastSnapshot);
+        }
         return;
       }
     }
@@ -888,6 +1178,11 @@ export async function executeTopCommand(
     return { mode: "once", snapshot };
   }
 
+  const registryOpts = {
+    env,
+    ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+  };
+
   await runTopInteractive({
     intervalMs,
     initialRepoOnly: repoOnly,
@@ -896,6 +1191,43 @@ export async function executeTopCommand(
     stdin: options.stdin,
     stdout: options.stdout,
     collectSnapshot: collect,
+    readLaneLogs: async (lane) => {
+      const candidates = await listWorkspaceLogCandidates(lane.workspace_id, registryOpts);
+      const target = candidates[0];
+      if (!target) {
+        return { procId: null, lines: [] };
+      }
+      const res = await readTailLines(target.logPath, 10);
+      return { procId: target.procId, lines: res.lines };
+    },
+    stopLane: async (lane) => {
+      const downRes = await runDown({
+        worktreePath: lane.worktree_path,
+        registry: registryOpts,
+        env,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+        proxyManager: options.proxyManager,
+      });
+      const procNote =
+        downRes.stoppedProcs.length > 0 ? ` (${downRes.stoppedProcs.length} proc(s) stopped)` : "";
+      return { message: `Stopped lane "${clean(lane.slug)}"${procNote}.` };
+    },
+    runGcAction: async (scopedRepoOnly) => {
+      const gcRes = await runGc({
+        cwd: options.cwd,
+        all: !scopedRepoOnly,
+        dryRun: false,
+        registry: registryOpts,
+        env,
+        proxyManager: options.proxyManager,
+      });
+      return {
+        message: `GC reclaimed ${gcRes.cleanedWorkspaces.length} orphan(s)${
+          gcRes.failures.length > 0 ? ` (${gcRes.failures.length} failure(s))` : ""
+        }.`,
+      };
+    },
     registerSignals: options.registerSignals,
   });
 

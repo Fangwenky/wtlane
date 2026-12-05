@@ -499,6 +499,158 @@ describe("runTopInteractive", () => {
     expect(stdin.isRaw).toBe(false);
     expect(chunks[chunks.length - 1]).toBe(`${ANSI_SHOW_CURSOR}${ANSI_LEAVE_ALT_SCREEN}`);
   });
+
+  it("supports v0.4 hotkeys: ↑/↓/j/k selection, l/Enter redacted log expansion, and d/g y/N confirmations", async () => {
+    const stdin = new MockTtyStdin();
+    const stdout = new MockTtyStdout();
+    const chunks: string[] = [];
+    const stoppedSlugs: string[] = [];
+    const gcScopes: boolean[] = [];
+    const readLogSlugs: string[] = [];
+
+    const base = makeSampleSnapshot();
+    const baseWithLanes: ControlTowerSnapshot = {
+      ...base,
+      lanes: base.repos.flatMap((r) => r.lanes),
+    };
+
+    const runPromise = runTopInteractive({
+      intervalMs: 60_000,
+      initialRepoOnly: false,
+      color: false,
+      writeStdout: (c) => chunks.push(c),
+      stdin,
+      stdout,
+      registerSignals: false,
+      collectSnapshot: async (repoOnly) => ({ ...baseWithLanes, scope: repoOnly ? "repo" : "all" }),
+      readLaneLogs: async (lane) => {
+        readLogSlugs.push(lane.slug);
+        return {
+          procId: "proc-12345678",
+          lines: [
+            "boot ok",
+            "DATABASE_URL=postgres://user:TopSecretPass@db.local:5432/app",
+            "token sk-proj-TopLogSecret123456789",
+            "safe-prefix\x1b]52;c;cHduZWQ=\x07\x1b[2J-safe-suffix",
+          ],
+        };
+      },
+      stopLane: async (lane) => {
+        stoppedSlugs.push(lane.slug);
+        return { message: `Stopped lane "${lane.slug}"` };
+      },
+      runGcAction: async (repoOnly) => {
+        gcScopes.push(repoOnly);
+        return { message: "GC reclaimed 1 orphan(s)" };
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    // Initial selection is lane 0 (`feat-top`). Move down via Arrow Down (`\x1b[B`) -> lane 1 (`paused-branch`).
+    stdin.emit("data", "\x1b[B");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain(">demo/paused-branch");
+
+    // Move down via `j` -> lane 2 (`deleted-wt`), then up via `k` -> lane 1 (`paused-branch`).
+    stdin.emit("data", "j");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain(">demo/deleted-wt");
+    stdin.emit("data", "k");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain(">demo/paused-branch");
+
+    // Toggle log expansion with `l` -> expands last 10 redacted lines for `paused-branch`.
+    stdin.emit("data", "l");
+    await new Promise((r) => setTimeout(r, 20));
+    const logExpandedFrame = chunks[chunks.length - 1] ?? "";
+    expect(readLogSlugs).toEqual(["paused-branch"]);
+    expect(logExpandedFrame).toContain("Logs: paused-branch (proc-123)");
+    expect(logExpandedFrame).toContain("postgres://***:***@db.local:5432/app");
+    expect(logExpandedFrame).not.toContain("TopSecretPass");
+    expect(logExpandedFrame).not.toContain("sk-proj-TopLogSecret123456789");
+    // P2-1: OSC 52 & non-SGR CSI control sequences must be stripped completely from expanded logs.
+    expect(logExpandedFrame).toContain("safe-prefix-safe-suffix");
+    expect(logExpandedFrame).not.toContain("52;c;");
+    expect(logExpandedFrame).not.toContain("cHduZWQ=");
+
+    // Collapse logs via Enter (`\r`).
+    stdin.emit("data", "\r");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).not.toContain("Logs: paused-branch");
+
+    // `d` shows confirmation prompt; `n` cancels without stopping.
+    stdin.emit("data", "d");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain('Confirm: stop lane "paused-branch"');
+    expect(chunks[chunks.length - 1]).toContain("[y/N]");
+    stdin.emit("data", "n");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stoppedSlugs).toEqual([]);
+
+    // `d` then `y` executes zero-zombie stopLane for selected lane.
+    stdin.emit("data", "d");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "y");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(stoppedSlugs).toEqual(["paused-branch"]);
+
+    // `g` shows GC confirmation; `n` cancels; `g` then `y` executes GC.
+    stdin.emit("data", "g");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain("Confirm: run orphan GC");
+    stdin.emit("data", "n");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(gcScopes).toEqual([]);
+
+    stdin.emit("data", "g");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "y");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(gcScopes).toEqual([false]);
+
+    stdin.emit("data", "q");
+    await runPromise;
+    expect(stdin.isRaw).toBe(false);
+    expect(chunks[chunks.length - 1]).toBe(`${ANSI_SHOW_CURSOR}${ANSI_LEAVE_ALT_SCREEN}`);
+  });
+
+  it("displays (primary: databases preserved) in the stop confirmation bar when selected lane is primary", async () => {
+    const stdin = new MockTtyStdin();
+    const stdout = new MockTtyStdout();
+    const chunks: string[] = [];
+    const base = makeSampleSnapshot();
+    const primaryLane = base.repos[0]?.lanes[0];
+    if (!primaryLane) {
+      throw new Error("Expected primary sample lane");
+    }
+    const primarySnapshot: ControlTowerSnapshot = {
+      ...base,
+      lanes: [{ ...primaryLane, is_primary: true }],
+    };
+
+    const runPromise = runTopInteractive({
+      intervalMs: 60_000,
+      initialRepoOnly: false,
+      color: false,
+      writeStdout: (c) => chunks.push(c),
+      stdin,
+      stdout,
+      registerSignals: false,
+      collectSnapshot: async () => primarySnapshot,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "d");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain(
+      `Confirm: stop lane "${primaryLane.slug}" (zero-zombie down) (primary: databases preserved)? [y/N]`,
+    );
+
+    stdin.emit("data", "n");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "q");
+    await runPromise;
+  });
 });
 
 describe("collectControlTowerSnapshot & wtlane top CLI validation", () => {

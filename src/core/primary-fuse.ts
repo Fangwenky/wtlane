@@ -1,7 +1,10 @@
 import path from "node:path";
 import type { ConfigSource } from "../config/constants.js";
 import type { WtlaneConfig } from "../config/schema.js";
+import { sanitizeDiagnosticText, sanitizeUrlCredentials } from "../utils/redact.js";
 import { canonicalizePath } from "./worktree.js";
+
+export { sanitizeDiagnosticText, sanitizeUrlCredentials };
 
 export type PrimaryFuseViolationKind = "postgres" | "redis" | "sqlite" | "docker-compose";
 
@@ -76,18 +79,6 @@ interface SqliteTarget {
   readonly resolvedPath: string;
 }
 
-const SENSITIVE_QUERY_KEYS = new Set([
-  "password",
-  "passwd",
-  "pwd",
-  "token",
-  "secret",
-  "auth",
-  "api_key",
-  "apikey",
-  "access_token",
-]);
-
 const LOOPBACK_CANONICAL_IPV6 = new Set([
   "0:0:0:0:0:0:0:1", // ::1
   "0:0:0:0:0:0:0:0", // ::
@@ -105,42 +96,6 @@ export function safeDecodeURIComponent(raw: string): string {
   } catch {
     return raw;
   }
-}
-
-/**
- * Strips any userinfo (`user:pass@`) and masks sensitive query parameters from
- * a URL string so diagnostics never leak plaintext credentials.
- */
-export function sanitizeUrlCredentials(raw: string): string {
-  try {
-    const parsed = new URL(raw);
-    if (parsed.username || parsed.password) {
-      parsed.username = "";
-      parsed.password = "";
-    }
-    for (const key of Array.from(parsed.searchParams.keys())) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
-        parsed.searchParams.set(key, "***");
-      }
-    }
-    return parsed.toString();
-  } catch {
-    return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@");
-  }
-}
-
-/**
- * Redacts credentials from any URIs or sensitive query parameters embedded
- * inside arbitrary diagnostic strings or error messages.
- */
-export function sanitizeDiagnosticText(text: string): string {
-  const scrubbedUrls = text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>()[\]{}]+/gi, (match) =>
-    sanitizeUrlCredentials(match),
-  );
-  return scrubbedUrls.replace(
-    /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token)=)[^&#\s"'`]+/gi,
-    "$1***",
-  );
 }
 
 function expandCanonicalIpv6(rawIp: string): string | null {
