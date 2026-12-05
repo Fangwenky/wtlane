@@ -395,7 +395,7 @@ describe("v0.4 M2 Control Tower 4-loop endpoints, security guardrails & SGR-only
     expect(linkedReset.status).toBe(200);
     expect(runUpSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        worktreePath: fx.linkedDir,
+        worktreePath: fx.linkedUp.worktree.path,
         resetState: true,
       }),
     );
