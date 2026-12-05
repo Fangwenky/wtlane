@@ -36,6 +36,7 @@ export interface ParsedLinuxProcStat {
 export interface ParsedMacOsPsEntry {
   readonly pgid?: number;
   readonly pid?: number;
+  readonly stat?: string;
   readonly lstartUtc: string;
   readonly startedAtMs: number;
   readonly command: string;
@@ -265,11 +266,21 @@ export function normalizeMacOsLstart(rawLstart: string): {
   return { normalized, epochMs };
 }
 
-const MACOS_PS_LINE_PATTERN =
-  /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+const MACOS_PS_SINGLE_LINE_PATTERN =
+  /^\s*(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+
+const MACOS_PS_GROUP_LINE_PATTERN =
+  /^\s*(\d+)\s+(\d+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+
+function isMacOsZombieOrDefunct(stat: string, command: string): boolean {
+  return (
+    stat.toUpperCase().startsWith("Z") || command.includes("<defunct>") || command.length === 0
+  );
+}
 
 /**
- * Parses a single output line from macOS `LC_ALL=C TZ=UTC ps -p <pid> -o pgid=,lstart=,command=`.
+ * Parses a single output line from macOS BSD
+ * `LC_ALL=C TZ=UTC ps -p <pid> -o pgid=,stat=,lstart=,command=`.
  */
 export function parseMacOsPsSingleOutput(stdout: string): ParsedMacOsPsEntry | null {
   const lines = stdout
@@ -280,23 +291,25 @@ export function parseMacOsPsSingleOutput(stdout: string): ParsedMacOsPsEntry | n
     return null;
   }
   const firstLine = lines[0] ?? "";
-  const match = MACOS_PS_LINE_PATTERN.exec(firstLine);
+  const match = MACOS_PS_SINGLE_LINE_PATTERN.exec(firstLine);
   if (!match) {
     return null;
   }
   const pgid = Number.parseInt(match[1] ?? "", 10);
-  const rawLstart = match[2] ?? "";
-  const command = (match[3] ?? "").trim();
-  if (!Number.isSafeInteger(pgid) || pgid <= 0) {
+  const stat = (match[2] ?? "").trim();
+  const rawLstart = match[3] ?? "";
+  const command = (match[4] ?? "").trim();
+  if (!Number.isSafeInteger(pgid) || pgid <= 0 || stat.length === 0) {
     return null;
   }
   const parsedLstart = normalizeMacOsLstart(rawLstart);
   if (!parsedLstart) {
     return null;
   }
-  const isDefunct = command.includes("<defunct>") || command.length === 0;
+  const isDefunct = isMacOsZombieOrDefunct(stat, command);
   return {
     pgid,
+    stat,
     lstartUtc: parsedLstart.normalized,
     startedAtMs: parsedLstart.epochMs,
     command,
@@ -305,7 +318,8 @@ export function parseMacOsPsSingleOutput(stdout: string): ParsedMacOsPsEntry | n
 }
 
 /**
- * Parses multi-line output from macOS `LC_ALL=C TZ=UTC ps -g <pgid> -o pid=,lstart=,command=`.
+ * Parses multi-line output from macOS BSD
+ * `LC_ALL=C TZ=UTC ps -axo pid=,pgid=,stat=,lstart=,command=`.
  */
 export function parseMacOsPsGroupOutput(stdout: string): ParsedMacOsPsEntry[] {
   const entries: ParsedMacOsPsEntry[] = [];
@@ -314,23 +328,27 @@ export function parseMacOsPsGroupOutput(stdout: string): ParsedMacOsPsEntry[] {
     if (trimmed.length === 0) {
       continue;
     }
-    const match = MACOS_PS_LINE_PATTERN.exec(trimmed);
+    const match = MACOS_PS_GROUP_LINE_PATTERN.exec(trimmed);
     if (!match) {
       continue;
     }
     const pid = Number.parseInt(match[1] ?? "", 10);
-    const rawLstart = match[2] ?? "";
-    const command = (match[3] ?? "").trim();
-    if (!Number.isSafeInteger(pid) || pid <= 0) {
+    const pgid = Number.parseInt(match[2] ?? "", 10);
+    const stat = (match[3] ?? "").trim();
+    const rawLstart = match[4] ?? "";
+    const command = (match[5] ?? "").trim();
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(pgid) || pgid <= 0) {
       continue;
     }
     const parsedLstart = normalizeMacOsLstart(rawLstart);
     if (!parsedLstart) {
       continue;
     }
-    const isDefunct = command.includes("<defunct>") || command.length === 0;
+    const isDefunct = isMacOsZombieOrDefunct(stat, command);
     entries.push({
       pid,
+      pgid,
+      stat,
       lstartUtc: parsedLstart.normalized,
       startedAtMs: parsedLstart.epochMs,
       command,
@@ -445,11 +463,15 @@ export async function inspectMacOsProcess(
   execFileFn: ExecFileLike = defaultExecFile,
 ): Promise<ParsedMacOsPsEntry | null> {
   try {
-    const { stdout } = await execFileFn("ps", ["-p", String(pid), "-o", "pgid=,lstart=,command="], {
-      env: buildMacOsPsEnv(),
-      encoding: "utf8",
-      timeout: 5_000,
-    });
+    const { stdout } = await execFileFn(
+      "ps",
+      ["-p", String(pid), "-o", "pgid=,stat=,lstart=,command="],
+      {
+        env: buildMacOsPsEnv(),
+        encoding: "utf8",
+        timeout: 5_000,
+      },
+    );
     return parseMacOsPsSingleOutput(stdout);
   } catch {
     return null;
@@ -461,13 +483,16 @@ export async function listMacOsProcessGroupMembers(
   execFileFn: ExecFileLike = defaultExecFile,
 ): Promise<ProcessGroupMemberSample[]> {
   try {
-    const { stdout } = await execFileFn("ps", ["-g", String(pgid), "-o", "pid=,lstart=,command="], {
+    const { stdout } = await execFileFn("ps", ["-axo", "pid=,pgid=,stat=,lstart=,command="], {
       env: buildMacOsPsEnv(),
       encoding: "utf8",
       timeout: 5_000,
     });
     return parseMacOsPsGroupOutput(stdout)
-      .filter((entry) => !entry.isDefunct && entry.pid !== undefined && entry.pid > 1)
+      .filter(
+        (entry) =>
+          entry.pgid === pgid && !entry.isDefunct && entry.pid !== undefined && entry.pid > 1,
+      )
       .map((entry) => ({
         pid: entry.pid as number,
         lstartUtc: entry.lstartUtc,

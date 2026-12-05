@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
-import { createRedactingLineSplitter, redactTextLine } from "../utils/redact.js";
+import { createRedactingLineSplitter, redactText, redactTextLine } from "../utils/redact.js";
 import { XdgPathSecurityError } from "../utils/xdg.js";
 
 /** Default per-file size limit: 2 MB (two files max = 4 MB total per process). */
@@ -234,13 +234,13 @@ export async function readTailLines(logPath: string, tail = 200): Promise<ReadTa
     };
   }
 
-  const rawLines = combined.split(/\r?\n/);
+  const rawLines = redactText(combined).split(/\r?\n/);
   // Drop single trailing empty string caused by terminal `\n`.
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
     rawLines.pop();
   }
 
-  const sliced = rawLines.slice(-limit).map((line) => redactTextLine(line));
+  const sliced = rawLines.slice(-limit);
   return {
     lines: sliced,
     totalBytes,

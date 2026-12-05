@@ -1,6 +1,7 @@
 export { type AtomicWriteOptions, writeFileAtomic } from "./atomic-file.js";
 export {
   createRedactingLineSplitter,
+  DEFAULT_MAX_PEM_REDACTION_LINES,
   isSensitiveEnvKey,
   REDACTED_PLACEHOLDER,
   type RedactingLineSplitter,

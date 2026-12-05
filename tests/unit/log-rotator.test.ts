@@ -8,8 +8,10 @@ import {
   readTailLines,
 } from "../../src/core/log-rotator.js";
 import {
+  createRedactingLineSplitter,
   REDACTED_PLACEHOLDER,
   redactCommandDisplay,
+  redactText,
   redactTextLine,
 } from "../../src/utils/redact.js";
 
@@ -189,5 +191,75 @@ describe("log-rotator & red-team credential redaction", () => {
     expect(safeCmd).toContain("--password [REDACTED]");
     expect(safeCmd).toContain("--token=[REDACTED]");
     expect(redactTextLine("Normal log line PORT=4000")).toBe("Normal log line PORT=4000");
+  });
+
+  it("redacts multi-line PEM private key bodies across streaming chunks and redactText, recovering after END or maxPemLines", async () => {
+    const dir = await makeTempDir();
+    const logPath = path.join(dir, "pem-stream.log");
+    const writer = createRotatingLogWriter({ logPath, maxBytes: 64 * 1024 });
+
+    const pemBegin = ["-----BEGIN", " RSA PRIVATE KEY-----"].join("");
+    const pemEnd = ["-----END", " RSA PRIVATE KEY-----"].join("");
+    const secretBody1 = "MIIEowIBAAKCAQEAsyntheticSecretPemBodyLineOne1234567890";
+    const secretBody2 = "syntheticSecretPemBodyLineTwoABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    const fullPemBlock = [
+      "before-pem-normal-line",
+      pemBegin,
+      secretBody1,
+      secretBody2,
+      pemEnd,
+      "after-pem-recovered-line",
+      "",
+    ].join("\n");
+
+    // Split across arbitrary Buffer chunk boundaries mid-line and mid-PEM.
+    const rawBuf = Buffer.from(fullPemBlock, "utf8");
+    for (let offset = 0; offset < rawBuf.byteLength; offset += 17) {
+      writer.write(rawBuf.subarray(offset, offset + 17));
+    }
+    await writer.close();
+
+    const diskContent = await readFile(logPath, "utf8");
+    expect(diskContent).toContain("before-pem-normal-line");
+    expect(diskContent).toContain("after-pem-recovered-line");
+    expect(diskContent).not.toContain(secretBody1);
+    expect(diskContent).not.toContain(secretBody2);
+    expect(diskContent).not.toContain(pemBegin);
+    expect(diskContent).not.toContain(pemEnd);
+
+    // Non-streaming redactText must also redact multi-line PEM bodies completely.
+    const redactedWhole = redactText(fullPemBlock);
+    expect(redactedWhole).toContain("before-pem-normal-line");
+    expect(redactedWhole).toContain("after-pem-recovered-line");
+    expect(redactedWhole).not.toContain(secretBody1);
+    expect(redactedWhole).not.toContain(secretBody2);
+
+    // Bounded unclosed PEM: after `maxPemLines` lines, normal log output resumes!
+    const emitted: string[] = [];
+    const splitter = createRedactingLineSplitter((line) => emitted.push(line), { maxPemLines: 3 });
+    splitter.push(`${pemBegin}\n${secretBody1}\n${secretBody2}\nrecovered-after-bound\n`);
+    splitter.flush();
+    const joined = emitted.join("");
+    expect(joined).not.toContain(secretBody1);
+    expect(joined).not.toContain(secretBody2);
+    expect(joined).toContain("recovered-after-bound");
+  });
+
+  it("preserves multi-byte UTF-8 characters split across Buffer chunks without U+FFFD corruption", () => {
+    const emitted: string[] = [];
+    const splitter = createRedactingLineSplitter((line) => emitted.push(line));
+    const original = "服务启动成功 🚀 端口=3000 日本語テスト\n第二行测试 ✨";
+    const fullBuf = Buffer.from(original, "utf8");
+
+    // Feed 1 byte at a time so every multi-byte UTF-8 sequence is split across chunks!
+    for (let i = 0; i < fullBuf.byteLength; i += 1) {
+      splitter.push(fullBuf.subarray(i, i + 1));
+    }
+    splitter.flush();
+
+    const result = emitted.join("");
+    expect(result).toBe(original);
+    expect(result).not.toContain("\uFFFD");
   });
 });

@@ -531,6 +531,7 @@ describe("runTopInteractive", () => {
             "boot ok",
             "DATABASE_URL=postgres://user:TopSecretPass@db.local:5432/app",
             "token sk-proj-TopLogSecret123456789",
+            "safe-prefix\x1b]52;c;cHduZWQ=\x07\x1b[2J-safe-suffix",
           ],
         };
       },
@@ -567,6 +568,10 @@ describe("runTopInteractive", () => {
     expect(logExpandedFrame).toContain("postgres://***:***@db.local:5432/app");
     expect(logExpandedFrame).not.toContain("TopSecretPass");
     expect(logExpandedFrame).not.toContain("sk-proj-TopLogSecret123456789");
+    // P2-1: OSC 52 & non-SGR CSI control sequences must be stripped completely from expanded logs.
+    expect(logExpandedFrame).toContain("safe-prefix-safe-suffix");
+    expect(logExpandedFrame).not.toContain("52;c;");
+    expect(logExpandedFrame).not.toContain("cHduZWQ=");
 
     // Collapse logs via Enter (`\r`).
     stdin.emit("data", "\r");
@@ -607,6 +612,44 @@ describe("runTopInteractive", () => {
     await runPromise;
     expect(stdin.isRaw).toBe(false);
     expect(chunks[chunks.length - 1]).toBe(`${ANSI_SHOW_CURSOR}${ANSI_LEAVE_ALT_SCREEN}`);
+  });
+
+  it("displays (primary: databases preserved) in the stop confirmation bar when selected lane is primary", async () => {
+    const stdin = new MockTtyStdin();
+    const stdout = new MockTtyStdout();
+    const chunks: string[] = [];
+    const base = makeSampleSnapshot();
+    const primaryLane = base.repos[0]?.lanes[0];
+    if (!primaryLane) {
+      throw new Error("Expected primary sample lane");
+    }
+    const primarySnapshot: ControlTowerSnapshot = {
+      ...base,
+      lanes: [{ ...primaryLane, is_primary: true }],
+    };
+
+    const runPromise = runTopInteractive({
+      intervalMs: 60_000,
+      initialRepoOnly: false,
+      color: false,
+      writeStdout: (c) => chunks.push(c),
+      stdin,
+      stdout,
+      registerSignals: false,
+      collectSnapshot: async () => primarySnapshot,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "d");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chunks[chunks.length - 1]).toContain(
+      `Confirm: stop lane "${primaryLane.slug}" (zero-zombie down) (primary: databases preserved)? [y/N]`,
+    );
+
+    stdin.emit("data", "n");
+    await new Promise((r) => setTimeout(r, 20));
+    stdin.emit("data", "q");
+    await runPromise;
   });
 });
 

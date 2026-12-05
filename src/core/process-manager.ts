@@ -8,6 +8,7 @@ import { resolveDaemonSpawnSpec } from "../proxy/builtin.js";
 import { redactCommandDisplay } from "../utils/redact.js";
 import {
   assertValidProcId,
+  assertValidWorkspaceId,
   ensureWorkspaceLogsDir,
   ensureWorkspaceProcsDir,
   PROC_ID_PATTERN,
@@ -666,13 +667,33 @@ export async function runProcDaemonCli(): Promise<void> {
   const startedAt = new Date().toISOString();
   const commandDisplay = redactCommandDisplay(payload.command, payload.args);
 
-  await Promise.all([
-    ensureWorkspaceProcsDir(payload.workspace_id, stateOpts),
-    ensureWorkspaceLogsDir(payload.workspace_id, stateOpts),
-  ]);
+  let validWorkspaceId: string;
+  let validProcId: string;
+  let realLogsDir: string;
+  try {
+    validWorkspaceId = assertValidWorkspaceId(payload.workspace_id);
+    validProcId = assertValidProcId(payload.proc_id);
+    const [, verifiedLogsDir] = await Promise.all([
+      ensureWorkspaceProcsDir(validWorkspaceId, stateOpts),
+      ensureWorkspaceLogsDir(validWorkspaceId, stateOpts),
+    ]);
+    realLogsDir = verifiedLogsDir;
+  } catch (error) {
+    const resp: ProcDaemonReadyResponse = {
+      ok: false,
+      error: `Invalid daemon workspace/proc identity: ${error instanceof Error ? error.message : String(error)}`,
+    };
+    process.stdout.write(`${JSON.stringify(resp)}\n`);
+    process.exit(1);
+    return;
+  }
+
+  // Always derive the canonical log file path strictly inside verified `realLogsDir`
+  // instead of trusting any raw `payload.log_path`.
+  const canonicalLogPath = path.join(realLogsDir, `${validProcId}.log`);
 
   const logWriter = createRotatingLogWriter({
-    logPath: payload.log_path,
+    logPath: canonicalLogPath,
     maxBytes: payload.max_log_bytes || DEFAULT_MAX_LOG_BYTES,
     fileMode: 0o600,
   });
@@ -701,9 +722,7 @@ export async function runProcDaemonCli(): Promise<void> {
     }
     cleanedUp = true;
     await logWriter.close().catch(() => {});
-    await deleteProcessLedgerEntry(payload.workspace_id, payload.proc_id, stateOpts).catch(
-      () => {},
-    );
+    await deleteProcessLedgerEntry(validWorkspaceId, validProcId, stateOpts).catch(() => {});
     process.exit(code);
   };
 
@@ -736,8 +755,8 @@ export async function runProcDaemonCli(): Promise<void> {
 
       const entry: ProcessLedgerEntry = {
         version: PROCESS_LEDGER_VERSION,
-        proc_id: payload.proc_id,
-        workspace_id: payload.workspace_id,
+        proc_id: validProcId,
+        workspace_id: validWorkspaceId,
         pid: selfPid,
         pgid: selfPid,
         platform: identity?.platform ?? (process.platform === "darwin" ? "darwin" : "linux"),
@@ -749,7 +768,7 @@ export async function runProcDaemonCli(): Promise<void> {
         command_display: commandDisplay,
         cwd: payload.cwd,
         mode: "daemon",
-        log_path: payload.log_path,
+        log_path: canonicalLogPath,
         started_at: identity?.started_at ?? startedAt,
       };
 
@@ -759,11 +778,11 @@ export async function runProcDaemonCli(): Promise<void> {
         handshakeSent = true;
         const resp: ProcDaemonReadyResponse = {
           ok: true,
-          proc_id: payload.proc_id,
+          proc_id: validProcId,
           pid: selfPid,
           pgid: selfPid,
           child_pid: child.pid,
-          log_path: payload.log_path,
+          log_path: canonicalLogPath,
           started_at: entry.started_at,
           command_display: commandDisplay,
         };
@@ -917,34 +936,52 @@ export async function listWorkspaceLogCandidates(
   workspaceId: string,
   options: StatePathOptions & { readonly pidGuardOps?: PidGuardOps } = {},
 ): Promise<WorkspaceLogCandidate[]> {
+  const validWorkspaceId = assertValidWorkspaceId(workspaceId);
   const byProcId = new Map<string, WorkspaceLogCandidate>();
 
-  const tracked = await listManagedProcessesWithStatus(workspaceId, options);
+  let realLogsDir: string | null = null;
+  try {
+    realLogsDir = await verifyExistingWorkspaceSubdir(
+      validWorkspaceId,
+      WORKSPACE_LOGS_DIRNAME,
+      options,
+    );
+  } catch {
+    realLogsDir = null;
+  }
+
+  const tracked = await listManagedProcessesWithStatus(validWorkspaceId, options);
   for (const item of tracked) {
+    let validProcId: string;
+    try {
+      validProcId = assertValidProcId(item.entry.proc_id);
+    } catch {
+      continue;
+    }
+
+    // Never trust raw `item.entry.log_path` from the ledger JSON; always derive the
+    // canonical path strictly inside this workspace's verified `logs/` directory.
+    const canonicalLogPath = realLogsDir
+      ? path.join(realLogsDir, `${validProcId}.log`)
+      : resolveWorkspaceLogFilePath(validWorkspaceId, validProcId, options);
+
     let mtimeMs = Date.parse(item.entry.started_at) || 0;
     try {
-      const st = await lstat(item.entry.log_path);
+      const st = await lstat(canonicalLogPath);
       if (!st.isSymbolicLink() && st.isFile()) {
         mtimeMs = st.mtimeMs;
       }
     } catch {
       // Log file may not have been written yet.
     }
-    byProcId.set(item.entry.proc_id, {
-      procId: item.entry.proc_id,
-      logPath: item.entry.log_path,
+    byProcId.set(validProcId, {
+      procId: validProcId,
+      logPath: canonicalLogPath,
       alive: item.alive,
       commandDisplay: item.entry.command_display,
       startedAt: item.entry.started_at,
       mtimeMs,
     });
-  }
-
-  let realLogsDir: string | null = null;
-  try {
-    realLogsDir = await verifyExistingWorkspaceSubdir(workspaceId, WORKSPACE_LOGS_DIRNAME, options);
-  } catch {
-    realLogsDir = null;
   }
 
   if (realLogsDir) {

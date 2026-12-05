@@ -1129,7 +1129,13 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
 
       if (action === "logs" || action === "logs_stream") {
         const rawProc = searchParams.get("proc")?.trim() ?? "";
-        if (rawProc.length > 0 && !PROC_ID_PATTERN.test(rawProc)) {
+        if (
+          rawProc.length > 0 &&
+          (rawProc.includes("..") ||
+            rawProc.includes("/") ||
+            rawProc.includes("\\") ||
+            !PROC_ID_PATTERN.test(rawProc))
+        ) {
           writeJson(res, 400, {
             ok: false,
             error: "invalid_proc_id",

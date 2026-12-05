@@ -572,7 +572,10 @@ export function renderTopFrame(
           lines.push(style("    (no managed process logs captured yet)", ANSI_DIM, color));
         } else {
           for (const rawLogLine of options.expandedLogs.lines.slice(-10)) {
-            const safeLine = truncateText(redactTextLine(rawLogLine), Math.max(20, width - 4));
+            const safeLine = truncateText(
+              clean(redactTextLine(rawLogLine)),
+              Math.max(20, width - 4),
+            );
             lines.push(`    ${safeLine}`);
           }
         }
@@ -607,9 +610,13 @@ export function renderTopFrame(
 
   if (options.pendingConfirm) {
     lines.push("");
+    const primaryNote =
+      options.pendingConfirm.kind === "down" && options.pendingConfirm.lane.is_primary
+        ? " (primary: databases preserved)"
+        : "";
     const promptText =
       options.pendingConfirm.kind === "down"
-        ? `Confirm: stop lane "${clean(options.pendingConfirm.lane.slug)}" (zero-zombie down)? [y/N]`
+        ? `Confirm: stop lane "${clean(options.pendingConfirm.lane.slug)}" (zero-zombie down)${primaryNote}? [y/N]`
         : `Confirm: run orphan GC (${options.pendingConfirm.repoOnly ? "current repo" : "all repos"})? [y/N]`;
     lines.push(style(promptText, `${ANSI_BOLD}${ANSI_YELLOW}`, color));
   }

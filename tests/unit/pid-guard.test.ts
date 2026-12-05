@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   captureProcessIdentity,
   type ExecFileLike,
+  inspectMacOsProcess,
+  listMacOsProcessGroupMembers,
   normalizeMacOsLstart,
   type PidGuardOps,
   type ProcessIdentityRecord,
@@ -107,38 +109,57 @@ describe("pid-guard: Linux /proc/<pid>/stat & boot_id parsing", () => {
   });
 });
 
-describe("pid-guard: macOS LC_ALL=C TZ=UTC ps parsing", () => {
-  it("parses single-process and process-group ps outputs with normalized lstart UTC", () => {
+describe("pid-guard: macOS BSD LC_ALL=C TZ=UTC ps parsing", () => {
+  it("parses single-process (-o pgid=,stat=,lstart=,command=) and BSD -axo group outputs with zombie detection", () => {
     const single = parseMacOsPsSingleOutput(
-      "  51234 Sat Dec  5 05:52:01 2026 node server.js --port 3000\n",
+      "  51234 S+   Sat Dec  5 05:52:01 2026 node server.js --port 3000\n",
     );
     expect(single).not.toBeNull();
     expect(single?.pgid).toBe(51234);
+    expect(single?.stat).toBe("S+");
     expect(single?.lstartUtc).toBe("Sat Dec 5 05:52:01 2026");
     expect(single?.startedAtMs).toBe(Date.parse("Sat Dec 5 05:52:01 2026 UTC"));
     expect(single?.command).toBe("node server.js --port 3000");
     expect(single?.isDefunct).toBe(false);
 
+    const zombieSingle = parseMacOsPsSingleOutput("  51234 Z+   Sat Dec  5 05:52:01 2026 (node)\n");
+    expect(zombieSingle?.stat).toBe("Z+");
+    expect(zombieSingle?.isDefunct).toBe(true);
+
     const group = parseMacOsPsGroupOutput(
       [
-        " 51235 Sat Dec  5 05:52:02 2026 node child.js",
-        " 51236 Sat Dec  5 05:52:03 2026 node grandchild.js",
+        " 51235 51234 S    Sat Dec  5 05:52:02 2026 node child.js",
+        " 51236 51234 S+   Sat Dec  5 05:52:03 2026 node grandchild.js",
+        " 51237 51234 Z    Sat Dec  5 05:52:04 2026 (zombie-child)",
+        " 99001 99001 S    Sat Dec  5 05:52:04 2026 node other-group.js",
       ].join("\n"),
     );
-    expect(group).toHaveLength(2);
+    expect(group).toHaveLength(4);
     expect(group[0]?.pid).toBe(51235);
+    expect(group[0]?.pgid).toBe(51234);
     expect(group[1]?.pid).toBe(51236);
+    expect(group[2]?.isDefunct).toBe(true);
     expect(normalizeMacOsLstart("Sat Dec  5 05:52:01 2026")?.normalized).toBe(
       "Sat Dec 5 05:52:01 2026",
     );
   });
 
-  it("forces LC_ALL=C and TZ=UTC when invoking macOS ps", async () => {
+  it("forces LC_ALL=C and TZ=UTC and uses BSD ps -axo (never GNU -g) with exact PGID & zombie filtering", async () => {
     const calls: Array<{ file: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = [];
     const execFileFn: ExecFileLike = async (file, args, opts) => {
       calls.push({ file, args, env: opts.env });
+      if (args.includes("-p")) {
+        return {
+          stdout: "  61000 S    Sat Dec  5 05:52:01 2026 node app.js\n",
+          stderr: "",
+        };
+      }
       return {
-        stdout: "  61000 Sat Dec  5 05:52:01 2026 node app.js\n",
+        stdout: [
+          " 61001 61000 S    Sat Dec  5 05:52:02 2026 node worker.js",
+          " 61002 61000 Z+   Sat Dec  5 05:52:03 2026 (defunct-worker)",
+          " 70001 70000 S    Sat Dec  5 05:52:02 2026 node unrelated-group.js",
+        ].join("\n"),
         stderr: "",
       };
     };
@@ -151,9 +172,31 @@ describe("pid-guard: macOS LC_ALL=C TZ=UTC ps parsing", () => {
     expect(captured?.platform).toBe("darwin");
     expect(captured?.lstart_utc).toBe("Sat Dec 5 05:52:01 2026");
     expect(calls[0]?.file).toBe("ps");
-    expect(calls[0]?.args).toEqual(["-p", "61000", "-o", "pgid=,lstart=,command="]);
+    expect(calls[0]?.args).toEqual(["-p", "61000", "-o", "pgid=,stat=,lstart=,command="]);
     expect(calls[0]?.env?.LC_ALL).toBe("C");
     expect(calls[0]?.env?.TZ).toBe("UTC");
+
+    const members = await listMacOsProcessGroupMembers(61000, execFileFn);
+    expect(calls[1]?.file).toBe("ps");
+    expect(calls[1]?.args).toEqual(["-axo", "pid=,pgid=,stat=,lstart=,command="]);
+    expect(calls[1]?.args).not.toContain("-g");
+    expect(calls[1]?.env?.LC_ALL).toBe("C");
+    expect(calls[1]?.env?.TZ).toBe("UTC");
+    expect(members).toEqual([
+      {
+        pid: 61001,
+        lstartUtc: "Sat Dec 5 05:52:02 2026",
+        startedAtMs: Date.parse("Sat Dec 5 05:52:02 2026 UTC"),
+        command: "node worker.js",
+      },
+    ]);
+
+    // inspectMacOsProcess treats Z / Z+ as defunct
+    const zInfo = await inspectMacOsProcess(61002, async () => ({
+      stdout: "  61000 Z+   Sat Dec  5 05:52:03 2026 (node)\n",
+      stderr: "",
+    }));
+    expect(zInfo?.isDefunct).toBe(true);
   });
 });
 
@@ -404,7 +447,7 @@ describe("pid-guard: 4-tuple verification, grandchild survival & anti-PID-reuse"
     expect(signals).toEqual([{ target: -20000, signal: "SIGTERM" }]);
   });
 
-  it("verifies macOS dead leader + surviving grandchild timestamps strictly", async () => {
+  it("verifies macOS dead/zombie leader + surviving grandchild timestamps via BSD ps -axo strictly", async () => {
     const macRecord: ProcessIdentityRecord = {
       pid: 41000,
       pgid: 41000,
@@ -414,17 +457,21 @@ describe("pid-guard: 4-tuple verification, grandchild survival & anti-PID-reuse"
       started_at: "2026-12-05T05:52:01.000Z",
     };
 
-    // Case 1: grandchild started AFTER leader -> safe to signal -41000
+    // Case 1: leader is zombie (Z+), grandchild started AFTER leader -> safe to signal -41000
     const okOutcome = await verifyProcessIdentity(macRecord, {
       platform: "darwin",
       selfPid: 99999,
       selfPgid: 99999,
       execFileFn: async (_file, args) => {
         if (args.includes("-p")) {
-          throw new Error("no such process");
+          return { stdout: "  41000 Z+   Sat Dec  5 05:52:01 2026 (sh)\n", stderr: "" };
         }
         return {
-          stdout: " 41005 Sat Dec  5 05:52:03 2026 node child.js\n",
+          stdout: [
+            " 41000 41000 Z+   Sat Dec  5 05:52:01 2026 (sh)",
+            " 41005 41000 S    Sat Dec  5 05:52:03 2026 node child.js",
+            " 55555 55555 S    Sat Dec  5 05:51:00 2026 unrelated-other-pgid",
+          ].join("\n"),
           stderr: "",
         };
       },
@@ -435,7 +482,7 @@ describe("pid-guard: 4-tuple verification, grandchild survival & anti-PID-reuse"
       survivingPids: [41005],
     });
 
-    // Case 2: member started BEFORE leader -> rejected as pid_reused
+    // Case 2: member in same pgid started BEFORE leader -> rejected as pid_reused
     const badOutcome = await verifyProcessIdentity(macRecord, {
       platform: "darwin",
       selfPid: 99999,
@@ -445,7 +492,7 @@ describe("pid-guard: 4-tuple verification, grandchild survival & anti-PID-reuse"
           throw new Error("no such process");
         }
         return {
-          stdout: " 41005 Sat Dec  5 05:51:59 2026 unrelated\n",
+          stdout: " 41005 41000 S    Sat Dec  5 05:51:59 2026 unrelated\n",
           stderr: "",
         };
       },

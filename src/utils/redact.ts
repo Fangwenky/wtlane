@@ -1,4 +1,7 @@
+import { StringDecoder } from "node:string_decoder";
+
 export const REDACTED_PLACEHOLDER = "[REDACTED]" as const;
+export const DEFAULT_MAX_PEM_REDACTION_LINES = 200;
 
 /**
  * Matches sensitive environment variable key names across UPPER_SNAKE_CASE,
@@ -45,6 +48,7 @@ const SENSITIVE_QUERY_PARAM_REPLACE_PATTERN =
   /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=)[^&#\s"'`]+/gi;
 const KV_PASSWORD_PATTERN = /(^|[\s;])(password|passwd|pwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;]+)/gi;
 const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
+const PEM_PRIVATE_KEY_END_PATTERN = /-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
 const PEM_PRIVATE_KEY_REPLACE_PATTERN =
   /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----|$)/gi;
 const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
@@ -292,25 +296,64 @@ export function redactTextLine(line: string): string {
   return out;
 }
 
+interface PemRedactionState {
+  inPemPrivateKey: boolean;
+  pemLinesRemaining: number;
+}
+
+function redactLineWithPemState(
+  rawLine: string,
+  state: PemRedactionState,
+  maxPemLines: number,
+): string {
+  if (state.inPemPrivateKey) {
+    state.pemLinesRemaining -= 1;
+    if (PEM_PRIVATE_KEY_END_PATTERN.test(rawLine) || state.pemLinesRemaining <= 0) {
+      state.inPemPrivateKey = false;
+      state.pemLinesRemaining = 0;
+    }
+    return REDACTED_PLACEHOLDER;
+  }
+
+  if (PEM_PRIVATE_KEY_PATTERN.test(rawLine)) {
+    if (!PEM_PRIVATE_KEY_END_PATTERN.test(rawLine)) {
+      state.inPemPrivateKey = true;
+      // The BEGIN line counts as line 1 of the bounded block.
+      state.pemLinesRemaining = Math.max(0, maxPemLines - 1);
+      if (state.pemLinesRemaining === 0) {
+        state.inPemPrivateKey = false;
+      }
+    }
+    return redactTextLine(rawLine);
+  }
+
+  return redactTextLine(rawLine);
+}
+
 /**
  * Redacts credentials across a multi-line string, preserving original newline
- * delimiters (`\n` / `\r\n`).
+ * delimiters (`\n` / `\r\n`) and safely redacting multi-line PEM private key
+ * bodies using a bounded state machine (default max 200 lines per unclosed block).
  */
-export function redactText(text: string): string {
+export function redactText(text: string, options: { readonly maxPemLines?: number } = {}): string {
   if (text.length === 0) {
     return text;
   }
+  const maxPemLines = Math.max(1, options.maxPemLines ?? DEFAULT_MAX_PEM_REDACTION_LINES);
+  const state: PemRedactionState = { inPemPrivateKey: false, pemLinesRemaining: 0 };
   return text
     .split(/(\r?\n)/)
-    .map((segment, index) => (index % 2 === 1 ? segment : redactTextLine(segment)))
+    .map((segment, index) =>
+      index % 2 === 1 ? segment : redactLineWithPemState(segment, state, maxPemLines),
+    )
     .join("");
 }
 
 /**
- * Streaming line-buffered redactor that splits incoming UTF-8 chunks on `\n`,
- * redacts every complete line through `redactTextLine`, and flushes any trailing
- * partial line on `flush()`. Prevents unbounded memory growth by flushing
- * oversized lines (> maxLineChars) incrementally.
+ * Streaming line-buffered redactor that splits incoming UTF-8 chunks on `\n`
+ * (using `StringDecoder("utf8")` to preserve multi-byte characters split across
+ * Buffer chunks), redacts every complete line and multi-line PEM private key
+ * block (bounded to `maxPemLines`), and flushes any trailing bytes on `flush()`.
  */
 export interface RedactingLineSplitter {
   push(chunk: string | Buffer): void;
@@ -319,40 +362,51 @@ export interface RedactingLineSplitter {
 
 export function createRedactingLineSplitter(
   onLine: (redactedLineWithNewline: string) => void,
-  options: { readonly maxBufferedChars?: number } = {},
+  options: { readonly maxBufferedChars?: number; readonly maxPemLines?: number } = {},
 ): RedactingLineSplitter {
   const maxBufferedChars = Math.max(1024, options.maxBufferedChars ?? 64 * 1024);
+  const maxPemLines = Math.max(1, options.maxPemLines ?? DEFAULT_MAX_PEM_REDACTION_LINES);
+  const decoder = new StringDecoder("utf8");
+  const pemState: PemRedactionState = { inPemPrivateKey: false, pemLinesRemaining: 0 };
   let buffer = "";
 
   const emitRawLine = (rawLine: string, suffix: string): void => {
-    onLine(`${redactTextLine(rawLine)}${suffix}`);
+    onLine(`${redactLineWithPemState(rawLine, pemState, maxPemLines)}${suffix}`);
+  };
+
+  const drainCompleteLines = (): void => {
+    let newlineIdx = buffer.indexOf("\n");
+    while (newlineIdx !== -1) {
+      const hasCr = newlineIdx > 0 && buffer.charCodeAt(newlineIdx - 1) === 0x0d;
+      const rawLine = hasCr ? buffer.slice(0, newlineIdx - 1) : buffer.slice(0, newlineIdx);
+      const suffix = hasCr ? "\r\n" : "\n";
+      buffer = buffer.slice(newlineIdx + 1);
+      emitRawLine(rawLine, suffix);
+      newlineIdx = buffer.indexOf("\n");
+    }
+
+    if (buffer.length > maxBufferedChars) {
+      const overflow = buffer;
+      buffer = "";
+      emitRawLine(overflow, "");
+    }
   };
 
   return {
     push(chunk: string | Buffer): void {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
       if (text.length === 0) {
         return;
       }
       buffer += text;
-
-      let newlineIdx = buffer.indexOf("\n");
-      while (newlineIdx !== -1) {
-        const hasCr = newlineIdx > 0 && buffer.charCodeAt(newlineIdx - 1) === 0x0d;
-        const rawLine = hasCr ? buffer.slice(0, newlineIdx - 1) : buffer.slice(0, newlineIdx);
-        const suffix = hasCr ? "\r\n" : "\n";
-        buffer = buffer.slice(newlineIdx + 1);
-        emitRawLine(rawLine, suffix);
-        newlineIdx = buffer.indexOf("\n");
-      }
-
-      if (buffer.length > maxBufferedChars) {
-        const overflow = buffer;
-        buffer = "";
-        emitRawLine(overflow, "");
-      }
+      drainCompleteLines();
     },
     flush(): void {
+      const tail = decoder.end();
+      if (tail.length > 0) {
+        buffer += tail;
+        drainCompleteLines();
+      }
       if (buffer.length > 0) {
         const remaining = buffer;
         buffer = "";

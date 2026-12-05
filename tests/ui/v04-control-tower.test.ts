@@ -9,7 +9,11 @@ import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRotatingLogWriter } from "../../src/core/log-rotator.js";
 import { runUp } from "../../src/core/orchestrator.js";
-import { runManagedForegroundProcess } from "../../src/core/process-manager.js";
+import { PROCESS_LEDGER_VERSION, writeProcessLedgerEntry } from "../../src/core/process-ledger.js";
+import {
+  listWorkspaceLogCandidates,
+  runManagedForegroundProcess,
+} from "../../src/core/process-manager.js";
 import {
   CSRF_TOKEN_HEADER,
   createControlTowerHandler,
@@ -480,6 +484,106 @@ setInterval(() => {}, 1000);
 
     await fgPromise;
     expect((await probePort(webPort, 200)).listening).toBe(false);
+  });
+
+  it("never trusts tampered ledger log_path outside workspace logs/ and rejects proc traversal (..)", async () => {
+    const fx = await setupFixture();
+    const wsId = fx.linkedUp.worktree.workspaceId;
+    const outsideSecretFile = path.join(fx.rootDir, "outside-secret.txt");
+    await writeFile(outsideSecretFile, "TOP_SECRET_OUTSIDE_FILE_CONTENT\n", "utf8");
+
+    // Write a tampered ledger entry whose `log_path` points to an arbitrary file outside `logs/`.
+    await writeProcessLedgerEntry(
+      {
+        version: PROCESS_LEDGER_VERSION,
+        proc_id: "proc-tampered",
+        workspace_id: wsId,
+        pid: 999999,
+        pgid: 999999,
+        platform: process.platform === "darwin" ? "darwin" : "linux",
+        command_fingerprint: "node:1234567890ab",
+        command_display: "node server.js",
+        cwd: fx.linkedDir,
+        mode: "daemon",
+        log_path: outsideSecretFile,
+        started_at: new Date().toISOString(),
+      },
+      { stateDir: fx.stateDir },
+    );
+
+    // 1. `listWorkspaceLogCandidates` must ALWAYS derive canonical `<ws>/logs/proc-tampered.log`.
+    const candidates = await listWorkspaceLogCandidates(wsId, { stateDir: fx.stateDir });
+    const tampered = candidates.find((c) => c.procId === "proc-tampered");
+    expect(tampered).toBeDefined();
+    expect(tampered?.logPath).not.toBe(outsideSecretFile);
+    expect(tampered?.logPath).toContain(path.join("logs", "proc-tampered.log"));
+
+    let serverPort = 0;
+    const handler = createControlTowerHandler({
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cwd: fx.primaryDir,
+      getAllowedPorts: () => new Set([serverPort]),
+    });
+    cleanupHandlers.push(handler);
+
+    const server = http.createServer((req, res) => {
+      void handler.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanupServers.push(server);
+    serverPort = (server.address() as net.AddressInfo).port;
+
+    // 2. GET /api/lanes/:id/logs?proc=proc-tampered must NEVER read outsideSecretFile.
+    const logsResp = await rawHttpRequest({
+      port: serverPort,
+      method: "GET",
+      path: `/api/lanes/${wsId}/logs?proc=proc-tampered`,
+      headers: { Host: `127.0.0.1:${serverPort}` },
+    });
+    expect(logsResp.status).toBe(200);
+    expect(logsResp.body).not.toContain("TOP_SECRET_OUTSIDE_FILE_CONTENT");
+    expect(JSON.parse(logsResp.body).lines).toEqual([]);
+
+    // 3. GET /api/lanes/:id/logs/stream?proc=proc-tampered must NEVER stream outsideSecretFile.
+    const sseFrames: string[] = [];
+    const sseReq = http.request({
+      host: "127.0.0.1",
+      port: serverPort,
+      method: "GET",
+      path: `/api/lanes/${wsId}/logs/stream?proc=proc-tampered`,
+      headers: { Host: `127.0.0.1:${serverPort}` },
+    });
+    await new Promise<void>((resolve) => {
+      sseReq.on("error", () => {});
+      sseReq.on("response", (res) => {
+        res.on("data", (chunk: Buffer) => {
+          sseFrames.push(chunk.toString("utf8"));
+          if (sseFrames.join("").includes("event: meta")) {
+            setTimeout(resolve, 100);
+          }
+        });
+      });
+      sseReq.end();
+    });
+    sseReq.destroy();
+    expect(sseFrames.join("")).not.toContain("TOP_SECRET_OUTSIDE_FILE_CONTENT");
+
+    // 4. P2-2: `proc` query containing `..` (e.g. `a..b`) must be rejected with 400 on both endpoints!
+    for (const badPath of [
+      `/api/lanes/${wsId}/logs?proc=a..b`,
+      `/api/lanes/${wsId}/logs/stream?proc=a..b`,
+      `/api/lanes/${wsId}/logs?proc=..`,
+    ]) {
+      const badResp = await rawHttpRequest({
+        port: serverPort,
+        method: "GET",
+        path: badPath,
+        headers: { Host: `127.0.0.1:${serverPort}` },
+      });
+      expect(badResp.status).toBe(400);
+      expect(JSON.parse(badResp.body).error).toBe("invalid_proc_id");
+    }
   });
 
   it("enforces < 35 KB UTF-8 page gate, zero XSS/RCE surface, and safe SGR-only ANSI DOM rendering", () => {
