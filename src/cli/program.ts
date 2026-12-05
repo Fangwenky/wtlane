@@ -4,6 +4,10 @@ import {
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
+  HOOK_MODES,
+  type HookMode,
+  PROXY_TLS_MODES,
+  type ProxyTlsMode,
 } from "../config/constants.js";
 import {
   ENV_SHELL_FORMATS,
@@ -38,7 +42,7 @@ import type { ResourceMetadata } from "../core/registry-schema.js";
 import { runTrust } from "../core/trust.js";
 import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
 import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
-import { runHook } from "../hooks/index.js";
+import { runClaudeWorktreeCreate, runClaudeWorktreeRemove, runHook } from "../hooks/index.js";
 import { runMcpStdioServer } from "../mcp/index.js";
 import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
 import {
@@ -124,11 +128,11 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   {
     name: "setup",
     description:
-      "Detect installed AI coding agents and configure global wtlane Skill, MCP, and non-blocking advise hooks",
+      "Detect installed AI coding agents and configure global wtlane Skill, MCP, and tiered guard hooks",
   },
   {
     name: "hook",
-    description: "Run lightweight deterministic hooks for Claude Code and Cursor",
+    description: "Run lightweight deterministic hooks for AI coding agents",
   },
   {
     name: "wt",
@@ -354,6 +358,14 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Auto-detect Postgres, SQLite, and Redis env signals and write active [state.*] isolation blocks (env var names only, never plaintext credentials)",
     )
     .option("--with-wt", "Output Worktrunk (.config/wt.toml) hook snippet")
+    .option(
+      "--with-claude",
+      "Opt-in: non-destructively merge Claude Code WorktreeCreate/WorktreeRemove hooks into .claude/settings.local.json",
+    )
+    .option(
+      "--with-cursor",
+      "Opt-in: non-destructively merge wtlane setup command into .cursor/worktrees.json",
+    )
     .option("--force", "Overwrite an existing configuration file")
     .option("--json", "Output machine-readable JSON envelope")
     .action(
@@ -361,6 +373,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         global?: boolean;
         autoIsolate?: boolean;
         withWt?: boolean;
+        withClaude?: boolean;
+        withCursor?: boolean;
         force?: boolean;
         json?: boolean;
       }) => {
@@ -372,51 +386,84 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             autoIsolate: Boolean(cmdOpts.autoIsolate),
             force: Boolean(cmdOpts.force),
             withWt: Boolean(cmdOpts.withWt),
+            withClaude: Boolean(cmdOpts.withClaude),
+            withCursor: Boolean(cmdOpts.withCursor),
             env: baseEnv,
           });
 
+          if (result.detected.warnings?.length) {
+            emitWarnings(result.detected.warnings);
+          }
+
           if (asJson) {
-            const envelope = createSuccessEnvelope("init", null, {
-              config_path: result.configPath,
-              config_source: result.configSource,
-              artifact_storage: result.artifactStorage,
-              ...(result.repoKey ? { repo_key: result.repoKey } : {}),
-              overwritten: result.overwritten,
-              auto_isolated: result.autoIsolated,
-              isolated_states: result.isolatedStates.map((s) => ({
-                name: s.stateName,
-                driver: s.driver,
-                strategy: s.strategy,
-                ...(s.urlEnv ? { url_env: s.urlEnv } : {}),
-                ...(s.source ? { source: s.source } : {}),
-              })),
-              detected: {
-                project_name: result.detected.projectName,
-                has_package_json: result.detected.hasPackageJson,
-                has_env_example: result.detected.hasEnvExample,
-                compose_file: result.detected.composeFile,
-                services: result.detected.detectedServices,
+            const envelope = createSuccessEnvelope(
+              "init",
+              null,
+              {
+                config_path: result.configPath,
+                config_source: result.configSource,
+                artifact_storage: result.artifactStorage,
+                ...(result.repoKey ? { repo_key: result.repoKey } : {}),
+                config_action: result.configAction,
+                overwritten: result.overwritten,
+                auto_isolated: result.autoIsolated,
+                isolated_states: result.isolatedStates.map((s) => ({
+                  name: s.stateName,
+                  driver: s.driver,
+                  strategy: s.strategy,
+                  ...(s.urlEnv ? { url_env: s.urlEnv } : {}),
+                  ...(s.source ? { source: s.source } : {}),
+                })),
+                detected: {
+                  project_name: result.detected.projectName,
+                  has_package_json: result.detected.hasPackageJson,
+                  has_env_example: result.detected.hasEnvExample,
+                  compose_file: result.detected.composeFile,
+                  services: result.detected.detectedServices,
+                },
+                gitignore_suggestions: result.gitignoreSuggestions,
+                wt_hooks: result.wtHooksSnippet,
+                ...(result.claudeWorktreeHooks
+                  ? { claude_worktree_hooks: result.claudeWorktreeHooks }
+                  : {}),
+                ...(result.cursorWorktrees ? { cursor_worktrees: result.cursorWorktrees } : {}),
               },
-              gitignore_suggestions: result.gitignoreSuggestions,
-              wt_hooks: result.wtHooksSnippet,
-            });
+              result.detected.warnings ?? [],
+            );
             writeStdout(formatJsonEnvelope(envelope));
           } else {
-            const verb = result.overwritten ? "Overwrote" : "Created";
+            const verb =
+              result.configAction === "unchanged"
+                ? "Kept existing"
+                : result.overwritten
+                  ? "Overwrote"
+                  : "Created";
+            const wroteRepoBridge = Boolean(
+              (result.claudeWorktreeHooks && result.claudeWorktreeHooks.status !== "unchanged") ||
+                (result.cursorWorktrees && result.cursorWorktrees.status !== "unchanged"),
+            );
             if (result.configSource === "sidecar") {
               writeStdout(
                 `${verb} sidecar config ${result.configPath} (repo_key: ${result.repoKey}, project: ${result.detected.projectName})\n`,
               );
-              writeStdout(
-                'Zero-pollution mode: no files were written to the repository worktree (artifact_storage="state-dir", env.output_mode="none").\n',
-              );
+              if (wroteRepoBridge) {
+                writeStdout(
+                  'Sidecar config mode (artifact_storage="state-dir", env.output_mode="none"); opt-in worktree bridge file(s) were written to the repository.\n',
+                );
+              } else {
+                writeStdout(
+                  'Zero-pollution mode: no files were written to the repository worktree (artifact_storage="state-dir", env.output_mode="none").\n',
+                );
+              }
             } else {
               writeStdout(
                 `${verb} ${result.configPath} (project: ${result.detected.projectName})\n`,
               );
-              writeStdout(
-                `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
-              );
+              if (result.configAction !== "unchanged") {
+                writeStdout(
+                  `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
+                );
+              }
             }
             if (result.autoIsolated) {
               if (result.isolatedStates.length > 0) {
@@ -434,6 +481,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                   "Auto-isolate: no Postgres, SQLite, or Redis signals detected in .env/.env.local or project files.\n",
                 );
               }
+            }
+            if (result.claudeWorktreeHooks) {
+              writeStdout(`${result.claudeWorktreeHooks.message}\n`);
+            }
+            if (result.cursorWorktrees) {
+              writeStdout(`${result.cursorWorktrees.message}\n`);
             }
             if (result.wtHooksSnippet) {
               writeStdout(`\nWorktrunk (.config/wt.toml) hooks:\n${result.wtHooksSnippet}\n`);
@@ -466,6 +519,10 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Allow writing env even if linked worktree points to primary database state",
     )
     .option("--skip-bootstrap", "Skip automatic worktree bootstrap (files, CoW deps, and hooks)")
+    .option(
+      "--non-interactive",
+      "Run without interactive prompts (ideal for agent/editor worktree hooks)",
+    )
     .option("--json", "Output machine-readable JSON envelope")
     .action(
       async (cmdOpts: {
@@ -476,6 +533,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         forceTerminate?: boolean;
         unsafeAllowPrimaryState?: boolean;
         skipBootstrap?: boolean;
+        nonInteractive?: boolean;
         json?: boolean;
       }) => {
         const asJson = Boolean(cmdOpts.json);
@@ -490,6 +548,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             forceTerminate: Boolean(cmdOpts.forceTerminate),
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
             skipBootstrap: Boolean(cmdOpts.skipBootstrap),
+            nonInteractive: Boolean(cmdOpts.nonInteractive),
           });
 
           emitWarnings(result.warnings);
@@ -1010,44 +1069,86 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("start")
     .description("Start the local HTTP/WS reverse proxy (portless or built-in)")
     .option("--port <port>", "Override proxy listen port (default: 1355)")
+    .option(
+      "--tls [mode]",
+      "Enable optional built-in TLS (mkcert, custom, or off; defaults to mkcert when flag is passed without a value)",
+    )
+    .option("--tls-cert <path>", "Path to custom TLS certificate PEM (for --tls custom)")
+    .option("--tls-key <path>", "Path to custom TLS private key PEM (for --tls custom)")
     .option("--json", "Output machine-readable JSON envelope")
-    .action(async (cmdOpts: { port?: string; json?: boolean }) => {
-      const asJson = Boolean(cmdOpts.json);
-      try {
-        const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd, baseEnv);
-        const port = cmdOpts.port
-          ? parsePositiveIntOption(cmdOpts.port, "--port", 65535)
-          : loadedProxy.port;
-        const manager = createDefaultProxyManager();
-        const status = await manager.start({ ...loadedProxy, port }, proxyCtx);
-
-        if (asJson) {
-          const envelope = createSuccessEnvelope("proxy start", null, {
-            mode: status.mode,
-            backend: status.backend,
-            running: status.running,
-            protocol: status.protocol,
-            port: status.port,
-            ...(status.pid !== undefined ? { pid: status.pid } : {}),
-            active_routes: status.activeRoutes,
-            ...(status.fallbackReason ? { fallback_reason: status.fallbackReason } : {}),
-            ...(status.sockPath ? { sock_path: status.sockPath } : {}),
-          });
-          writeStdout(formatJsonEnvelope(envelope));
-        } else {
-          const pidText = status.pid ? ` (PID ${status.pid})` : "";
-          writeStdout(
-            `Proxy started [${status.backend}] on ${status.protocol}://127.0.0.1:${status.port}${pidText} — ${status.activeRoutes} active route(s)\n`,
-          );
-          if (status.fallbackReason) {
-            writeStdout(`  Auto fallback: ${status.fallbackReason}\n`);
+    .action(
+      async (cmdOpts: {
+        port?: string;
+        tls?: boolean | string;
+        tlsCert?: string;
+        tlsKey?: string;
+        json?: boolean;
+      }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd, baseEnv);
+          const port = cmdOpts.port
+            ? parsePositiveIntOption(cmdOpts.port, "--port", 65535)
+            : loadedProxy.port;
+          let tlsMode: ProxyTlsMode | undefined = loadedProxy.tls;
+          if (cmdOpts.tls === true) {
+            tlsMode = "mkcert";
+          } else if (typeof cmdOpts.tls === "string") {
+            const normalized = cmdOpts.tls.trim().toLowerCase();
+            if (!(PROXY_TLS_MODES as readonly string[]).includes(normalized)) {
+              throw new CliError(
+                "INVALID_ARGUMENT",
+                `Unsupported --tls mode "${cmdOpts.tls}". Supported modes: ${PROXY_TLS_MODES.join(", ")}`,
+              );
+            }
+            tlsMode = normalized as ProxyTlsMode;
           }
+          const manager = createDefaultProxyManager();
+          const status = await manager.start(
+            {
+              ...loadedProxy,
+              port,
+              ...(tlsMode !== undefined ? { tls: tlsMode } : {}),
+              ...(cmdOpts.tlsCert ? { tls_cert: cmdOpts.tlsCert } : {}),
+              ...(cmdOpts.tlsKey ? { tls_key: cmdOpts.tlsKey } : {}),
+            },
+            proxyCtx,
+          );
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope("proxy start", null, {
+              mode: status.mode,
+              backend: status.backend,
+              running: status.running,
+              protocol: status.protocol,
+              port: status.port,
+              ...(status.pid !== undefined ? { pid: status.pid } : {}),
+              active_routes: status.activeRoutes,
+              ...(status.fallbackReason ? { fallback_reason: status.fallbackReason } : {}),
+              ...(status.sockPath ? { sock_path: status.sockPath } : {}),
+              ...(status.chainRelayPort !== undefined
+                ? { chain_relay_port: status.chainRelayPort }
+                : {}),
+            });
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const pidText = status.pid ? ` (PID ${status.pid})` : "";
+            writeStdout(
+              `Proxy started [${status.backend}] on ${status.protocol}://127.0.0.1:${status.port}${pidText} — ${status.activeRoutes} active route(s)\n`,
+            );
+            if (status.chainRelayPort !== undefined) {
+              writeStdout(`  Telemetry chain relay: http://127.0.0.1:${status.chainRelayPort}\n`);
+            }
+            if (status.fallbackReason) {
+              writeStdout(`  Auto fallback: ${status.fallbackReason}\n`);
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("proxy start", asJson, error);
         }
-        setExitCode(EXIT_OK);
-      } catch (error) {
-        handleCommandError("proxy start", asJson, error);
-      }
-    });
+      },
+    );
 
   proxyCmd
     .command("stop")
@@ -1466,13 +1567,14 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     )
     .option("--skills-only", "Install or remove only the global wtlane Skill")
     .option("--mcp-only", "Install or remove only the global wtlane MCP Server")
-    .option(
-      "--no-hooks",
-      "Skip installing lightweight non-blocking (advise) hooks for Claude Code and Cursor",
-    )
+    .option("--no-hooks", "Skip installing tiered guard hooks for detected agents")
     .option(
       "--with-hooks",
-      "Install lightweight non-blocking (advise) hooks (enabled by default; kept for backward compatibility)",
+      "Install tiered guard hooks (enabled by default; kept for backward compatibility)",
+    )
+    .option(
+      "--hook-mode <mode>",
+      `Set global [hooks].mode in config.toml (${HOOK_MODES.join("|")}; default: guard)`,
     )
     .option("--dry-run", "Preview planned setup or uninstall actions without modifying any files")
     .option("--status", "Inspect detected agents, Skill/MCP/Hook status, and PATH reachability")
@@ -1485,6 +1587,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         mcpOnly?: boolean;
         hooks?: boolean;
         withHooks?: boolean;
+        hookMode?: string;
         dryRun?: boolean;
         status?: boolean;
         uninstall?: boolean;
@@ -1498,6 +1601,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             mcpOnly: Boolean(cmdOpts.mcpOnly),
             withHooks: Boolean(cmdOpts.withHooks),
             noHooks: cmdOpts.hooks === false,
+            ...(cmdOpts.hookMode !== undefined
+              ? { hookMode: cmdOpts.hookMode.trim().toLowerCase() as HookMode }
+              : {}),
             dryRun: Boolean(cmdOpts.dryRun),
             status: Boolean(cmdOpts.status),
             uninstall: Boolean(cmdOpts.uninstall),
@@ -1660,12 +1766,118 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
 
   hookCmd
     .command("cursor-before-shell")
-    .description("Advise (or enforce) wtlane exec wrapping on Cursor beforeShellExecution")
+    .description("Guard/advise/enforce wtlane exec wrapping on Cursor beforeShellExecution")
     .action(async () => {
       const result = await runHook({
         event: "cursor-before-shell",
         cwd: baseCwd,
         env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("codex-pre-tool")
+    .description("Guard/advise/enforce wtlane exec wrapping on Codex CLI PreToolUse (Bash)")
+    .action(async () => {
+      const result = await runHook({
+        event: "codex-pre-tool",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("gemini-before-tool")
+    .description(
+      "Guard/advise/enforce wtlane exec wrapping on Gemini CLI BeforeTool (pure JSON stdout)",
+    )
+    .action(async () => {
+      const result = await runHook({
+        event: "gemini-before-tool",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("antigravity-pre-tool")
+    .description("Guard/advise/enforce wtlane exec wrapping on Antigravity PreToolUse")
+    .action(async () => {
+      const result = await runHook({
+        event: "antigravity-pre-tool",
+        cwd: baseCwd,
+        env: baseEnv,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("claude-worktree-create")
+    .description(
+      "Claude Code WorktreeCreate hook: creates worktree + wtlane up (pure single-line path on stdout)",
+    )
+    .action(async () => {
+      const result = await runClaudeWorktreeCreate({
+        cwd: baseCwd,
+        env: baseEnv,
+        registry: registryOpts,
+        ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
+      });
+      if (result.stdout) {
+        writeStdout(result.stdout);
+      }
+      if (result.stderr) {
+        writeStderr(result.stderr);
+      }
+      setExitCode(result.exitCode);
+    });
+
+  hookCmd
+    .command("claude-worktree-remove")
+    .description(
+      "Claude Code WorktreeRemove hook: runs wtlane down and removes the linked worktree",
+    )
+    .action(async () => {
+      const result = await runClaudeWorktreeRemove({
+        cwd: baseCwd,
+        env: baseEnv,
+        registry: registryOpts,
         ...(options.homeDir ? { homeDir: options.homeDir } : {}),
         ...(options.hookStdin !== undefined ? { stdin: options.hookStdin } : {}),
       });

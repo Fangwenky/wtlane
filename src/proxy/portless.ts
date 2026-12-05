@@ -540,6 +540,9 @@ export class PortlessBackend implements ProxyBackend {
     }
 
     // Validate all subdomains and ports up front before executing any subprocess.
+    if (input.relayPort !== undefined) {
+      assertValidUpstreamPort(input.relayPort);
+    }
     for (const route of input.routes) {
       assertValidSubdomain(route.subdomain);
       assertValidUpstreamPort(route.port);
@@ -555,11 +558,12 @@ export class PortlessBackend implements ProxyBackend {
       if (seen.has(route.subdomain)) {
         continue;
       }
+      const targetPort = input.relayPort ?? route.port;
       let res: PortlessExecResult;
       try {
         res = await this.runner(
           binaryPath,
-          ["alias", route.subdomain, String(route.port), "--force"],
+          ["alias", route.subdomain, String(targetPort), "--force"],
           { env, cwd, timeoutMs: this.commandTimeoutMs },
         );
       } catch (error) {
@@ -568,12 +572,12 @@ export class PortlessBackend implements ProxyBackend {
         );
         throw new ProxyError(
           "PORTLESS_COMMAND_FAILED",
-          `portless alias ${route.subdomain} ${route.port} --force failed: ${message}`,
+          `portless alias ${route.subdomain} ${targetPort} --force failed: ${message}`,
           {
             backend: "portless",
             details: {
               subdomain: route.subdomain,
-              port: route.port,
+              port: targetPort,
               registeredAliases: [...aliases],
             },
             cause: error,
@@ -584,12 +588,12 @@ export class PortlessBackend implements ProxyBackend {
         const detail = sanitizeDiagnosticText((res.stderr || res.stdout).trim());
         throw new ProxyError(
           "PORTLESS_COMMAND_FAILED",
-          `portless alias ${route.subdomain} ${route.port} --force failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
+          `portless alias ${route.subdomain} ${targetPort} --force failed (exit ${res.exitCode})${detail ? `: ${detail}` : ""}`,
           {
             backend: "portless",
             details: {
               subdomain: route.subdomain,
-              port: route.port,
+              port: targetPort,
               registeredAliases: [...aliases],
             },
           },

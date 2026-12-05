@@ -268,11 +268,15 @@ describe("PortlessBackend & ProxyManager 4-mode switching", () => {
     expect(wsHttps?.proxy_backend).toBe("portless");
     expect(wsHttps?.aliases).toEqual(["main"]);
 
-    // Verify exact argv invocations: NEVER called `proxy start` or `sudo`, DID call `alias main <port> --force`
+    // Verify exact argv invocations: NEVER called `proxy start` or `sudo`, DID call `alias main <relayPort> --force` (default Chain Mode)
     const httpsCalls = await shimHttps.readInvocations();
     expect(httpsCalls.some((c) => c[0] === "proxy" && c[1] === "start")).toBe(false);
     expect(httpsCalls.some((c) => c.includes("sudo"))).toBe(false);
-    expect(httpsCalls).toContainEqual(["alias", "main", String(upHttps.ports.web), "--force"]);
+    const httpsAliasCall = httpsCalls.find(
+      (c) => c[0] === "alias" && c[1] === "main" && c[3] === "--force",
+    );
+    expect(httpsAliasCall).toBeDefined();
+    expect(Number(httpsAliasCall?.[2])).toBeGreaterThan(0);
 
     // Verify `wtlane down` invokes `portless alias --remove main`
     await runDown({
@@ -349,7 +353,9 @@ describe("PortlessBackend & ProxyManager 4-mode switching", () => {
 
     const calls = await shim.readInvocations();
     expect(calls).toContainEqual(["proxy", "start", "--port", String(customPort)]);
-    expect(calls).toContainEqual(["alias", "main", String(upRes.ports.web), "--force"]);
+    const aliasCall = calls.find((c) => c[0] === "alias" && c[1] === "main" && c[3] === "--force");
+    expect(aliasCall).toBeDefined();
+    expect(Number(aliasCall?.[2])).toBeGreaterThan(0);
     expect(calls.some((c) => c.includes("sudo"))).toBe(false);
   });
 

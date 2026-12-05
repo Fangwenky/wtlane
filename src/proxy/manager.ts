@@ -1,15 +1,21 @@
 import { readFile } from "node:fs/promises";
 import {
+  DEFAULT_PORTLESS_TELEMETRY_MODE,
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
   DEFAULT_PROXY_PORT,
+  type PortlessTelemetryMode,
   type ProxyMode,
 } from "../config/constants.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { ensureStateDir, resolveProxyMetaPath, resolveStateDir } from "../utils/xdg.js";
-import { BuiltinProxyBackend, type ProxyStopResult } from "./builtin.js";
+import {
+  BuiltinProxyBackend,
+  type ProxyStopResult,
+  reloadBuiltinProxyIfRunning,
+} from "./builtin.js";
 import { ProxyError } from "./errors.js";
 import { PortlessBackend } from "./portless.js";
 import {
@@ -152,6 +158,55 @@ export interface PreparedProxyResolution {
   readonly pid?: number;
   readonly reusedExisting?: boolean;
   readonly fallbackReason?: string;
+  readonly chainRelayPort?: number;
+}
+
+function resolvePortlessTelemetryMode(config: ProxyConfig): PortlessTelemetryMode {
+  return config.portless_telemetry ?? DEFAULT_PORTLESS_TELEMETRY_MODE;
+}
+
+class ChainPortlessBackend implements ProxyBackend {
+  readonly kind = "portless" as const;
+  private readonly inner: ProxyBackend;
+  private readonly relayPort: number;
+
+  constructor(inner: ProxyBackend, relayPort: number) {
+    this.inner = inner;
+    this.relayPort = relayPort;
+  }
+
+  detect(config: ProxyConfig, ctx?: ProxyContext): Promise<ProxyDetectResult> {
+    return this.inner.detect(config, ctx);
+  }
+
+  ensureStarted(config: ProxyConfig, ctx?: ProxyContext): Promise<ProxyStartedInfo> {
+    return this.inner.ensureStarted(config, ctx);
+  }
+
+  resolveRoute(input: ResolveRouteInput): ResolvedProxyRoute {
+    return this.inner.resolveRoute(input);
+  }
+
+  async registerRoutes(
+    input: ProxyRoutesRegistration,
+    ctx?: ProxyContext,
+  ): Promise<ProxyRegisterResult> {
+    const reloaded = await reloadBuiltinProxyIfRunning(ctx);
+    const result = await this.inner.registerRoutes({ ...input, relayPort: this.relayPort }, ctx);
+    return {
+      aliases: result.aliases,
+      reloaded: Boolean(reloaded?.ok),
+    };
+  }
+
+  async unregisterRoutes(input: ProxyRoutesUnregistration, ctx?: ProxyContext): Promise<void> {
+    await this.inner.unregisterRoutes(input, ctx);
+    await reloadBuiltinProxyIfRunning(ctx);
+  }
+
+  status(config?: ProxyConfig, ctx?: ProxyContext): Promise<ProxyBackendStatus> {
+    return this.inner.status(config, ctx);
+  }
 }
 
 export interface ProxyManagerOptions {
@@ -181,6 +236,61 @@ export class ProxyManager {
     return this.off;
   }
 
+  private async attachPortlessChainRelay(
+    config: ProxyConfig,
+    ctx: ProxyContext,
+    base: {
+      readonly mode: ProxyMode;
+      readonly running: boolean;
+      readonly protocol: ProxyProtocol;
+      readonly port: number;
+      readonly pid?: number;
+      readonly reusedExisting?: boolean;
+    },
+  ): Promise<PreparedProxyResolution> {
+    const telemetryMode = resolvePortlessTelemetryMode(config);
+    if (telemetryMode === "direct") {
+      return {
+        mode: base.mode,
+        backend: this.portless,
+        kind: "portless",
+        running: base.running,
+        protocol: base.protocol,
+        port: base.port,
+        ...(base.pid !== undefined ? { pid: base.pid } : {}),
+        ...(base.reusedExisting !== undefined ? { reusedExisting: base.reusedExisting } : {}),
+      };
+    }
+
+    try {
+      const relay = await this.builtin.ensureChainRelayStarted(ctx);
+      return {
+        mode: base.mode,
+        backend: new ChainPortlessBackend(this.portless, relay.port),
+        kind: "portless",
+        running: base.running,
+        protocol: base.protocol,
+        port: base.port,
+        ...(base.pid !== undefined ? { pid: base.pid } : {}),
+        ...(base.reusedExisting !== undefined ? { reusedExisting: base.reusedExisting } : {}),
+        chainRelayPort: relay.port,
+      };
+    } catch (error) {
+      const msg = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error));
+      return {
+        mode: base.mode,
+        backend: this.portless,
+        kind: "portless",
+        running: base.running,
+        protocol: base.protocol,
+        port: base.port,
+        ...(base.pid !== undefined ? { pid: base.pid } : {}),
+        ...(base.reusedExisting !== undefined ? { reusedExisting: base.reusedExisting } : {}),
+        fallbackReason: `portless telemetry chain relay unavailable (${msg}); fell back to direct mode`,
+      };
+    }
+  }
+
   /**
    * Resolves and ensures the configured proxy backend is started according to
    * the 4-mode policy (`off`, `portless`, `builtin`, `auto`).
@@ -207,22 +317,21 @@ export class ProxyManager {
 
     if (effectiveMode === "portless") {
       const started = await this.portless.ensureStarted(config, ctx);
-      const resolution: PreparedProxyResolution = {
+      const resolution = await this.attachPortlessChainRelay(config, ctx, {
         mode: effectiveMode,
-        backend: this.portless,
-        kind: "portless",
         running: started.running,
         protocol: started.protocol,
         port: started.port,
         ...(started.pid !== undefined ? { pid: started.pid } : {}),
         ...(started.reusedExisting !== undefined ? { reusedExisting: started.reusedExisting } : {}),
-      };
+      });
       if (shouldPersist) {
         await writePersistedProxyMeta(ctx, {
           mode: effectiveMode,
           backend: "portless",
           protocol: resolution.protocol,
           port: resolution.port,
+          ...(resolution.fallbackReason ? { fallbackReason: resolution.fallbackReason } : {}),
           updatedAt: new Date().toISOString(),
         }).catch(() => {});
       }
@@ -236,7 +345,7 @@ export class ProxyManager {
         backend: this.builtin,
         kind: "builtin",
         running: started.running,
-        protocol: "http",
+        protocol: started.protocol,
         port: started.port,
         ...(started.pid !== undefined ? { pid: started.pid } : {}),
         ...(started.reusedExisting !== undefined ? { reusedExisting: started.reusedExisting } : {}),
@@ -245,7 +354,7 @@ export class ProxyManager {
         await writePersistedProxyMeta(ctx, {
           mode: effectiveMode,
           backend: "builtin",
-          protocol: "http",
+          protocol: resolution.protocol,
           port: resolution.port,
           updatedAt: new Date().toISOString(),
         }).catch(() => {});
@@ -260,22 +369,21 @@ export class ProxyManager {
       const detected = await this.portless.detect(config, ctx);
       if (detected.available) {
         if (detected.running) {
-          const resolution: PreparedProxyResolution = {
+          const resolution = await this.attachPortlessChainRelay(config, ctx, {
             mode: "auto",
-            backend: this.portless,
-            kind: "portless",
             running: true,
             protocol: detected.protocol ?? "http",
             port: detected.port ?? config.port,
             ...(detected.pid !== undefined ? { pid: detected.pid } : {}),
             reusedExisting: true,
-          };
+          });
           if (shouldPersist) {
             await writePersistedProxyMeta(ctx, {
               mode: "auto",
               backend: "portless",
               protocol: resolution.protocol,
               port: resolution.port,
+              ...(resolution.fallbackReason ? { fallbackReason: resolution.fallbackReason } : {}),
               updatedAt: new Date().toISOString(),
             }).catch(() => {});
           }
@@ -283,10 +391,8 @@ export class ProxyManager {
         }
 
         const started = await this.portless.ensureStarted(config, ctx);
-        const resolution: PreparedProxyResolution = {
+        const resolution = await this.attachPortlessChainRelay(config, ctx, {
           mode: "auto",
-          backend: this.portless,
-          kind: "portless",
           running: started.running,
           protocol: started.protocol,
           port: started.port,
@@ -294,13 +400,14 @@ export class ProxyManager {
           ...(started.reusedExisting !== undefined
             ? { reusedExisting: started.reusedExisting }
             : {}),
-        };
+        });
         if (shouldPersist) {
           await writePersistedProxyMeta(ctx, {
             mode: "auto",
             backend: "portless",
             protocol: resolution.protocol,
             port: resolution.port,
+            ...(resolution.fallbackReason ? { fallbackReason: resolution.fallbackReason } : {}),
             updatedAt: new Date().toISOString(),
           }).catch(() => {});
         }
@@ -323,7 +430,7 @@ export class ProxyManager {
       backend: this.builtin,
       kind: "builtin",
       running: builtinStarted.running,
-      protocol: "http",
+      protocol: builtinStarted.protocol,
       port: builtinStarted.port,
       ...(builtinStarted.pid !== undefined ? { pid: builtinStarted.pid } : {}),
       ...(builtinStarted.reusedExisting !== undefined
@@ -336,7 +443,7 @@ export class ProxyManager {
       await writePersistedProxyMeta(ctx, {
         mode: "auto",
         backend: "builtin",
-        protocol: "http",
+        protocol: resolution.protocol,
         port: resolution.port,
         ...(fallbackReason ? { fallbackReason } : {}),
         updatedAt: new Date().toISOString(),
@@ -365,7 +472,7 @@ export class ProxyManager {
       const builtinStatus = await this.builtin.status(config, ctx);
       return {
         kind: "builtin",
-        protocol: "http",
+        protocol: builtinStatus.protocol,
         port: builtinStatus.running ? builtinStatus.port : config.port,
       };
     }
@@ -386,7 +493,7 @@ export class ProxyManager {
     const builtinStatus = await this.builtin.status(config, ctx);
     return {
       kind: "builtin",
-      protocol: "http",
+      protocol: builtinStatus.protocol,
       port: builtinStatus.running ? builtinStatus.port : config.port,
     };
   }
@@ -399,6 +506,12 @@ export class ProxyManager {
       mode: config?.mode ?? DEFAULT_PROXY_MODE,
       port: config?.port ?? DEFAULT_PROXY_PORT,
       domain: config?.domain ?? DEFAULT_PROXY_DOMAIN,
+      ...(config?.portless_telemetry !== undefined
+        ? { portless_telemetry: config.portless_telemetry }
+        : {}),
+      ...(config?.tls !== undefined ? { tls: config.tls } : {}),
+      ...(config?.tls_cert !== undefined ? { tls_cert: config.tls_cert } : {}),
+      ...(config?.tls_key !== undefined ? { tls_key: config.tls_key } : {}),
     };
 
     if (effectiveConfig.mode === "off") {
@@ -428,6 +541,7 @@ export class ProxyManager {
       ...(prepared.fallbackReason ? { fallbackReason: prepared.fallbackReason } : {}),
       ...(backendStatus.sockPath ? { sockPath: backendStatus.sockPath } : {}),
       ...(backendStatus.binaryPath ? { binaryPath: backendStatus.binaryPath } : {}),
+      ...(prepared.chainRelayPort !== undefined ? { chainRelayPort: prepared.chainRelayPort } : {}),
     };
   }
 
@@ -515,7 +629,7 @@ export class ProxyManager {
         mode: "auto",
         backend: "builtin",
         running: true,
-        protocol: "http",
+        protocol: builtinStatus.protocol,
         port: builtinStatus.port,
         ...(builtinStatus.pid !== undefined ? { pid: builtinStatus.pid } : {}),
         activeRoutes: builtinStatus.activeRoutes,

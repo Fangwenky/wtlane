@@ -18,6 +18,7 @@ export {
 } from "./builtin.js";
 export {
   type ProxyDaemonOptions,
+  type ProxyDaemonRole,
   type ProxyPidMetadata,
   parseProxyPidMetadata,
   type RunningProxyDaemon,
@@ -50,16 +51,22 @@ export {
   BuiltinProxyServer,
   type BuiltinProxyServerOptions,
   buildForwardedHeaders,
+  buildRawUpgradeRequest,
   buildRouteTableFromRegistry,
   connectUpstreamWithFallback,
   type DiagnosticResponse,
+  detectLoopHop,
   type EmbeddedControlTowerHandler,
   escapeHtml,
+  isTrustedLoopbackAddress,
   normalizeHostHeader,
   type ProxyMemoryRoute,
   render404Response,
   render502Response,
+  render508Response,
+  resolveEffectiveForwardedProto,
   sanitizeHeaderValue,
+  WTLANE_HOP_HEADER,
   wantsJsonResponse,
 } from "./server.js";
 export {
@@ -78,6 +85,22 @@ export {
   sanitizeTelemetryPathname,
   stripAnsiAndControlChars,
 } from "./telemetry.js";
+export {
+  type EnsureMkcertOptions,
+  ensureMkcertCredentials,
+  type LoadCustomTlsOptions,
+  type LoadedTlsCredentials,
+  loadCustomTlsCredentials,
+  locateMkcertBinary,
+  MKCERT_CERT_FILENAME,
+  MKCERT_HOSTS,
+  MKCERT_KEY_FILENAME,
+  type MkcertExecResult,
+  type MkcertRunner,
+  type ResolveProxyTlsOptions,
+  resolveProxyTlsCredentials,
+  resolveProxyTlsMode,
+} from "./tls.js";
 export {
   assertValidSubdomain,
   assertValidUnixSocketPath,

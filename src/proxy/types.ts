@@ -126,6 +126,7 @@ export interface ProxyStartedInfo {
   readonly pid?: number;
   readonly reusedExisting?: boolean;
   readonly fallbackReason?: string;
+  readonly chainRelayPort?: number;
 }
 
 export interface ResolveRouteInput {
@@ -165,6 +166,7 @@ export interface ProxyRouteTarget {
 export interface ProxyRoutesRegistration {
   readonly workspaceId: string;
   readonly routes: readonly ProxyRouteTarget[];
+  readonly relayPort?: number;
 }
 
 export interface ProxyRegisterResult {
@@ -218,4 +220,5 @@ export interface ProxyStatus {
   readonly fallbackReason?: string;
   readonly sockPath?: string;
   readonly binaryPath?: string;
+  readonly chainRelayPort?: number;
 }

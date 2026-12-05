@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -78,8 +79,43 @@ export function resolveCanonicalSkillFile(homeDir: string): string {
   return path.join(resolveCanonicalSkillDir(homeDir), "SKILL.md");
 }
 
-export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
+function isExistingDirectorySync(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveAntigravityBaseDir(homeDir: string, preferredBaseDir?: string): string {
   const home = path.resolve(homeDir);
+  const configDir = path.join(home, ".gemini", "config");
+  const cliDir = path.join(home, ".gemini", "antigravity-cli");
+  if (preferredBaseDir) {
+    const normalizedPreferred = path.resolve(preferredBaseDir);
+    if (normalizedPreferred === configDir || normalizedPreferred === cliDir) {
+      return normalizedPreferred;
+    }
+  }
+  if (isExistingDirectorySync(configDir)) {
+    return configDir;
+  }
+  if (isExistingDirectorySync(cliDir)) {
+    return cliDir;
+  }
+  return configDir;
+}
+
+export interface BuildAgentSpecsOptions {
+  readonly preferredAntigravityBaseDir?: string;
+}
+
+export function buildAgentSpecs(
+  homeDir: string,
+  options: BuildAgentSpecsOptions = {},
+): readonly AgentSpec[] {
+  const home = path.resolve(homeDir);
+  const antigravityBaseDir = resolveAntigravityBaseDir(home, options.preferredAntigravityBaseDir);
   return [
     {
       id: "claude",
@@ -120,6 +156,7 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
         path: path.join(home, ".codex", "config.toml"),
         manualSnippet: CODEX_WTLANE_MCP_SNIPPET,
       },
+      hooksPath: path.join(home, ".codex", "hooks.json"),
     },
     {
       id: "cursor",
@@ -158,11 +195,12 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
         entryValue: STANDARD_MCP_ENTRY,
         manualSnippet: STANDARD_MCP_SNIPPET,
       },
+      hooksPath: path.join(home, ".gemini", "settings.json"),
     },
     {
       id: "antigravity",
       displayName: "Antigravity",
-      skillTargetDir: path.join(home, ".gemini", "config", "skills", "wtlane"),
+      skillTargetDir: path.join(antigravityBaseDir, "skills", "wtlane"),
       detectDirs: [
         path.join(home, ".gemini", "config"),
         path.join(home, ".gemini", "antigravity-cli"),
@@ -170,12 +208,13 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
       detectFiles: [],
       fileMcp: {
         kind: "json",
-        path: path.join(home, ".gemini", "config", "mcp_config.json"),
+        path: path.join(antigravityBaseDir, "mcp_config.json"),
         containerKey: "mcpServers",
         entryKey: "wtlane",
         entryValue: STANDARD_MCP_ENTRY,
         manualSnippet: STANDARD_MCP_SNIPPET,
       },
+      hooksPath: path.join(antigravityBaseDir, "hooks.json"),
     },
     {
       id: "opencode",

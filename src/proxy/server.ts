@@ -1,11 +1,14 @@
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import https from "node:https";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { RESERVED_CONTROL_TOWER_HOSTNAME } from "../config/constants.js";
 import { readRegistry } from "../core/registry.js";
 import type { Registry } from "../core/registry-schema.js";
 import { type ProxyTelemetrySnapshot, ProxyTelemetryStore } from "./telemetry.js";
-import { formatRouteUrl, type ProxyBackendKind } from "./types.js";
+import { formatRouteUrl, type ProxyBackendKind, type ProxyProtocol } from "./types.js";
+
+export const WTLANE_HOP_HEADER = "x-wtlane-hop" as const;
 
 export interface ProxyMemoryRoute {
   readonly hostname: string;
@@ -85,6 +88,54 @@ function normalizeClientIp(remoteAddress: string | undefined): string {
   return sanitizeHeaderValue(remoteAddress);
 }
 
+export function isTrustedLoopbackAddress(remoteAddress: string | undefined): boolean {
+  if (!remoteAddress) {
+    return false;
+  }
+  return (
+    remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1"
+  );
+}
+
+function readFirstHeaderValue(value: string | string[] | undefined): string {
+  if (typeof value === "string") {
+    return sanitizeHeaderValue(value).split(",")[0]?.trim() ?? "";
+  }
+  if (Array.isArray(value) && value.length > 0) {
+    return (
+      sanitizeHeaderValue(value[0] ?? "")
+        .split(",")[0]
+        ?.trim() ?? ""
+    );
+  }
+  return "";
+}
+
+export function detectLoopHop(headers: IncomingMessage["headers"]): boolean {
+  const raw = readFirstHeaderValue(headers[WTLANE_HOP_HEADER]);
+  if (!raw) {
+    return false;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isFinite(parsed)) {
+    return parsed >= 1;
+  }
+  return raw.length > 0;
+}
+
+export function resolveEffectiveForwardedProto(
+  req: Pick<IncomingMessage, "headers" | "socket">,
+  serverProtocol: ProxyProtocol = "http",
+): ProxyProtocol {
+  if (isTrustedLoopbackAddress(req.socket?.remoteAddress)) {
+    const incomingProto = readFirstHeaderValue(req.headers["x-forwarded-proto"]).toLowerCase();
+    if (incomingProto === "https" || incomingProto === "http") {
+      return incomingProto;
+    }
+  }
+  return serverProtocol;
+}
+
 export function wantsJsonResponse(acceptHeader: string | string[] | undefined): boolean {
   if (typeof acceptHeader === "string") {
     return acceptHeader.toLowerCase().includes("application/json");
@@ -112,6 +163,8 @@ const PROTECTED_END_TO_END_HEADERS = new Set([
 export function buildForwardedHeaders(
   req: Pick<IncomingMessage, "headers" | "socket">,
   fallbackHost: string,
+  serverProtocol: ProxyProtocol = "http",
+  options?: { readonly preserveForwardedHost?: boolean },
 ): Record<string, string | string[]> {
   const hopByHopToStrip = new Set<string>(["connection", "keep-alive", "proxy-connection"]);
   const rawConnection = req.headers.connection;
@@ -145,10 +198,13 @@ export function buildForwardedHeaders(
     }
   }
 
+  const incomingForwardedHost = readFirstHeaderValue(req.headers["x-forwarded-host"]);
   const originalHost = sanitizeHeaderValue(
-    typeof req.headers.host === "string" && req.headers.host.trim().length > 0
-      ? req.headers.host.trim()
-      : fallbackHost,
+    options?.preserveForwardedHost && incomingForwardedHost.length > 0
+      ? incomingForwardedHost
+      : typeof req.headers.host === "string" && req.headers.host.trim().length > 0
+        ? req.headers.host.trim()
+        : fallbackHost,
   );
   const clientIp = normalizeClientIp(req.socket?.remoteAddress);
   const priorForwardedFor =
@@ -157,11 +213,13 @@ export function buildForwardedHeaders(
       : Array.isArray(req.headers["x-forwarded-for"])
         ? req.headers["x-forwarded-for"].map(sanitizeHeaderValue).join(", ").trim()
         : "";
+  const effectiveProto = resolveEffectiveForwardedProto(req, serverProtocol);
 
   out.connection = "close";
   out["x-forwarded-host"] = originalHost;
-  out["x-forwarded-proto"] = "http";
+  out["x-forwarded-proto"] = effectiveProto;
   out["x-forwarded-for"] = priorForwardedFor ? `${priorForwardedFor}, ${clientIp}` : clientIp;
+  out[WTLANE_HOP_HEADER] = "1";
 
   return out;
 }
@@ -233,13 +291,15 @@ export function render404Response(params: {
   readonly requestedHost: string;
   readonly routes: readonly ProxyMemoryRoute[];
   readonly proxyPort: number;
+  readonly proxyProtocol?: ProxyProtocol;
   readonly accept?: string | string[];
 }): DiagnosticResponse {
   const { requestedHost, routes, proxyPort, accept } = params;
+  const proto = params.proxyProtocol ?? "http";
   const activeRoutesList = routes.map((route) => ({
     hostname: route.hostname,
     path: route.path,
-    url: formatRouteUrl("http", route.hostname, proxyPort, route.path),
+    url: formatRouteUrl(proto, route.hostname, proxyPort, route.path),
     slug: route.slug,
     service: route.service,
     port: route.port,
@@ -512,17 +572,61 @@ export async function connectUpstreamWithFallback(
   }
 }
 
-function buildRawUpgradeRequest(req: IncomingMessage, fallbackHost: string): string {
+export function render508Response(params: {
+  readonly requestedHost: string;
+  readonly accept?: string | string[];
+}): DiagnosticResponse {
+  const { requestedHost, accept } = params;
+  if (wantsJsonResponse(accept)) {
+    return {
+      statusCode: 508,
+      headers: {
+        ...SECURITY_HEADERS,
+        "Content-Type": "application/json; charset=utf-8",
+      },
+      body: `${JSON.stringify(
+        {
+          error: "loop_detected",
+          status: 508,
+          message: `Proxy forwarding loop detected via ${WTLANE_HOP_HEADER} for host "${requestedHost || "(empty)"}"`,
+          requested_host: requestedHost,
+        },
+        null,
+        2,
+      )}\n`,
+    };
+  }
+  const safeHost = escapeHtml(requestedHost || "(empty)");
+  return {
+    statusCode: 508,
+    headers: {
+      ...SECURITY_HEADERS,
+      "Content-Type": "text/plain; charset=utf-8",
+    },
+    body: `508 Loop Detected — wtlane proxy refused recursive request (${WTLANE_HOP_HEADER}) for ${safeHost}\n`,
+  };
+}
+
+export function buildRawUpgradeRequest(
+  req: IncomingMessage,
+  fallbackHost: string,
+  serverProtocol: ProxyProtocol = "http",
+  options?: { readonly preserveForwardedHost?: boolean },
+): string {
   const method = sanitizeHeaderValue(req.method ?? "GET");
   const url = sanitizeHeaderValue(req.url ?? "/");
   const httpVersion = sanitizeHeaderValue(req.httpVersion || "1.1");
 
   const clientIp = normalizeClientIp(req.socket?.remoteAddress);
+  const incomingForwardedHost = readFirstHeaderValue(req.headers["x-forwarded-host"]);
   const originalHost = sanitizeHeaderValue(
-    typeof req.headers.host === "string" && req.headers.host.trim().length > 0
-      ? req.headers.host.trim()
-      : fallbackHost,
+    options?.preserveForwardedHost && incomingForwardedHost.length > 0
+      ? incomingForwardedHost
+      : typeof req.headers.host === "string" && req.headers.host.trim().length > 0
+        ? req.headers.host.trim()
+        : fallbackHost,
   );
+  const effectiveProto = resolveEffectiveForwardedProto(req, serverProtocol);
 
   const lines: string[] = [`${method} ${url} HTTP/${httpVersion}`];
   let priorForwardedFor = "";
@@ -538,17 +642,22 @@ function buildRawUpgradeRequest(req: IncomingMessage, fallbackHost: string): str
       priorForwardedFor = priorForwardedFor ? `${priorForwardedFor}, ${rawVal}` : rawVal;
       continue;
     }
-    if (lower === "x-forwarded-host" || lower === "x-forwarded-proto") {
+    if (
+      lower === "x-forwarded-host" ||
+      lower === "x-forwarded-proto" ||
+      lower === WTLANE_HOP_HEADER
+    ) {
       continue;
     }
     lines.push(`${rawName}: ${rawVal}`);
   }
 
   lines.push(`X-Forwarded-Host: ${originalHost}`);
-  lines.push("X-Forwarded-Proto: http");
+  lines.push(`X-Forwarded-Proto: ${effectiveProto}`);
   lines.push(
     `X-Forwarded-For: ${priorForwardedFor ? `${priorForwardedFor}, ${clientIp}` : clientIp}`,
   );
+  lines.push("X-Wtlane-Hop: 1");
   lines.push("", "");
   return lines.join("\r\n");
 }
@@ -583,6 +692,7 @@ export interface BuiltinProxyServerOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly enableControlTower?: boolean;
   readonly controlTowerHandler?: EmbeddedControlTowerHandler;
+  readonly tls?: { readonly cert: Buffer | string; readonly key: Buffer | string } | null;
 }
 
 export class BuiltinProxyServer {
@@ -594,9 +704,10 @@ export class BuiltinProxyServer {
   private readonly env: NodeJS.ProcessEnv;
   private readonly startedAtMs: number;
   private readonly enableControlTower: boolean;
+  private readonly protocol: ProxyProtocol;
   private controlTowerHandler: EmbeddedControlTowerHandler | null;
   private controlTowerHandlerInit: Promise<EmbeddedControlTowerHandler | null> | null = null;
-  private readonly server: http.Server;
+  private readonly server: http.Server | https.Server;
   private routesByHost = new Map<string, ProxyMemoryRoute[]>();
   private readonly activeUpgradeSockets = new Set<net.Socket>();
   private actualPort: number;
@@ -611,17 +722,26 @@ export class BuiltinProxyServer {
     const parsedStartedAt = options.startedAt ? Date.parse(options.startedAt) : Number.NaN;
     this.startedAtMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : Date.now();
     this.enableControlTower = options.enableControlTower !== false;
+    this.protocol = options.tls ? "https" : "http";
     this.controlTowerHandler = options.controlTowerHandler ?? null;
     this.telemetry =
       options.telemetry ??
       new ProxyTelemetryStore(options.startedAt ? { startedAt: options.startedAt } : {});
 
-    this.server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
-    });
+    this.server = options.tls
+      ? https.createServer({ cert: options.tls.cert, key: options.tls.key }, (req, res) => {
+          void this.handleHttpRequest(req, res);
+        })
+      : http.createServer((req, res) => {
+          void this.handleHttpRequest(req, res);
+        });
     this.server.on("upgrade", (req, socket, head) => {
       void this.handleUpgrade(req, socket as net.Socket, head);
     });
+  }
+
+  get serverProtocol(): ProxyProtocol {
+    return this.protocol;
   }
 
   getControlTowerHandler(): EmbeddedControlTowerHandler | null {
@@ -754,21 +874,50 @@ export class BuiltinProxyServer {
     });
   }
 
-  private lookupRoute(req: IncomingMessage): { hostname: string; route: ProxyMemoryRoute | null } {
-    const hostname = normalizeHostHeader(req.headers.host);
+  private matchHostCandidate(
+    hostname: string,
+    requestUrl: string | undefined,
+  ): ProxyMemoryRoute | null {
     if (!hostname || hostname === RESERVED_CONTROL_TOWER_HOSTNAME) {
-      return { hostname, route: null };
+      return null;
     }
     const candidates = this.routesByHost.get(hostname);
     if (!candidates || candidates.length === 0) {
-      return { hostname, route: null };
+      return null;
     }
     for (const candidate of candidates) {
-      if (matchPathPrefix(req.url, candidate.path)) {
-        return { hostname, route: candidate };
+      if (matchPathPrefix(requestUrl, candidate.path)) {
+        return candidate;
       }
     }
-    return { hostname, route: null };
+    return null;
+  }
+
+  private lookupRoute(req: IncomingMessage): {
+    hostname: string;
+    route: ProxyMemoryRoute | null;
+    matchedViaForwardedHost: boolean;
+  } {
+    const hostname = normalizeHostHeader(req.headers.host);
+    const direct = this.matchHostCandidate(hostname, req.url);
+    if (direct) {
+      return { hostname, route: direct, matchedViaForwardedHost: false };
+    }
+
+    // Trusted loopback chain fallback (e.g. portless rewriting Host to 127.0.0.1:<relayPort>)
+    if (isTrustedLoopbackAddress(req.socket?.remoteAddress)) {
+      const forwardedHost = normalizeHostHeader(
+        readFirstHeaderValue(req.headers["x-forwarded-host"]),
+      );
+      if (forwardedHost && forwardedHost !== hostname) {
+        const viaForwarded = this.matchHostCandidate(forwardedHost, req.url);
+        if (viaForwarded) {
+          return { hostname: forwardedHost, route: viaForwarded, matchedViaForwardedHost: true };
+        }
+      }
+    }
+
+    return { hostname, route: null, matchedViaForwardedHost: false };
   }
 
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -804,16 +953,28 @@ export class BuiltinProxyServer {
       }
     }
 
-    const startedAt = performance.now();
     const rawHost =
       typeof req.headers.host === "string" ? sanitizeHeaderValue(req.headers.host) : "";
-    const { hostname, route } = this.lookupRoute(req);
+
+    // Chain-mode loop circuit breaker: reject any request already carrying X-Wtlane-Hop >= 1.
+    if (detectLoopHop(req.headers)) {
+      const diag = render508Response({
+        requestedHost: rawHost || normalizedHost,
+        accept: req.headers.accept,
+      });
+      writeDiagnosticResponse(res, diag);
+      return;
+    }
+
+    const startedAt = performance.now();
+    const { hostname, route, matchedViaForwardedHost } = this.lookupRoute(req);
 
     if (!route) {
       const diag = render404Response({
         requestedHost: rawHost || hostname,
         routes: this.getRoutesSnapshot(),
         proxyPort: this.actualPort,
+        proxyProtocol: this.protocol,
         accept: req.headers.accept,
       });
       writeDiagnosticResponse(res, diag);
@@ -880,7 +1041,9 @@ export class BuiltinProxyServer {
       return;
     }
 
-    const forwardedHeaders = buildForwardedHeaders(req, hostname);
+    const forwardedHeaders = buildForwardedHeaders(req, hostname, this.protocol, {
+      preserveForwardedHost: matchedViaForwardedHost,
+    });
     // Note: in Node 22, passing `agent: undefined` with `createConnection` bypasses
     // `http.globalAgent` (`proxyReq.agent === undefined`) and uses `upstreamSocket`
     // directly without pooling; passing `agent: false` alongside `createConnection`
@@ -995,8 +1158,22 @@ export class BuiltinProxyServer {
       return;
     }
 
+    if (detectLoopHop(req.headers)) {
+      if (!clientSocket.destroyed) {
+        clientSocket.write(
+          "HTTP/1.1 508 Loop Detected\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Connection: close\r\n" +
+            "\r\n" +
+            "Proxy loop detected\n",
+        );
+        clientSocket.destroy();
+      }
+      return;
+    }
+
     const startedAt = performance.now();
-    const { hostname, route } = this.lookupRoute(req);
+    const { hostname, route, matchedViaForwardedHost } = this.lookupRoute(req);
     if (!route) {
       if (!clientSocket.destroyed) {
         clientSocket.write(
@@ -1093,7 +1270,9 @@ export class BuiltinProxyServer {
       clientSocket.destroy();
     });
 
-    const rawUpgrade = buildRawUpgradeRequest(req, hostname);
+    const rawUpgrade = buildRawUpgradeRequest(req, hostname, this.protocol, {
+      preserveForwardedHost: matchedViaForwardedHost,
+    });
     upstreamSocket.write(rawUpgrade);
     if (head && head.length > 0) {
       upstreamSocket.write(head);

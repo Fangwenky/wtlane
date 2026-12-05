@@ -374,7 +374,8 @@ export async function collectControlTowerSnapshot(
   const rawTelemetry =
     options.telemetrySnapshot !== undefined
       ? options.telemetrySnapshot
-      : proxyStatus.backend === "builtin" && proxyStatus.running
+      : (proxyStatus.backend === "builtin" || proxyStatus.backend === "portless") &&
+          proxyStatus.running
         ? await proxyManager.builtin.getTelemetry(proxyCtx)
         : null;
 

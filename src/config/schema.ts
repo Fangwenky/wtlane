@@ -12,7 +12,9 @@ import {
   ENV_VAR_NAME_PATTERN,
   PG_ON_TEMPLATE_BUSY_MODES,
   PG_URL_SCHEMA_STYLES,
+  PORTLESS_TELEMETRY_MODES,
   PROXY_MODES,
+  PROXY_TLS_MODES,
   WTLANE_CONFIG_VERSION,
   WTLANE_DB_PREFIX,
 } from "./constants.js";
@@ -228,8 +230,30 @@ export const proxyConfigSchema = z
     mode: z.enum(PROXY_MODES).default(DEFAULT_PROXY_MODE),
     port: portSchema.default(DEFAULT_PROXY_PORT),
     domain: z.string().trim().min(1).default(DEFAULT_PROXY_DOMAIN),
+    portless_telemetry: z.enum(PORTLESS_TELEMETRY_MODES).optional(),
+    tls: z.enum(PROXY_TLS_MODES).optional(),
+    tls_cert: z.string().trim().min(1).optional(),
+    tls_key: z.string().trim().min(1).optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((proxy, ctx) => {
+    if (proxy.tls === "custom") {
+      if (!proxy.tls_cert) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tls_cert"],
+          message: 'tls_cert is required when [proxy].tls is set to "custom"',
+        });
+      }
+      if (!proxy.tls_key) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["tls_key"],
+          message: 'tls_key is required when [proxy].tls is set to "custom"',
+        });
+      }
+    }
+  });
 
 export const routeConfigSchema = z
   .object({

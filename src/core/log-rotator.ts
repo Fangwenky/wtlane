@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
-import { createRedactingLineSplitter, redactText, redactTextLine } from "../utils/redact.js";
+import { createRedactingLineSplitter, redactText } from "../utils/redact.js";
 import { XdgPathSecurityError } from "../utils/xdg.js";
 
 /** Default per-file size limit: 2 MB (two files max = 4 MB total per process). */
@@ -264,9 +264,9 @@ export interface FollowRotatingLogHandle {
   isClosed(): boolean;
 }
 
-async function readSliceUtf8(filePath: string, start: number, end: number): Promise<string> {
+async function readSliceBuffer(filePath: string, start: number, end: number): Promise<Buffer> {
   if (end <= start) {
-    return "";
+    return Buffer.alloc(0);
   }
   const length = end - start;
   const handle = await open(filePath, "r");
@@ -285,7 +285,7 @@ async function readSliceUtf8(filePath: string, start: number, end: number): Prom
       }
       totalRead += bytesRead;
     }
-    return buf.subarray(0, totalRead).toString("utf8");
+    return buf.subarray(0, totalRead);
   } finally {
     await handle.close().catch(() => {});
   }
@@ -313,23 +313,27 @@ export async function followRotatingLog(
   let timer: ReturnType<typeof setInterval> | null = null;
   let currentIno: number | null = null;
   let currentOffset = 0;
-  let partialLine = "";
 
-  const emitTextDelta = (delta: string): void => {
+  const createLineSplitter = () =>
+    createRedactingLineSplitter((lineWithNewline) => {
+      if (closed) {
+        return;
+      }
+      const stripped = lineWithNewline.endsWith("\r\n")
+        ? lineWithNewline.slice(0, -2)
+        : lineWithNewline.endsWith("\n")
+          ? lineWithNewline.slice(0, -1)
+          : lineWithNewline;
+      options.onLine(stripped);
+    });
+
+  let lineSplitter = createLineSplitter();
+
+  const emitBufferDelta = (delta: Buffer): void => {
     if (closed || delta.length === 0) {
       return;
     }
-    partialLine += delta;
-    let nlIdx = partialLine.indexOf("\n");
-    while (nlIdx !== -1) {
-      const hasCr = nlIdx > 0 && partialLine.charCodeAt(nlIdx - 1) === 0x0d;
-      const rawLine = hasCr ? partialLine.slice(0, nlIdx - 1) : partialLine.slice(0, nlIdx);
-      partialLine = partialLine.slice(nlIdx + 1);
-      if (!closed) {
-        options.onLine(redactTextLine(rawLine));
-      }
-      nlIdx = partialLine.indexOf("\n");
-    }
+    lineSplitter.push(delta);
   };
 
   const cleanup = (): void => {
@@ -422,9 +426,9 @@ export async function followRotatingLog(
         currentIno = activeStat.ino;
         currentOffset = 0;
         if (activeStat.size > 0) {
-          const delta = await readSliceUtf8(resolved, 0, activeStat.size);
+          const delta = await readSliceBuffer(resolved, 0, activeStat.size);
           currentOffset = activeStat.size;
-          emitTextDelta(delta);
+          emitBufferDelta(delta);
         }
         return;
       }
@@ -439,34 +443,33 @@ export async function followRotatingLog(
             rotStat.ino === currentIno &&
             rotStat.size > currentOffset
           ) {
-            const remainder = await readSliceUtf8(rotatedPath, currentOffset, rotStat.size);
-            emitTextDelta(remainder);
+            const remainder = await readSliceBuffer(rotatedPath, currentOffset, rotStat.size);
+            emitBufferDelta(remainder);
           }
         } catch {
           // Rotated file may not exist or may already have been replaced.
         }
 
         // Flush any partial line carried over from the old file before reading the new inode.
-        if (partialLine.length > 0 && !closed) {
-          const flushed = partialLine;
-          partialLine = "";
-          options.onLine(redactTextLine(flushed));
+        if (!closed) {
+          lineSplitter.flush();
+          lineSplitter = createLineSplitter();
         }
 
         currentIno = activeStat.ino;
         currentOffset = 0;
         if (activeStat.size > 0) {
-          const delta = await readSliceUtf8(resolved, 0, activeStat.size);
+          const delta = await readSliceBuffer(resolved, 0, activeStat.size);
           currentOffset = activeStat.size;
-          emitTextDelta(delta);
+          emitBufferDelta(delta);
         }
         return;
       }
 
       if (activeStat.size > currentOffset) {
-        const delta = await readSliceUtf8(resolved, currentOffset, activeStat.size);
+        const delta = await readSliceBuffer(resolved, currentOffset, activeStat.size);
         currentOffset = activeStat.size;
-        emitTextDelta(delta);
+        emitBufferDelta(delta);
       }
     } catch (error) {
       if (!closed) {

@@ -16,6 +16,7 @@ import {
 } from "./env-renderer.js";
 import { ConfigValidationError, extractZodIssues, formatZodError } from "./errors.js";
 import { type GlobalConfig, getDefaultGlobalConfig } from "./global-schema.js";
+import { detectMonorepo, type MonorepoDetectionResult } from "./monorepo.js";
 import { type WtlaneConfig, wtlaneConfigSchema } from "./schema.js";
 
 const COMPOSE_CANDIDATES = [
@@ -95,6 +96,8 @@ export interface ProjectDetectionResult {
   readonly knownEnvKeys: ReadonlySet<string>;
   /** Sanitized state driver signals (env var NAMES & relative file paths only; never credentials). */
   readonly detectedState: DetectedStateSignals;
+  readonly monorepo?: MonorepoDetectionResult;
+  readonly warnings?: readonly string[];
 }
 
 export interface RenderInitTomlOptions {
@@ -579,16 +582,28 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
 
   const resolvedProjectName = projectName ?? sanitizeProjectIdentifier(path.basename(rootDir));
 
+  // 5. Two-stage monorepo & Go/Rust multi-language detection
+  const monorepo = await detectMonorepo(rootDir);
+
   // Only add `api = 1` when explicit dual-service / API backend signals exist.
   const hasExplicitApiEnvSignal = knownEnvKeys.has("API_PORT") || knownEnvKeys.has("BACKEND_PORT");
   const hasWebFrontendSignal =
     hasPackageJson || knownEnvKeys.has("WEB_PORT") || knownEnvKeys.has("VITE_PORT");
+  const hasNativeBackendSignal =
+    monorepo.goFrameworks.length > 0 || monorepo.rustFrameworks.length > 0;
   const hasApiService =
-    hasExplicitApiEnvSignal || hasJsApiSignal || (hasPyBackendSignal && hasWebFrontendSignal);
+    hasExplicitApiEnvSignal ||
+    hasJsApiSignal ||
+    ((hasPyBackendSignal || hasNativeBackendSignal) && hasWebFrontendSignal);
 
-  const detectedServices: string[] = ["web"];
-  if (hasApiService) {
-    detectedServices.push("api");
+  let detectedServices: string[];
+  if (monorepo.isMonorepo && monorepo.services.length > 0) {
+    detectedServices = monorepo.services.map((s) => s.name);
+  } else {
+    detectedServices = ["web"];
+    if (hasApiService) {
+      detectedServices.push("api");
+    }
   }
 
   return {
@@ -601,9 +616,14 @@ export async function detectProject(rootDir: string): Promise<ProjectDetectionRe
     hasEnvLocal,
     composeFile,
     detectedServices,
-    hasApiService,
+    hasApiService:
+      monorepo.isMonorepo && monorepo.services.length > 0
+        ? detectedServices.includes("api")
+        : hasApiService,
     knownEnvKeys,
     detectedState,
+    monorepo,
+    warnings: monorepo.warnings,
   };
 }
 
@@ -615,24 +635,26 @@ export function buildDetectedEnvVars(
   options: {
     readonly includeManualComposeProjectName: boolean;
     readonly includeApiService?: boolean;
+    readonly primaryServiceName?: string;
   },
 ): Record<string, string> {
   const vars: Record<string, string> = {};
   const { knownEnvKeys, composeFile, projectName } = detection;
   const includeApiService = options.includeApiService ?? detection.hasApiService;
+  const primarySvc = options.primaryServiceName ?? "web";
 
   const hasWebPort = knownEnvKeys.has("WEB_PORT");
   const hasVitePort = knownEnvKeys.has("VITE_PORT");
   const hasPort = knownEnvKeys.has("PORT");
 
   if (hasWebPort) {
-    vars.WEB_PORT = "{{ports.web}}";
+    vars.WEB_PORT = `{{ports.${primarySvc}}}`;
   }
   if (hasVitePort) {
-    vars.VITE_PORT = "{{ports.web}}";
+    vars.VITE_PORT = `{{ports.${primarySvc}}}`;
   }
   if (hasPort || (!hasWebPort && !hasVitePort)) {
-    vars.PORT = "{{ports.web}}";
+    vars.PORT = `{{ports.${primarySvc}}}`;
   }
 
   if (includeApiService) {
@@ -646,10 +668,10 @@ export function buildDetectedEnvVars(
     }
   }
 
-  vars.APP_URL = "{{routes.web.url}}";
+  vars.APP_URL = `{{routes.${primarySvc}.url}}`;
 
   // Only override well-known frontend API / CORS variables if already present in `.env` or `.env.example`.
-  const apiUrlTemplate = includeApiService ? "{{routes.api.url}}" : "{{routes.web.url}}";
+  const apiUrlTemplate = includeApiService ? "{{routes.api.url}}" : `{{routes.${primarySvc}.url}}`;
   if (knownEnvKeys.has("NEXT_PUBLIC_API_URL")) {
     vars.NEXT_PUBLIC_API_URL = apiUrlTemplate;
   }
@@ -657,7 +679,7 @@ export function buildDetectedEnvVars(
     vars.VITE_API_URL = apiUrlTemplate;
   }
   if (knownEnvKeys.has("CORS_ORIGINS")) {
-    vars.CORS_ORIGINS = "{{routes.web.url}}";
+    vars.CORS_ORIGINS = `{{routes.${primarySvc}.url}}`;
   }
 
   if (composeFile && options.includeManualComposeProjectName) {
@@ -681,30 +703,48 @@ export async function buildZeroConfig(
 ): Promise<{ readonly config: WtlaneConfig; readonly detection: ProjectDetectionResult }> {
   const detection = await detectProject(primaryWorktreePath);
   const autoCompose = Boolean(detection.composeFile && globalConfig.zero_config.auto_compose);
-  const includeApiService = detection.hasApiService && globalConfig.ports.slot_size >= 2;
+  const monorepoServices =
+    detection.monorepo?.isMonorepo && detection.monorepo.services.length > 0
+      ? detection.monorepo.services.slice(0, globalConfig.ports.slot_size)
+      : null;
 
-  const services: Record<string, number> = { web: 0 };
-  if (includeApiService) {
-    services.api = 1;
+  const services: Record<string, number> = {};
+  const routes: Record<string, { subdomain: string; port_ref: string }> = {};
+  let primaryServiceName = "web";
+  let includeApiService = detection.hasApiService && globalConfig.ports.slot_size >= 2;
+
+  if (monorepoServices && monorepoServices.length > 0) {
+    const primarySvc = monorepoServices.find((s) => s.isPrimaryWeb) ?? monorepoServices[0];
+    primaryServiceName = primarySvc?.name ?? "web";
+    includeApiService = monorepoServices.some((s) => s.name === "api");
+    monorepoServices.forEach((svc, idx) => {
+      services[svc.name] = idx;
+      routes[svc.name] = {
+        subdomain:
+          svc.name === primaryServiceName ? "{{worktree.slug}}" : `${svc.name}-{{worktree.slug}}`,
+        port_ref: svc.name,
+      };
+    });
+  } else {
+    services.web = 0;
+    routes.web = {
+      subdomain: "{{worktree.slug}}",
+      port_ref: "web",
+    };
+    if (includeApiService) {
+      services.api = 1;
+      routes.api = {
+        subdomain: "api-{{worktree.slug}}",
+        port_ref: "api",
+      };
+    }
   }
 
   const vars = buildDetectedEnvVars(detection, {
     includeManualComposeProjectName: !autoCompose,
     includeApiService,
+    primaryServiceName,
   });
-
-  const routes: Record<string, { subdomain: string; port_ref: string }> = {
-    web: {
-      subdomain: "{{worktree.slug}}",
-      port_ref: "web",
-    },
-  };
-  if (includeApiService) {
-    routes.api = {
-      subdomain: "api-{{worktree.slug}}",
-      port_ref: "api",
-    };
-  }
 
   const state: Record<string, unknown> = {};
   if (autoCompose && detection.composeFile) {
@@ -769,12 +809,23 @@ export function renderInitConfigToml(
     : options.globalConfig
       ? options.globalConfig.ports.slot_size
       : 10;
-  const includeApiService = detection.hasApiService && slotSize >= 2;
+  const monorepoServices =
+    detection.monorepo?.isMonorepo && detection.monorepo.services.length > 0
+      ? detection.monorepo.services.slice(0, slotSize)
+      : null;
+
+  const primaryServiceName = monorepoServices
+    ? (monorepoServices.find((s) => s.isPrimaryWeb)?.name ?? monorepoServices[0]?.name ?? "web")
+    : "web";
+  const includeApiService = monorepoServices
+    ? monorepoServices.some((s) => s.name === "api")
+    : detection.hasApiService && slotSize >= 2;
 
   const includeManualComposeProjectName = !(autoIsolate && Boolean(detection.composeFile));
   const vars = buildDetectedEnvVars(detection, {
     includeManualComposeProjectName,
     includeApiService,
+    primaryServiceName,
   });
 
   const proxyMode = isGlobal ? globalConfig.proxy.mode : "auto";
@@ -797,11 +848,17 @@ export function renderInitConfigToml(
     `slot_size = ${slotSize}`,
     "",
     "[ports.services]",
-    "web = 0",
   ];
 
-  if (includeApiService) {
-    lines.push("api = 1");
+  if (monorepoServices && monorepoServices.length > 0) {
+    monorepoServices.forEach((svc, idx) => {
+      lines.push(`${svc.name} = ${idx}`);
+    });
+  } else {
+    lines.push("web = 0");
+    if (includeApiService) {
+      lines.push("api = 1");
+    }
   }
 
   lines.push(
@@ -915,14 +972,24 @@ export function renderInitConfigToml(
     `mode = ${tomlString(proxyMode)}`,
     `port = ${proxyPort}`,
     ...(proxyDomain !== "localhost" ? [`domain = ${tomlString(proxyDomain)}`] : []),
-    "",
-    "[routes.web]",
-    'subdomain = "{{worktree.slug}}"',
-    'port_ref = "web"',
   );
 
-  if (includeApiService) {
-    lines.push("", "[routes.api]", 'subdomain = "api-{{worktree.slug}}"', 'port_ref = "api"');
+  if (monorepoServices && monorepoServices.length > 0) {
+    for (const svc of monorepoServices) {
+      const sub =
+        svc.name === primaryServiceName ? "{{worktree.slug}}" : `${svc.name}-{{worktree.slug}}`;
+      lines.push(
+        "",
+        `[routes.${svc.name}]`,
+        `subdomain = ${tomlString(sub)}`,
+        `port_ref = ${tomlString(svc.name)}`,
+      );
+    }
+  } else {
+    lines.push("", "[routes.web]", 'subdomain = "{{worktree.slug}}"', 'port_ref = "web"');
+    if (includeApiService) {
+      lines.push("", "[routes.api]", 'subdomain = "api-{{worktree.slug}}"', 'port_ref = "api"');
+    }
   }
 
   return `${lines.join("\n")}\n`;

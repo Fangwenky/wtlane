@@ -19,6 +19,7 @@ import {
   resolvePathInsideAllowedRoots,
   resolvePathInsideRoot,
 } from "../config/env-renderer.js";
+import { detectMonorepo } from "../config/monorepo.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type {
   DockerComposeStateConfig,
@@ -841,7 +842,12 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
   } else if (pkgRead.status === "ok") {
     try {
       const parsed = JSON.parse(pkgRead.content) as { scripts?: unknown };
-      if (parsed && typeof parsed.scripts === "object" && parsed.scripts !== null) {
+      if (
+        parsed &&
+        typeof parsed.scripts === "object" &&
+        parsed.scripts !== null &&
+        !Array.isArray(parsed.scripts)
+      ) {
         for (const [scriptName, scriptCmd] of Object.entries(
           parsed.scripts as Record<string, unknown>,
         )) {
@@ -864,6 +870,69 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
         severity: "warn",
         message: "Could not parse package.json while scanning for hardcoded ports.",
       });
+    }
+  }
+
+  // 1b. Monorepo runnable sub-package `package.json` scripts
+  const monorepo = await detectMonorepo(worktree.path);
+  if (monorepo.capped) {
+    checks.push({
+      id: "scripts.monorepo.capped",
+      category: "scripts",
+      severity: "warn",
+      message: sanitizeDiagnosticText(
+        monorepo.warnings[0] ??
+          `Detected ${monorepo.totalRunnableCount} runnable monorepo services; static script scan was capped at ${monorepo.services.length}.`,
+      ),
+      fix_hint:
+        "Configure additional services explicitly in wtlane.toml if you want wtlane doctor to scan beyond the 6 auto-detected services.",
+    });
+  }
+  for (const svc of monorepo.services) {
+    if (!svc.packageJsonRelPath || svc.packageJsonRelPath === "package.json") {
+      continue;
+    }
+    const subPkgRead = await readSafeOptionalTextFile(worktree.path, svc.packageJsonRelPath);
+    if (subPkgRead.status === "security_error") {
+      const svcKey = svc.packageJsonRelPath.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      checks.push({
+        id: `scripts.monorepo.security.${svcKey}`,
+        category: "scripts",
+        severity: "warn",
+        message: sanitizeDiagnosticText(
+          `Skipped scanning ${svc.packageJsonRelPath}: ${subPkgRead.message}`,
+        ),
+      });
+      continue;
+    }
+    if (subPkgRead.status !== "ok") {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(subPkgRead.content) as { scripts?: unknown };
+      if (
+        parsed &&
+        typeof parsed.scripts === "object" &&
+        parsed.scripts !== null &&
+        !Array.isArray(parsed.scripts)
+      ) {
+        for (const [scriptName, scriptCmd] of Object.entries(
+          parsed.scripts as Record<string, unknown>,
+        )) {
+          if (typeof scriptCmd !== "string") {
+            continue;
+          }
+          const matches = findHardcodedPortsInCommand(
+            scriptCmd,
+            `${svc.packageJsonRelPath} scripts.${scriptName}`,
+          );
+          for (const match of matches) {
+            findings.push({ file: svc.packageJsonRelPath, match });
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed sub-package package.json.
     }
   }
 
@@ -956,11 +1025,13 @@ async function runScriptsChecks(worktree: WorktreeInfo): Promise<DoctorCheck[]> 
         continue;
       }
       const fileKey = item.file.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const safeSnippet = sanitizeDiagnosticText(item.match.snippet);
+      const safeLocation = sanitizeDiagnosticText(item.match.location);
       checks.push({
         id: `scripts.hardcoded_port.${fileKey}.${i}`,
         category: "scripts",
         severity: "warn",
-        message: `Hardcoded port "${item.match.snippet}" detected in ${item.match.location}, which may collide across parallel worktrees.`,
+        message: `Hardcoded port "${safeSnippet}" detected in ${safeLocation}, which may collide across parallel worktrees.`,
         fix_hint: `Read the port dynamically from $PORT (e.g. \${PORT:-${item.match.port}}) or launch via "wtlane exec -- <command>".`,
       });
     }

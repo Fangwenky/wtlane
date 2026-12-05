@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { chmod, readFile, unlink } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { ProxyTlsMode } from "../config/constants.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { ensureStateDir, resolveProxyPidPath, resolveProxySockPath } from "../utils/xdg.js";
 import { BuiltinProxyServer } from "./server.js";
-import { assertValidUnixSocketPath } from "./types.js";
+import { type LoadedTlsCredentials, resolveProxyTlsCredentials } from "./tls.js";
+import { assertValidUnixSocketPath, type ProxyProtocol } from "./types.js";
+
+export type ProxyDaemonRole = "proxy" | "chain-relay";
 
 export interface ProxyPidMetadata {
   readonly pid: number;
@@ -12,6 +16,9 @@ export interface ProxyPidMetadata {
   readonly token: string;
   readonly startedAt: string;
   readonly sockPath: string;
+  readonly protocol?: ProxyProtocol;
+  readonly tlsMode?: ProxyTlsMode;
+  readonly role?: ProxyDaemonRole;
 }
 
 export interface ProxyDaemonOptions {
@@ -21,11 +28,16 @@ export interface ProxyDaemonOptions {
   readonly drainTimeoutMs?: number;
   readonly registerSignalHandlers?: boolean;
   readonly onExit?: (code: number) => void;
+  readonly tls?: LoadedTlsCredentials | null;
+  readonly tlsMode?: ProxyTlsMode;
+  readonly enableControlTower?: boolean;
+  readonly role?: ProxyDaemonRole;
 }
 
 export interface RunningProxyDaemon {
   readonly pid: number;
   readonly port: number;
+  readonly protocol: ProxyProtocol;
   readonly token: string;
   readonly startedAt: string;
   readonly sockPath: string;
@@ -61,12 +73,24 @@ export function parseProxyPidMetadata(raw: string): ProxyPidMetadata | null {
     ) {
       return null;
     }
+    const protocol: ProxyProtocol | undefined =
+      obj.protocol === "https" || obj.protocol === "http" ? obj.protocol : undefined;
+    const tlsMode: ProxyTlsMode | undefined =
+      obj.tlsMode === "off" || obj.tlsMode === "mkcert" || obj.tlsMode === "custom"
+        ? obj.tlsMode
+        : undefined;
+    const role: ProxyDaemonRole | undefined =
+      obj.role === "proxy" || obj.role === "chain-relay" ? obj.role : undefined;
+
     return {
       pid: obj.pid,
       port: obj.port,
       token: obj.token,
       startedAt: obj.startedAt,
       sockPath: obj.sockPath,
+      ...(protocol ? { protocol } : {}),
+      ...(tlsMode ? { tlsMode } : {}),
+      ...(role ? { role } : {}),
     };
   } catch {
     return null;
@@ -132,6 +156,8 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     port: options.port,
     log,
     startedAt,
+    enableControlTower: options.enableControlTower,
+    tls: options.tls ? { cert: options.tls.cert, key: options.tls.key } : null,
   });
 
   await dataServer.reloadFromRegistry().catch((error) => {
@@ -141,6 +167,9 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   });
 
   const actualPort = await dataServer.listen();
+  const protocol: ProxyProtocol = dataServer.serverProtocol;
+  const tlsMode: ProxyTlsMode = options.tlsMode ?? (options.tls ? options.tls.mode : "off");
+  const role: ProxyDaemonRole = options.role ?? "proxy";
 
   let shutdownPromise: Promise<void> | null = null;
   let ready = false;
@@ -160,6 +189,9 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
         ok: true,
         pid: process.pid,
         port: actualPort,
+        protocol,
+        tlsMode,
+        role,
         token,
         startedAt,
         uptimeMs: Date.now() - startedAtMs,
@@ -246,6 +278,9 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     const pidMeta: ProxyPidMetadata = {
       pid: process.pid,
       port: actualPort,
+      protocol,
+      tlsMode,
+      role,
       token,
       startedAt,
       sockPath,
@@ -277,7 +312,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   }
 
   log(
-    `Built-in proxy started on http://127.0.0.1:${actualPort} (control UDS: ${sockPath}, routes: ${dataServer.getActiveRouteCount()})`,
+    `Built-in proxy started on ${protocol}://127.0.0.1:${actualPort} (role: ${role}, control UDS: ${sockPath}, routes: ${dataServer.getActiveRouteCount()})`,
   );
 
   const closeControlServer = (): Promise<void> =>
@@ -337,6 +372,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   return {
     pid: process.pid,
     port: actualPort,
+    protocol,
     token,
     startedAt,
     sockPath,
@@ -375,6 +411,11 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
   let stateDir = "";
   let portStr = "";
   let token: string | undefined;
+  let tlsMode: ProxyTlsMode = "off";
+  let tlsCert: string | undefined;
+  let tlsKey: string | undefined;
+  let role: ProxyDaemonRole = "proxy";
+  let enableControlTower = true;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -387,6 +428,26 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
     } else if (arg === "--token" && argv[i + 1]) {
       token = argv[i + 1];
       i += 1;
+    } else if (arg === "--tls" && argv[i + 1]) {
+      const candidate = argv[i + 1];
+      if (candidate === "off" || candidate === "mkcert" || candidate === "custom") {
+        tlsMode = candidate;
+      }
+      i += 1;
+    } else if (arg === "--tls-cert" && argv[i + 1]) {
+      tlsCert = argv[i + 1];
+      i += 1;
+    } else if (arg === "--tls-key" && argv[i + 1]) {
+      tlsKey = argv[i + 1];
+      i += 1;
+    } else if (arg === "--role" && argv[i + 1]) {
+      const candidate = argv[i + 1];
+      if (candidate === "proxy" || candidate === "chain-relay") {
+        role = candidate;
+      }
+      i += 1;
+    } else if (arg === "--no-control-tower") {
+      enableControlTower = false;
     }
   }
 
@@ -395,16 +456,28 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
     process.exit(1);
   }
   const port = Number.parseInt(portStr, 10);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
     process.stderr.write(`wtlane proxy daemon: invalid --port value ${JSON.stringify(portStr)}\n`);
     process.exit(1);
   }
 
   try {
+    const tlsCredentials =
+      tlsMode !== "off"
+        ? await resolveProxyTlsCredentials(
+            { tls: tlsMode, tls_cert: tlsCert, tls_key: tlsKey },
+            { stateDir, env: process.env },
+          )
+        : null;
+
     await startProxyDaemon({
       stateDir,
       port,
       token,
+      tls: tlsCredentials,
+      tlsMode,
+      role,
+      enableControlTower,
       registerSignalHandlers: true,
       onExit: (code) => {
         process.exit(code);

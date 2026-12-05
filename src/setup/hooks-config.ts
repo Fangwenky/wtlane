@@ -1,3 +1,6 @@
+import path from "node:path";
+import { CliError } from "../cli/output.js";
+import { resolvePathInsideRootOrFuture } from "../config/env-renderer.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import type { StatePathOptions } from "../utils/xdg.js";
 import { createConfigBackup } from "./backup.js";
@@ -5,7 +8,13 @@ import { isPlainObject, type JsonRecord, readJsonObjectFile } from "./json-merge
 
 export const CLAUDE_SESSION_START_CMD = "wtlane hook claude-session-start" as const;
 export const CLAUDE_PRE_TOOL_CMD = "wtlane hook claude-pre-tool" as const;
+export const CLAUDE_WORKTREE_CREATE_CMD = "wtlane hook claude-worktree-create" as const;
+export const CLAUDE_WORKTREE_REMOVE_CMD = "wtlane hook claude-worktree-remove" as const;
 export const CURSOR_BEFORE_SHELL_CMD = "wtlane hook cursor-before-shell" as const;
+export const CODEX_PRE_TOOL_CMD = "wtlane hook codex-pre-tool" as const;
+export const GEMINI_BEFORE_TOOL_CMD = "wtlane hook gemini-before-tool" as const;
+export const ANTIGRAVITY_PRE_TOOL_CMD = "wtlane hook antigravity-pre-tool" as const;
+export const CODEX_HOOKS_TRUST_HINT = "Run /hooks in Codex CLI to trust wtlane" as const;
 
 export const CLAUDE_HOOKS_MANUAL_SNIPPET = JSON.stringify(
   {
@@ -44,6 +53,68 @@ export const CURSOR_HOOKS_MANUAL_SNIPPET = JSON.stringify(
       beforeShellExecution: [
         {
           command: CURSOR_BEFORE_SHELL_CMD,
+        },
+      ],
+    },
+  },
+  null,
+  2,
+);
+
+export const CODEX_HOOKS_MANUAL_SNIPPET = JSON.stringify(
+  {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "Bash",
+          hooks: [
+            {
+              type: "command",
+              command: CODEX_PRE_TOOL_CMD,
+            },
+          ],
+        },
+      ],
+    },
+  },
+  null,
+  2,
+);
+
+export const GEMINI_HOOKS_MANUAL_SNIPPET = JSON.stringify(
+  {
+    hooks: {
+      BeforeTool: [
+        {
+          matcher: "run_shell_command",
+          hooks: [
+            {
+              name: "wtlane",
+              type: "command",
+              command: GEMINI_BEFORE_TOOL_CMD,
+            },
+          ],
+        },
+      ],
+    },
+  },
+  null,
+  2,
+);
+
+export const ANTIGRAVITY_HOOKS_MANUAL_SNIPPET = JSON.stringify(
+  {
+    hooks: {
+      PreToolUse: [
+        {
+          name: "wtlane",
+          matcher: "run_command|Bash",
+          hooks: [
+            {
+              type: "command",
+              command: ANTIGRAVITY_PRE_TOOL_CMD,
+            },
+          ],
         },
       ],
     },
@@ -508,5 +579,412 @@ export async function uninstallCursorHooks(options: {
     backupPath,
     events: ["beforeShellExecution"],
     message: `Removed wtlane beforeShellExecution hook from ${options.filePath}`,
+  };
+}
+
+interface SingleEventHookSpec {
+  readonly label: string;
+  readonly eventName: string;
+  readonly command: string;
+  readonly matcher: string;
+  readonly entryName?: string;
+  readonly innerName?: string;
+  readonly manualSnippet: string;
+  readonly postInstallHint?: string;
+}
+
+async function inspectSingleEventHooksInstalled(
+  filePath: string,
+  eventName: string,
+  command: string,
+): Promise<boolean> {
+  const existing = await readJsonObjectFile(filePath);
+  if (existing.kind !== "ok") {
+    return false;
+  }
+  const hooksObj = existing.data.hooks;
+  if (!isPlainObject(hooksObj)) {
+    return false;
+  }
+  const eventArray = Array.isArray(hooksObj[eventName]) ? hooksObj[eventName] : [];
+  return hasClaudeCommandEntry(eventArray, command);
+}
+
+async function installSingleEventHooks(
+  spec: SingleEventHookSpec,
+  options: {
+    readonly filePath: string;
+    readonly dryRun: boolean;
+    readonly stateOpts: StatePathOptions;
+  },
+): Promise<HooksConfigMutationResult> {
+  const existing = await readJsonObjectFile(options.filePath);
+  if (existing.kind === "invalid") {
+    return {
+      status: "skipped",
+      events: [],
+      message: `Skipped ${spec.label} hooks in ${options.filePath}: ${existing.reason}. Refusing to overwrite.`,
+      manualSnippet: spec.manualSnippet,
+    };
+  }
+
+  const existed = existing.kind === "ok";
+  const fileMode = existing.kind === "ok" ? existing.mode : 0o644;
+  const root: JsonRecord = existing.kind === "ok" ? { ...existing.data } : {};
+
+  const rawHooks = root.hooks;
+  if (rawHooks !== undefined && !isPlainObject(rawHooks)) {
+    return {
+      status: "skipped",
+      events: [],
+      message: `Skipped ${spec.label} hooks in ${options.filePath}: "hooks" is not a JSON object.`,
+      manualSnippet: spec.manualSnippet,
+    };
+  }
+
+  const hooksObj: JsonRecord = rawHooks ? { ...rawHooks } : {};
+  const rawEventEntries = hooksObj[spec.eventName];
+  if (rawEventEntries !== undefined && !Array.isArray(rawEventEntries)) {
+    return {
+      status: "skipped",
+      events: [],
+      message: `Skipped ${spec.label} hooks in ${options.filePath}: "hooks.${spec.eventName}" is not an array.`,
+      manualSnippet: spec.manualSnippet,
+    };
+  }
+
+  const eventEntries = rawEventEntries ? [...rawEventEntries] : [];
+  if (hasClaudeCommandEntry(eventEntries, spec.command)) {
+    return {
+      status: "unchanged",
+      events: [spec.eventName],
+      message: `${spec.label} hooks already configured in ${options.filePath}`,
+    };
+  }
+
+  const hintSuffix = spec.postInstallHint ? ` (${spec.postInstallHint})` : "";
+
+  if (options.dryRun) {
+    return {
+      status: "planned",
+      events: [spec.eventName],
+      message: existed
+        ? `Would back up and register ${spec.eventName} hook in ${options.filePath}${hintSuffix}`
+        : `Would create ${options.filePath} with ${spec.eventName} hook${hintSuffix}`,
+    };
+  }
+
+  let backupPath: string | undefined;
+  if (existed) {
+    backupPath = await createConfigBackup(options.filePath, options.stateOpts);
+  }
+
+  const innerHook: JsonRecord = {
+    ...(spec.innerName ? { name: spec.innerName } : {}),
+    type: "command",
+    command: spec.command,
+  };
+  eventEntries.push({
+    ...(spec.entryName ? { name: spec.entryName } : {}),
+    matcher: spec.matcher,
+    hooks: [innerHook],
+  });
+
+  hooksObj[spec.eventName] = eventEntries;
+  root.hooks = hooksObj;
+
+  await writeFileAtomic(options.filePath, `${JSON.stringify(root, null, 2)}\n`, {
+    mode: fileMode,
+  });
+
+  return {
+    status: "installed",
+    backupPath,
+    events: [spec.eventName],
+    message: `Registered ${spec.label} ${spec.eventName} hook in ${options.filePath}${hintSuffix}`,
+  };
+}
+
+async function uninstallSingleEventHooks(
+  spec: Pick<SingleEventHookSpec, "label" | "eventName" | "command">,
+  options: {
+    readonly filePath: string;
+    readonly dryRun: boolean;
+    readonly stateOpts: StatePathOptions;
+  },
+): Promise<HooksConfigMutationResult> {
+  const existing = await readJsonObjectFile(options.filePath);
+  if (existing.kind === "missing") {
+    return {
+      status: "unchanged",
+      events: [],
+      message: `${options.filePath} does not exist (no ${spec.label} hooks to remove)`,
+    };
+  }
+  if (existing.kind === "invalid") {
+    return {
+      status: "skipped",
+      events: [],
+      message: `Skipped ${spec.label} hooks uninstall in ${options.filePath}: ${existing.reason}`,
+    };
+  }
+
+  const rawHooks = existing.data.hooks;
+  if (!isPlainObject(rawHooks) || !Array.isArray(rawHooks[spec.eventName])) {
+    return {
+      status: "unchanged",
+      events: [],
+      message: `No wtlane ${spec.label} hooks found in ${options.filePath}`,
+    };
+  }
+
+  const res = removeClaudeCommandFromEventArray(
+    rawHooks[spec.eventName] as unknown[],
+    spec.command,
+  );
+  if (!res.removed) {
+    return {
+      status: "unchanged",
+      events: [],
+      message: `No wtlane ${spec.label} hooks found in ${options.filePath}`,
+    };
+  }
+
+  if (options.dryRun) {
+    return {
+      status: "planned",
+      events: [spec.eventName],
+      message: `Would back up and remove wtlane ${spec.eventName} hook from ${options.filePath}`,
+    };
+  }
+
+  const backupPath = await createConfigBackup(options.filePath, options.stateOpts);
+  const hooksObj: JsonRecord = { ...rawHooks };
+  if (res.next.length > 0) {
+    hooksObj[spec.eventName] = res.next;
+  } else {
+    delete hooksObj[spec.eventName];
+  }
+  const root: JsonRecord = { ...existing.data, hooks: hooksObj };
+
+  await writeFileAtomic(options.filePath, `${JSON.stringify(root, null, 2)}\n`, {
+    mode: existing.mode,
+  });
+
+  return {
+    status: "removed",
+    backupPath,
+    events: [spec.eventName],
+    message: `Removed wtlane ${spec.eventName} hook from ${options.filePath}`,
+  };
+}
+
+const CODEX_HOOK_SPEC: SingleEventHookSpec = {
+  label: "Codex CLI",
+  eventName: "PreToolUse",
+  command: CODEX_PRE_TOOL_CMD,
+  matcher: "Bash",
+  manualSnippet: CODEX_HOOKS_MANUAL_SNIPPET,
+  postInstallHint: CODEX_HOOKS_TRUST_HINT,
+};
+
+const GEMINI_HOOK_SPEC: SingleEventHookSpec = {
+  label: "Gemini CLI",
+  eventName: "BeforeTool",
+  command: GEMINI_BEFORE_TOOL_CMD,
+  matcher: "run_shell_command",
+  innerName: "wtlane",
+  manualSnippet: GEMINI_HOOKS_MANUAL_SNIPPET,
+};
+
+const ANTIGRAVITY_HOOK_SPEC: SingleEventHookSpec = {
+  label: "Antigravity",
+  eventName: "PreToolUse",
+  command: ANTIGRAVITY_PRE_TOOL_CMD,
+  matcher: "run_command|Bash",
+  entryName: "wtlane",
+  manualSnippet: ANTIGRAVITY_HOOKS_MANUAL_SNIPPET,
+};
+
+export async function inspectCodexHooksInstalled(hooksPath: string): Promise<boolean> {
+  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", CODEX_PRE_TOOL_CMD);
+}
+
+export async function installCodexHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return installSingleEventHooks(CODEX_HOOK_SPEC, options);
+}
+
+export async function uninstallCodexHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return uninstallSingleEventHooks(CODEX_HOOK_SPEC, options);
+}
+
+export async function inspectGeminiHooksInstalled(settingsPath: string): Promise<boolean> {
+  return inspectSingleEventHooksInstalled(settingsPath, "BeforeTool", GEMINI_BEFORE_TOOL_CMD);
+}
+
+export async function installGeminiHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return installSingleEventHooks(GEMINI_HOOK_SPEC, options);
+}
+
+export async function uninstallGeminiHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return uninstallSingleEventHooks(GEMINI_HOOK_SPEC, options);
+}
+
+export async function inspectAntigravityHooksInstalled(hooksPath: string): Promise<boolean> {
+  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", ANTIGRAVITY_PRE_TOOL_CMD);
+}
+
+export async function installAntigravityHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return installSingleEventHooks(ANTIGRAVITY_HOOK_SPEC, options);
+}
+
+export async function uninstallAntigravityHooks(options: {
+  readonly filePath: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<HooksConfigMutationResult> {
+  return uninstallSingleEventHooks(ANTIGRAVITY_HOOK_SPEC, options);
+}
+
+export interface ClaudeLocalWorktreeHooksOptions {
+  readonly projectRoot: string;
+  readonly dryRun?: boolean;
+}
+
+export interface ClaudeLocalWorktreeHooksResult {
+  readonly status: "created" | "updated" | "unchanged" | "planned";
+  readonly filePath: string;
+  readonly events: readonly ["WorktreeCreate", "WorktreeRemove"];
+  readonly message: string;
+}
+
+/**
+ * Non-destructively creates or merges project-level `.claude/settings.local.json`
+ * with opt-in `WorktreeCreate` and `WorktreeRemove` hooks.
+ * Strictly NEVER writes to global `~/.claude/settings.json` and strictly refuses
+ * to overwrite malformed JSON files.
+ */
+export async function mergeClaudeLocalWorktreeHooks(
+  options: ClaudeLocalWorktreeHooksOptions,
+): Promise<ClaudeLocalWorktreeHooksResult> {
+  const projectRoot = path.resolve(options.projectRoot);
+  let filePath: string;
+  try {
+    filePath = await resolvePathInsideRootOrFuture(
+      projectRoot,
+      path.join(".claude", "settings.local.json"),
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to write Claude local worktree hooks outside project root "${projectRoot}": ${msg}`,
+    );
+  }
+  const dryRun = Boolean(options.dryRun);
+
+  const existing = await readJsonObjectFile(filePath);
+  if (existing.kind === "invalid") {
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to overwrite invalid JSON in ${filePath}: ${existing.reason}`,
+    );
+  }
+
+  const existed = existing.kind === "ok";
+  const fileMode = existing.kind === "ok" ? existing.mode : 0o644;
+  const root: JsonRecord = existing.kind === "ok" ? { ...existing.data } : {};
+
+  const rawHooks = root.hooks;
+  if (rawHooks !== undefined && !isPlainObject(rawHooks)) {
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to overwrite ${filePath}: "hooks" must be a JSON object.`,
+    );
+  }
+
+  const hooksObj: JsonRecord = rawHooks ? { ...rawHooks } : {};
+  const rawCreate = hooksObj.WorktreeCreate;
+  const rawRemove = hooksObj.WorktreeRemove;
+  if (
+    (rawCreate !== undefined && !Array.isArray(rawCreate)) ||
+    (rawRemove !== undefined && !Array.isArray(rawRemove))
+  ) {
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to overwrite ${filePath}: "hooks.WorktreeCreate" and "hooks.WorktreeRemove" must be arrays.`,
+    );
+  }
+
+  const createEntries = rawCreate ? [...rawCreate] : [];
+  const removeEntries = rawRemove ? [...rawRemove] : [];
+
+  const hasCreate = hasClaudeCommandEntry(createEntries, CLAUDE_WORKTREE_CREATE_CMD);
+  const hasRemove = hasClaudeCommandEntry(removeEntries, CLAUDE_WORKTREE_REMOVE_CMD);
+
+  if (hasCreate && hasRemove) {
+    return {
+      status: "unchanged",
+      filePath,
+      events: ["WorktreeCreate", "WorktreeRemove"],
+      message: `${filePath} already configures WorktreeCreate and WorktreeRemove hooks`,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      status: "planned",
+      filePath,
+      events: ["WorktreeCreate", "WorktreeRemove"],
+      message: existed
+        ? `Would merge WorktreeCreate + WorktreeRemove hooks into ${filePath}`
+        : `Would create ${filePath} with WorktreeCreate + WorktreeRemove hooks`,
+    };
+  }
+
+  if (!hasCreate) {
+    createEntries.push({
+      hooks: [{ type: "command", command: CLAUDE_WORKTREE_CREATE_CMD }],
+    });
+  }
+  if (!hasRemove) {
+    removeEntries.push({
+      hooks: [{ type: "command", command: CLAUDE_WORKTREE_REMOVE_CMD }],
+    });
+  }
+
+  hooksObj.WorktreeCreate = createEntries;
+  hooksObj.WorktreeRemove = removeEntries;
+  root.hooks = hooksObj;
+
+  await writeFileAtomic(filePath, `${JSON.stringify(root, null, 2)}\n`, { mode: fileMode });
+
+  return {
+    status: existed ? "updated" : "created",
+    filePath,
+    events: ["WorktreeCreate", "WorktreeRemove"],
+    message: existed
+      ? `Updated ${filePath} with Claude Code WorktreeCreate + WorktreeRemove hooks`
+      : `Created ${filePath} with Claude Code WorktreeCreate + WorktreeRemove hooks`,
   };
 }
