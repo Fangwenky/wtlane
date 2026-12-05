@@ -700,28 +700,42 @@ setInterval(() => {}, 1000);
     };
 
     vm.runInNewContext(code, sandbox);
-    const renderAnsiLine = fakeWindow.__wtlaneRenderAnsiLine as (raw: string) => FakeNode;
+    const renderAnsiLine = fakeWindow.__wtlaneRenderAnsiLine as (
+      raw: string,
+      opts?: { readonly stream?: string; readonly ts?: string },
+    ) => FakeNode;
     expect(typeof renderAnsiLine).toBe("function");
 
-    // 1. SGR color + bold rendered safely via className + textContent
+    // 1. SGR color + bold rendered safely via WCAG AA className + textContent
     const styledRow = renderAnsiLine("\x1b[1;31mERROR\x1b[0m ok \x1b[32mREADY\x1b[0m");
     expect(styledRow.childNodes).toHaveLength(3);
     expect(styledRow.childNodes[0]?.tagName).toBe("SPAN");
-    expect(styledRow.childNodes[0]?.className).toBe("a1 a31");
+    expect(styledRow.childNodes[0]?.className).toBe("b f1");
     expect(styledRow.childNodes[0]?.textContent).toBe("ERROR");
     expect(styledRow.childNodes[1]?.textContent).toBe(" ok ");
-    expect(styledRow.childNodes[2]?.className).toBe("a32");
+    expect(styledRow.childNodes[2]?.className).toBe("f2");
     expect(styledRow.childNodes[2]?.textContent).toBe("READY");
 
-    // 2. XSS & OSC escape injection payloads are neutralized into literal text nodes only!
+    // 2. XSS, OSC 0/8 hyperlinks, non-SGR CSI, and 256-color/bg codes are stripped into safe text nodes
     const evilRow = renderAnsiLine(
-      "\x1b]0;title-pwn\x07\x1b[2J\x1b[31m<img src=x onerror=alert(1)><script>alert(2)</script>\x1b[0m",
+      "\x1b]0;title-pwn\x07\x1b]8;;http://evil.test\x07\x1b[2J\x1b[38;5;196m\x1b[48;5;21m\x1b[31m<img src=x onerror=alert(1)><script>alert(2)</script>\x1b[0m",
     );
     expect(evilRow.childNodes).toHaveLength(1);
     expect(evilRow.childNodes[0]?.tagName).toBe("SPAN");
-    expect(evilRow.childNodes[0]?.className).toBe("a31");
+    expect(evilRow.childNodes[0]?.className).toBe("f1");
     expect(evilRow.childNodes[0]?.textContent).toBe(
       "<img src=x onerror=alert(1)><script>alert(2)</script>",
     );
+
+    // 3. [REDACTED] renders as a dedicated neutral chip (.rd), stderr adds .e, and \r keeps final segment
+    const redactedRow = renderAnsiLine("old-progress\rkey=[REDACTED] \x1b[2;3;4mmeta\x1b[0m", {
+      stream: "stderr",
+    });
+    expect(redactedRow.className).toBe("ln e");
+    expect(redactedRow.childNodes.map((n) => n.textContent).join("")).toBe("key=[REDACTED] meta");
+    const chip = redactedRow.childNodes.find((n) => n.className === "rd");
+    expect(chip?.textContent).toBe("[REDACTED]");
+    const metaSpan = redactedRow.childNodes.find((n) => n.className === "dm it ul");
+    expect(metaSpan?.textContent).toBe("meta");
   });
 });
