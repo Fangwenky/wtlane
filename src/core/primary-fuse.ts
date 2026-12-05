@@ -425,12 +425,28 @@ function extractPostgresTargets(
         "currentschema",
       );
       const optionsParam = getQueryParamCaseInsensitive(parsed.searchParams, "options");
-      const searchPath =
+      const querySchema =
         schemaParam !== null && schemaParam.trim().length > 0
           ? normalizeSearchPathValue(schemaParam)
-          : (extractSearchPathFromOptions(optionsParam) ?? "public");
+          : null;
+      const optionsSearchPath = extractSearchPathFromOptions(optionsParam);
 
-      targets.push({ key, host, port, database, searchPath });
+      // Emit normalized targets for BOTH `?schema=` (Prisma) and `options=-csearch_path`
+      // (libpq/pg) when both are specified and diverge so neither driver can bypass the fuse.
+      const effectiveSearchPaths = new Set<string>();
+      if (querySchema !== null) {
+        effectiveSearchPaths.add(querySchema);
+      }
+      if (optionsSearchPath !== null) {
+        effectiveSearchPaths.add(optionsSearchPath);
+      }
+      if (effectiveSearchPaths.size === 0) {
+        effectiveSearchPaths.add("public");
+      }
+
+      for (const searchPath of effectiveSearchPaths) {
+        targets.push({ key, host, port, database, searchPath });
+      }
     } catch {
       // Ignore malformed URLs.
     }

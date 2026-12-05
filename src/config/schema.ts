@@ -1,6 +1,8 @@
 import path from "node:path";
 import { z } from "zod";
 import {
+  BOOTSTRAP_DEPS_MODES,
+  COMPOSE_PORTS_MODES,
   DEFAULT_PORT_POOL,
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
@@ -8,6 +10,8 @@ import {
   DEFAULT_SLOT_SIZE,
   ENV_OUTPUT_MODES,
   ENV_VAR_NAME_PATTERN,
+  PG_ON_TEMPLATE_BUSY_MODES,
+  PG_URL_SCHEMA_STYLES,
   PROXY_MODES,
   WTLANE_CONFIG_VERSION,
   WTLANE_DB_PREFIX,
@@ -109,6 +113,17 @@ export const envConfigSchema = z
   })
   .strict();
 
+export const bootstrapConfigSchema = z
+  .object({
+    respect_worktreeinclude: z.boolean().default(true),
+    copy_files: z.array(z.string().trim().min(1)).default([]),
+    deps: z.enum(BOOTSTRAP_DEPS_MODES).default("cow"),
+    post_create: z.string().trim().min(1).optional(),
+    post_up: z.string().trim().min(1).optional(),
+    pre_down: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
 export const postgresStateSchema = z
   .object({
     driver: z.literal("postgres"),
@@ -121,6 +136,8 @@ export const postgresStateSchema = z
     template_db: z.string().trim().min(1).optional(),
     maintenance_db: z.string().trim().min(1).optional(),
     terminate_template_connections: z.boolean().optional(),
+    on_template_busy: z.enum(PG_ON_TEMPLATE_BUSY_MODES).optional(),
+    url_schema_style: z.enum(PG_URL_SCHEMA_STYLES).optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
     seed_cmd: z.string().trim().min(1).optional(),
     host: z.string().trim().min(1).optional(),
@@ -159,6 +176,7 @@ export const redisStateSchema = z
       .optional(),
     host: z.string().trim().min(1).optional(),
     port: portSchema.optional(),
+    flush_on_acquire: z.boolean().optional(),
   })
   .strict();
 
@@ -194,6 +212,7 @@ export const dockerComposeStateSchema = z
     profiles: z.array(z.string().trim().min(1)).default([]),
     volumes: dockerComposeVolumesSchema.prefault({}),
     services: z.record(identifierSchema, dockerComposeServiceSchema).default({}),
+    ports_mode: z.enum(COMPOSE_PORTS_MODES).optional(),
   })
   .strict();
 
@@ -257,6 +276,7 @@ export const wtlaneConfigSchema = z
     state: z.record(identifierSchema, stateDriverSchema).default({}),
     proxy: proxyConfigSchema.prefault({}),
     routes: z.record(identifierSchema, routeConfigSchema).default({}),
+    bootstrap: bootstrapConfigSchema.prefault({}),
   })
   .strict()
   .superRefine((config, ctx) => {
@@ -384,6 +404,7 @@ export const wtlaneConfigSchema = z
     }
   });
 
+export type BootstrapConfig = z.infer<typeof bootstrapConfigSchema>;
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
 export type ServicePortObjectConfig = z.infer<typeof servicePortObjectSchema>;
 export type ServicePortConfig = z.infer<typeof servicePortSchema>;

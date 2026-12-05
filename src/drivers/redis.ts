@@ -448,6 +448,9 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
       reservedMeta: ctx.reservedMeta,
     });
 
+    const shouldFlushOnAcquire =
+      !ctx.isPrimary && !reused && db !== 0 && config.flush_on_acquire !== false;
+
     await this.withClient(conn.connectUrl, name, async (client) => {
       await client.ping();
       const selectReply = await client.select(db);
@@ -458,6 +461,18 @@ export class RedisDriver implements StateDriver<RedisStateConfig, RedisResourceM
           `Redis SELECT ${db} returned unexpected response "${selectReply}" for state "${name}"`,
           { stateName: name },
         );
+      }
+      if (shouldFlushOnAcquire) {
+        // Double-check DB 0 guardrail before flushing freshly acquired isolated slot.
+        if (db === 0 || db < range[0] || db > range[1]) {
+          throw new DriverError(
+            "DRIVER_GUARDRAIL_BLOCKED",
+            "redis",
+            `Refusing flush_on_acquire on Redis DB ${db}: must be a non-zero isolated DB within [${range[0]}, ${range[1]}]`,
+            { stateName: name },
+          );
+        }
+        await client.flushdb();
       }
     });
 

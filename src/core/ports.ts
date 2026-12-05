@@ -88,35 +88,85 @@ export function computeSlotPorts(
   return ports;
 }
 
+export interface SingleHostPortProbeResult {
+  readonly available: boolean;
+  readonly code?: string;
+}
+
+const IPV6_UNSUPPORTED_ERRNO_CODES = new Set(["EAFNOSUPPORT", "EADDRNOTAVAIL"]);
+
 /**
- * Probes whether a TCP port can be bound exclusively on `127.0.0.1`, cleanly
- * closing the temporary listener before resolving.
+ * Probes whether a TCP port can be bound exclusively on a single host address,
+ * returning both availability and any OS errno code.
  */
-export function isPortAvailable(port: number, host = "127.0.0.1"): Promise<boolean> {
+export function probeSingleHostPort(
+  port: number,
+  host: string,
+): Promise<SingleHostPortProbeResult> {
   return new Promise((resolve) => {
     const server = net.createServer();
     server.unref();
 
     let settled = false;
-    const finish = (available: boolean): void => {
+    const finish = (result: SingleHostPortProbeResult): void => {
       if (!settled) {
         settled = true;
-        resolve(available);
+        resolve(result);
       }
     };
 
-    server.once("error", () => {
-      finish(false);
+    server.once("error", (err: NodeJS.ErrnoException) => {
+      finish({ available: false, ...(err.code ? { code: err.code } : {}) });
     });
 
     server.once("listening", () => {
       server.close(() => {
-        finish(true);
+        finish({ available: true });
       });
     });
 
     server.listen({ port, host, exclusive: true });
   });
+}
+
+/**
+ * Dual-stack availability probe verifying both IPv4 (`127.0.0.1`) and IPv6 (`::1`).
+ * Automatically ignores `EAFNOSUPPORT` and `EADDRNOTAVAIL` on IPv6-disabled hosts.
+ */
+export async function isDualStackPortAvailable(
+  port: number,
+  probeHost: (
+    port: number,
+    host: string,
+  ) => Promise<SingleHostPortProbeResult> = probeSingleHostPort,
+): Promise<boolean> {
+  const ipv4 = await probeHost(port, "127.0.0.1");
+  if (!ipv4.available) {
+    return false;
+  }
+
+  const ipv6 = await probeHost(port, "::1");
+  if (ipv6.available) {
+    return true;
+  }
+  if (ipv6.code && IPV6_UNSUPPORTED_ERRNO_CODES.has(ipv6.code)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Probes whether a TCP port can be bound exclusively.
+ * - When `host` is omitted, probes both `127.0.0.1` and `::1` (ignoring
+ *   `EAFNOSUPPORT` / `EADDRNOTAVAIL` when IPv6 is disabled on the host).
+ * - When `host` is explicitly supplied, probes that specific host only.
+ */
+export async function isPortAvailable(port: number, host?: string): Promise<boolean> {
+  if (host !== undefined) {
+    const res = await probeSingleHostPort(port, host);
+    return res.available;
+  }
+  return isDualStackPortAvailable(port);
 }
 
 async function defaultIsWorktreeActive(entry: WorkspaceRegistryEntry): Promise<boolean> {

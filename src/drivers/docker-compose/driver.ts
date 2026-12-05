@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { access } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { WTLANE_DB_PREFIX } from "../../config/constants.js";
+import {
+  type ComposePortsMode,
+  DEFAULT_PORT_POOL,
+  DEFAULT_SLOT_SIZE,
+  WTLANE_DB_PREFIX,
+} from "../../config/constants.js";
 import type { DockerComposeStateConfig } from "../../config/schema.js";
 import type { ResourceMetadata } from "../../core/registry-schema.js";
 import { DriverError, formatSanitizedError } from "../errors.js";
@@ -20,13 +25,17 @@ import {
   analyzeComposeFiles,
   assertSafeComposePathChars,
   buildStateDirComposeOverrideFilename,
+  type ComposeAnalysisResult,
   formatComposeFinding,
+  type NormalizedComposePort,
   resolveSafeComposePath,
   resolveSafeComposePathInAllowedRoots,
 } from "./analyzer.js";
 import {
+  type ContainerNameOverrideSpec,
   cleanupComposeOverrideFile,
   DEFAULT_COMPOSE_BIND_HOST,
+  type RenderedComposePortItem,
   type ResolvedComposePortOverride,
   writeComposeOverrideFile,
 } from "./override-generator.js";
@@ -34,6 +43,8 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const COMPOSE_MIN_VERSION = "2.20.0" as const;
+export const COMPOSE_RESET_MIN_VERSION = "2.24.4" as const;
+export const MAX_AUTO_PORT_RANGE_SPAN = 16 as const;
 export const COMPOSE_MAX_PROJECT_NAME_LENGTH = 63;
 export const COMPOSE_HOST_CONTROL_ENV_VARS = [
   "COMPOSE_FILE",
@@ -199,6 +210,29 @@ export function parseComposeVersion(raw: string): ComposeSemver | null {
 
 export function isComposeVersionSupported(version: ComposeSemver): boolean {
   return version.major > 2 || (version.major === 2 && version.minor >= 20);
+}
+
+/**
+ * Returns true when Docker Compose supports `!reset` tags (`>= 2.24.4`).
+ */
+export function isComposeResetSupported(version: ComposeSemver): boolean {
+  if (version.major > 2) {
+    return true;
+  }
+  if (version.major < 2) {
+    return false;
+  }
+  if (version.minor > 24) {
+    return true;
+  }
+  if (version.minor < 24) {
+    return false;
+  }
+  return version.patch >= 4;
+}
+
+export function resolveComposePortsMode(config: DockerComposeStateConfig): ComposePortsMode {
+  return config.ports_mode ?? "auto";
 }
 
 /**
@@ -482,7 +516,11 @@ export function sanitizeComposeHostEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEn
   return sanitized;
 }
 
-function buildComposeChildEnv(projectName: string, ctx: DriverContext): NodeJS.ProcessEnv {
+function buildComposeChildEnv(
+  projectName: string,
+  ctx: DriverContext,
+  extraPortEnvVars: Readonly<Record<string, string>> = {},
+): NodeJS.ProcessEnv {
   const wtlanePortVars: Record<string, string> = {};
   if (ctx.ports) {
     for (const [portName, portNumber] of Object.entries(ctx.ports)) {
@@ -498,6 +536,7 @@ function buildComposeChildEnv(projectName: string, ctx: DriverContext): NodeJS.P
     ...ctx.baseVars,
     ...(ctx.portEnvVars ?? {}),
     ...wtlanePortVars,
+    ...extraPortEnvVars,
     COMPOSE_PROJECT_NAME: projectName,
   });
 }
@@ -724,13 +763,398 @@ export function parseComposePsOutput(stdout: string): ComposeContainerStatus[] {
   }));
 }
 
+function sanitizeComposeEnvSegment(raw: string): string {
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function formatHostIpForShortSpec(hostIp: string): string {
+  const trimmed = hostIp.trim();
+  if (trimmed.includes(":") && !(trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
+function narrowBindHostIp(rawHostIp: string | undefined): string {
+  if (!rawHostIp) {
+    return DEFAULT_COMPOSE_BIND_HOST;
+  }
+  const trimmed = rawHostIp.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed === "0.0.0.0" ||
+    trimmed === "::" ||
+    trimmed === "[::]" ||
+    trimmed === "*"
+  ) {
+    return DEFAULT_COMPOSE_BIND_HOST;
+  }
+  return trimmed;
+}
+
+function computePortRangeSpan(entry: NormalizedComposePort): number {
+  if (entry.containerPortStart !== undefined && entry.containerPortEnd !== undefined) {
+    return entry.containerPortEnd - entry.containerPortStart + 1;
+  }
+  if (entry.hostPortStart !== undefined && entry.hostPortEnd !== undefined) {
+    return entry.hostPortEnd - entry.hostPortStart + 1;
+  }
+  return 1;
+}
+
+function resolveSlotBounds(ctx: DriverContext): {
+  readonly slotBase: number;
+  readonly slotSize: number;
+  readonly poolEnd: number;
+} {
+  const slotSize = ctx.slotSize ?? DEFAULT_SLOT_SIZE;
+  if (ctx.portsPool) {
+    const [poolStart, poolEnd] = ctx.portsPool;
+    return {
+      slotBase: poolStart + ctx.slot * slotSize,
+      slotSize,
+      poolEnd: Math.min(poolEnd, 65535),
+    };
+  }
+
+  const existingPorts = Object.values(ctx.ports ?? {});
+  if (existingPorts.length > 0) {
+    const minPort = Math.min(...existingPorts);
+    const inferredBase = Math.floor(minPort / slotSize) * slotSize;
+    return {
+      slotBase: inferredBase,
+      slotSize,
+      poolEnd: 65535,
+    };
+  }
+
+  const [defaultStart, defaultEnd] = DEFAULT_PORT_POOL;
+  return {
+    slotBase: defaultStart + ctx.slot * slotSize,
+    slotSize,
+    poolEnd: Math.min(defaultEnd, 65535),
+  };
+}
+
+function allocateContiguousSlotPorts(params: {
+  readonly span: number;
+  readonly slotBase: number;
+  readonly slotSize: number;
+  readonly poolEnd: number;
+  readonly usedPorts: Set<number>;
+  readonly stateName: string;
+  readonly serviceName: string;
+  readonly rawPort: string;
+}): readonly [number, number] {
+  const { span, slotBase, slotSize, poolEnd, usedPorts, stateName, serviceName, rawPort } = params;
+
+  if (span > MAX_AUTO_PORT_RANGE_SPAN) {
+    throw new DriverError(
+      "DRIVER_CONFIG_INVALID",
+      "docker-compose",
+      `Docker Compose state "${stateName}" service "${serviceName}" port range "${rawPort}" spans ${span} ports, exceeding the safety limit of ${MAX_AUTO_PORT_RANGE_SPAN} ports per range.`,
+      { stateName, details: { service: serviceName, span, max_span: MAX_AUTO_PORT_RANGE_SPAN } },
+    );
+  }
+
+  const slotEnd = Math.min(slotBase + slotSize - 1, poolEnd);
+  for (let start = slotBase; start + span - 1 <= slotEnd; start += 1) {
+    let allFree = true;
+    for (let offset = 0; offset < span; offset += 1) {
+      if (usedPorts.has(start + offset)) {
+        allFree = false;
+        break;
+      }
+    }
+    if (allFree) {
+      for (let offset = 0; offset < span; offset += 1) {
+        usedPorts.add(start + offset);
+      }
+      return [start, start + span - 1] as const;
+    }
+  }
+
+  const recommendedSlotSize = usedPorts.size + span;
+  throw new DriverError(
+    "DRIVER_CONFIG_INVALID",
+    "docker-compose",
+    `Docker Compose state "${stateName}" service "${serviceName}" cannot auto-remap port "${rawPort}" (needs ${span} contiguous port(s) in slot ${slotBase}..${slotEnd}, slot_size=${slotSize}). Increase [ports].slot_size to at least ${recommendedSlotSize} in wtlane.toml.`,
+    {
+      stateName,
+      details: {
+        service: serviceName,
+        needed_span: span,
+        current_slot_size: slotSize,
+        recommended_slot_size: recommendedSlotSize,
+      },
+    },
+  );
+}
+
+export interface AutoRemappedComposePortsResult {
+  readonly portOverridesByService: Record<string, RenderedComposePortItem[]>;
+  readonly originalPortCounts: Record<string, number>;
+  readonly portVars: Record<string, string>;
+  readonly wtlanePortEnvVars: Record<string, string>;
+}
+
+/**
+ * Resolves full-fidelity Compose port overrides across `manual` and `auto` modes:
+ * - Manual `services.<svc>.ports` entries always take precedence.
+ * - Container-only / dynamic host ports are preserved verbatim.
+ * - In `ports_mode = "auto"`, fixed host ports and port ranges are auto-remapped
+ *   into unused offsets of the worktree's port slot.
+ * - Enforces the invariant `outputPorts.length >= originalPorts.length` before emitting `!override`.
+ */
+export function resolveAutoRemappedComposePorts(params: {
+  readonly stateName: string;
+  readonly config: DockerComposeStateConfig;
+  readonly analysis: Pick<ComposeAnalysisResult, "serviceNames" | "servicePorts">;
+  readonly ctx: DriverContext;
+}): AutoRemappedComposePortsResult {
+  const { stateName, config, analysis, ctx } = params;
+  const portsMode = resolveComposePortsMode(config);
+  const { slotBase, slotSize, poolEnd } = resolveSlotBounds(ctx);
+  const usedPorts = new Set<number>(Object.values(ctx.ports ?? {}));
+
+  const portOverridesByService: Record<string, RenderedComposePortItem[]> = {};
+  const originalPortCounts: Record<string, number> = {};
+  const portVars: Record<string, string> = {};
+  const wtlanePortEnvVars: Record<string, string> = {};
+
+  const orderedServices = new Set<string>([
+    ...analysis.serviceNames,
+    ...Object.keys(config.services),
+  ]);
+
+  for (const svcName of orderedServices) {
+    const origPorts = analysis.servicePorts[svcName] ?? [];
+    originalPortCounts[svcName] = origPorts.length;
+
+    const manualDefs = config.services[svcName]?.ports ?? [];
+    const manualByContainer = new Map<
+      number,
+      { readonly bindHost: string; readonly allocatedPort: number; readonly containerPort: number }
+    >();
+
+    for (const mapping of manualDefs) {
+      const allocatedPort = ctx.ports?.[mapping.port_ref];
+      if (allocatedPort === undefined) {
+        throw new DriverError(
+          "DRIVER_CONFIG_INVALID",
+          "docker-compose",
+          `Docker Compose state "${stateName}" service "${svcName}" references port_ref "${mapping.port_ref}", which has no allocated host port`,
+          { stateName },
+        );
+      }
+      const bindHost = validateBindHost(mapping.bind_host, `${stateName}.${svcName}`);
+      manualByContainer.set(mapping.container, {
+        bindHost,
+        allocatedPort,
+        containerPort: mapping.container,
+      });
+    }
+
+    const hasAnyHostPortToAutoRemap = portsMode === "auto" && origPorts.some((p) => p.hasHostPort);
+    const hasManualMappings = manualDefs.length > 0;
+
+    if (!hasManualMappings && !hasAnyHostPortToAutoRemap) {
+      continue;
+    }
+
+    const outputPorts: RenderedComposePortItem[] = [];
+    const consumedManualContainers = new Set<number>();
+    const serviceAssignedPorts: Array<{ readonly container: string; readonly hostPort: number }> =
+      [];
+
+    for (const orig of origPorts) {
+      // 1. Manual override takes precedence
+      const manual =
+        orig.containerPort !== undefined ? manualByContainer.get(orig.containerPort) : undefined;
+      if (orig.containerPort !== undefined && manual) {
+        consumedManualContainers.add(orig.containerPort);
+        const host = formatHostIpForShortSpec(manual.bindHost);
+        const protoSuffix = orig.protocol ? `/${orig.protocol}` : "";
+        if (orig.syntax === "long") {
+          outputPorts.push({
+            syntax: "long",
+            target: orig.containerPort,
+            published: manual.allocatedPort,
+            host_ip: manual.bindHost,
+            ...(orig.protocol ? { protocol: orig.protocol } : {}),
+            ...(orig.mode ? { mode: orig.mode } : {}),
+            ...(orig.appProtocol ? { app_protocol: orig.appProtocol } : {}),
+            ...(orig.extraLongFields ? { extra: orig.extraLongFields } : {}),
+          });
+        } else {
+          outputPorts.push({
+            syntax: "short",
+            spec: `${host}:${manual.allocatedPort}:${manual.containerPort}${protoSuffix}`,
+          });
+        }
+        serviceAssignedPorts.push({
+          container: String(manual.containerPort),
+          hostPort: manual.allocatedPort,
+        });
+        continue;
+      }
+
+      // 2. Container-only / dynamic host ports preserved verbatim
+      if (!orig.hasHostPort) {
+        if (orig.syntax === "long") {
+          outputPorts.push({
+            syntax: "long",
+            target: orig.containerPort ?? orig.containerSpec ?? "",
+            ...(orig.hostIp ? { host_ip: orig.hostIp } : {}),
+            ...(orig.protocol ? { protocol: orig.protocol } : {}),
+            ...(orig.mode ? { mode: orig.mode } : {}),
+            ...(orig.appProtocol ? { app_protocol: orig.appProtocol } : {}),
+            ...(orig.extraLongFields ? { extra: orig.extraLongFields } : {}),
+          });
+        } else {
+          outputPorts.push({ syntax: "short", spec: orig.raw });
+        }
+        continue;
+      }
+
+      // 3. Auto-remap fixed host ports when ports_mode === "auto"
+      if (portsMode === "auto") {
+        const span = computePortRangeSpan(orig);
+        const [allocStart, allocEnd] = allocateContiguousSlotPorts({
+          span,
+          slotBase,
+          slotSize,
+          poolEnd,
+          usedPorts,
+          stateName,
+          serviceName: svcName,
+          rawPort: orig.raw,
+        });
+        const effectiveHostIp = narrowBindHostIp(orig.hostIp);
+        const publishedSpec = span === 1 ? String(allocStart) : `${allocStart}-${allocEnd}`;
+
+        if (orig.syntax === "long") {
+          outputPorts.push({
+            syntax: "long",
+            target: orig.containerPort ?? orig.containerSpec ?? "",
+            published: span === 1 ? allocStart : publishedSpec,
+            host_ip: effectiveHostIp,
+            ...(orig.protocol ? { protocol: orig.protocol } : {}),
+            ...(orig.mode ? { mode: orig.mode } : {}),
+            ...(orig.appProtocol ? { app_protocol: orig.appProtocol } : {}),
+            ...(orig.extraLongFields ? { extra: orig.extraLongFields } : {}),
+          });
+        } else {
+          const protoSuffix = orig.protocol ? `/${orig.protocol}` : "";
+          const containerTarget = orig.containerSpec ?? String(orig.containerPort ?? "");
+          outputPorts.push({
+            syntax: "short",
+            spec: `${formatHostIpForShortSpec(effectiveHostIp)}:${publishedSpec}:${containerTarget}${protoSuffix}`,
+          });
+        }
+
+        if (orig.containerPort !== undefined) {
+          serviceAssignedPorts.push({
+            container: String(orig.containerPort),
+            hostPort: allocStart,
+          });
+        } else if (orig.containerPortStart !== undefined) {
+          for (let offset = 0; offset < span; offset += 1) {
+            serviceAssignedPorts.push({
+              container: String(orig.containerPortStart + offset),
+              hostPort: allocStart + offset,
+            });
+          }
+        }
+        continue;
+      }
+
+      // 4. ports_mode === "manual" with other manual ports on the same service: preserve unmanaged port intact!
+      if (orig.syntax === "long") {
+        outputPorts.push({
+          syntax: "long",
+          target: orig.containerPort ?? orig.containerSpec ?? "",
+          ...(orig.hostPort !== undefined
+            ? { published: orig.hostPortStart ?? orig.hostPort }
+            : {}),
+          ...(orig.hostIp ? { host_ip: orig.hostIp } : {}),
+          ...(orig.protocol ? { protocol: orig.protocol } : {}),
+          ...(orig.mode ? { mode: orig.mode } : {}),
+          ...(orig.appProtocol ? { app_protocol: orig.appProtocol } : {}),
+          ...(orig.extraLongFields ? { extra: orig.extraLongFields } : {}),
+        });
+      } else {
+        outputPorts.push({ syntax: "short", spec: orig.raw });
+      }
+    }
+
+    // Append any remaining manual overrides not matched to an original Compose port entry
+    for (const mapping of manualDefs) {
+      if (consumedManualContainers.has(mapping.container)) {
+        continue;
+      }
+      const manual = manualByContainer.get(mapping.container);
+      if (!manual) {
+        continue;
+      }
+      outputPorts.push({
+        syntax: "short",
+        spec: `${formatHostIpForShortSpec(manual.bindHost)}:${manual.allocatedPort}:${manual.containerPort}`,
+      });
+      serviceAssignedPorts.push({
+        container: String(manual.containerPort),
+        hostPort: manual.allocatedPort,
+      });
+    }
+
+    // Strong invariant: NEVER drop ports when emitting `ports: !override [...]`
+    if (outputPorts.length < origPorts.length) {
+      throw new DriverError(
+        "COMPOSE_OPERATION_FAILED",
+        "docker-compose",
+        `Invariant violation in state "${stateName}" service "${svcName}": output ports (${outputPorts.length}) < original ports (${origPorts.length})`,
+        { stateName },
+      );
+    }
+
+    if (outputPorts.length > 0) {
+      portOverridesByService[svcName] = outputPorts;
+    }
+
+    for (const assigned of serviceAssignedPorts) {
+      const varKey = `${svcName}_${assigned.container}`;
+      portVars[varKey] = String(assigned.hostPort);
+      const envSvc = sanitizeComposeEnvSegment(svcName);
+      if (envSvc.length > 0) {
+        wtlanePortEnvVars[`WTLANE_PORT_${envSvc}_${assigned.container}`] = String(
+          assigned.hostPort,
+        );
+      }
+    }
+    if (serviceAssignedPorts.length === 1 && serviceAssignedPorts[0]) {
+      portVars[svcName] = String(serviceAssignedPorts[0].hostPort);
+    }
+  }
+
+  return {
+    portOverridesByService,
+    originalPortCounts,
+    portVars,
+    wtlanePortEnvVars,
+  };
+}
+
 function buildComposeTemplateVars(params: {
   readonly projectName: string;
   readonly overrideFile: string;
   readonly config: DockerComposeStateConfig;
   readonly ports: Readonly<Record<string, number>> | undefined;
+  readonly extraPortVars?: Readonly<Record<string, string>>;
 }): Record<string, StateTemplateValue> {
-  const portVars: Record<string, string> = {};
+  const portVars: Record<string, string> = { ...(params.extraPortVars ?? {}) };
 
   for (const [svcName, svcDef] of Object.entries(params.config.services)) {
     for (const mapping of svcDef.ports) {
@@ -867,7 +1291,7 @@ export class DockerComposeDriver
     }
 
     const sanitizedHostEnv = sanitizeComposeHostEnv(ctx.hostEnv);
-    await assertDockerComposeVersion(this.runner, sanitizedHostEnv, name);
+    const composeVersion = await assertDockerComposeVersion(this.runner, sanitizedHostEnv, name);
 
     const analysis = await analyzeComposeFiles({
       worktreePath: ctx.worktreePath,
@@ -875,6 +1299,9 @@ export class DockerComposeDriver
       config,
       artifactStorage: ctx.artifactStorage,
       workspaceArtifactDir: ctx.workspaceArtifactDir,
+      composeVersion,
+      configRunner: this.runner,
+      env: sanitizedHostEnv,
     });
 
     if (analysis.errors.length > 0) {
@@ -902,29 +1329,12 @@ export class DockerComposeDriver
     }
 
     const managedPortsByService: Record<string, ResolvedComposePortOverride[]> = {};
-    for (const [svcName, svcDef] of Object.entries(config.services)) {
-      if (svcDef.ports.length === 0) {
-        continue;
-      }
-      const resolvedPorts: ResolvedComposePortOverride[] = [];
-      for (const mapping of svcDef.ports) {
-        const allocatedPort = ctx.ports?.[mapping.port_ref];
-        if (allocatedPort === undefined) {
-          throw new DriverError(
-            "DRIVER_CONFIG_INVALID",
-            "docker-compose",
-            `Docker Compose state "${name}" service "${svcName}" references port_ref "${mapping.port_ref}", which has no allocated host port`,
-            { stateName: name },
-          );
-        }
-        resolvedPorts.push({
-          bindHost: validateBindHost(mapping.bind_host, `${name}.${svcName}`),
-          allocatedPort,
-          containerPort: mapping.container,
-        });
-      }
-      managedPortsByService[svcName] = resolvedPorts;
-    }
+    const remappedPorts = resolveAutoRemappedComposePorts({
+      stateName: name,
+      config,
+      analysis,
+      ctx,
+    });
 
     const existingComposeMeta =
       ctx.existingMeta && (ctx.existingMeta.kind ?? ctx.existingMeta.driver) === "docker-compose"
@@ -933,12 +1343,38 @@ export class DockerComposeDriver
 
     const projectName = this.resolveProjectName(name, config, existingComposeMeta, ctx);
 
+    // Build container_name reset/rename overrides and internal network aliases
+    const canUseReset = isComposeResetSupported(composeVersion);
+    const externalNetworkSet = new Set(analysis.externalNetworks);
+    const containerNameOverrides: Record<string, ContainerNameOverrideSpec> = {};
+    for (const [svcName, origContainerName] of Object.entries(analysis.containerNames)) {
+      const svcNets = analysis.serviceNetworks[svcName] ?? [];
+      const aliasNetworks =
+        origContainerName !== svcName
+          ? svcNets.length > 0
+            ? svcNets.filter((netName) => !externalNetworkSet.has(netName))
+            : externalNetworkSet.has("default")
+              ? []
+              : ["default"]
+          : [];
+      containerNameOverrides[svcName] = {
+        strategy: canUseReset ? "reset" : "rename",
+        originalName: origContainerName,
+        ...(canUseReset ? {} : { renamedValue: `${projectName}-${svcName}` }),
+        ...(aliasNetworks.length > 0 ? { aliasNetworks } : {}),
+      };
+    }
+
     const writtenOverride = await writeComposeOverrideFile({
       worktreePath: ctx.worktreePath,
       overrideFile: config.override_file,
       stateName: name,
       serviceNames: analysis.serviceNames,
       managedPortsByService,
+      portOverridesByService: remappedPorts.portOverridesByService,
+      originalPortCounts: remappedPorts.originalPortCounts,
+      containerNameOverrides,
+      managedNamedVolumes: analysis.managedNamedVolumes,
       projectName,
       workspaceId: ctx.workspaceId,
       artifactStorage: ctx.artifactStorage,
@@ -958,7 +1394,7 @@ export class DockerComposeDriver
     }
     args.push("up", ...ensureDetachUpArgs(config.up_args));
 
-    const childEnv = buildComposeChildEnv(projectName, ctx);
+    const childEnv = buildComposeChildEnv(projectName, ctx, remappedPorts.wtlanePortEnvVars);
 
     try {
       await this.runner("docker", args, {
@@ -1039,6 +1475,7 @@ export class DockerComposeDriver
         overrideFile: writtenOverride.path,
         config,
         ports: ctx.ports,
+        extraPortVars: remappedPorts.portVars,
       }),
       created: !existingComposeMeta,
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1158,7 +1595,7 @@ export class DockerComposeDriver
     if (ctx.isPrimary) {
       return {};
     }
-    return this.runTeardownInternal(name, config, meta, ctx, false);
+    return this.runTeardownInternal(name, config, meta, ctx, Boolean(ctx.downVolumes));
   }
 
   async reset(
@@ -1268,11 +1705,34 @@ export class DockerComposeDriver
       );
     }
 
+    let extraPortVars: Record<string, string> | undefined;
+    if (resolveComposePortsMode(config) === "auto") {
+      try {
+        const analysis = await analyzeComposeFiles({
+          worktreePath: ctx.worktreePath,
+          stateName: name,
+          config,
+          artifactStorage: ctx.artifactStorage,
+          workspaceArtifactDir: ctx.workspaceArtifactDir,
+          allowAutoResetContainerName: true,
+        });
+        extraPortVars = resolveAutoRemappedComposePorts({
+          stateName: name,
+          config,
+          analysis,
+          ctx,
+        }).portVars;
+      } catch {
+        // If compose files do not exist yet during read-only preview, fall back to configured services.
+      }
+    }
+
     return buildComposeTemplateVars({
       projectName,
       overrideFile,
       config,
       ports: ctx.ports,
+      extraPortVars,
     });
   }
 }

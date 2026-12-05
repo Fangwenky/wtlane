@@ -341,6 +341,7 @@ export const workspaceRegistryEntrySchema = z
     aliases: z.array(safeDnsSubdomainSchema).optional(),
     config_source: z.enum(CONFIG_SOURCES).optional(),
     artifact_storage: z.enum(ARTIFACT_STORAGES).optional(),
+    bootstrapped_at: isoDateTimeSchema.optional(),
     updated_at: isoDateTimeSchema,
   })
   .strict();

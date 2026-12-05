@@ -47,6 +47,18 @@ export type ConfigSource = (typeof CONFIG_SOURCES)[number];
 export const ARTIFACT_STORAGES = ["worktree", "state-dir"] as const;
 export type ArtifactStorage = (typeof ARTIFACT_STORAGES)[number];
 
+export const BOOTSTRAP_DEPS_MODES = ["off", "cow", "auto"] as const;
+export type BootstrapDepsMode = (typeof BOOTSTRAP_DEPS_MODES)[number];
+
+export const COMPOSE_PORTS_MODES = ["auto", "manual"] as const;
+export type ComposePortsMode = (typeof COMPOSE_PORTS_MODES)[number];
+
+export const PG_ON_TEMPLATE_BUSY_MODES = ["error", "schema-dump", "terminate"] as const;
+export type PgOnTemplateBusyMode = (typeof PG_ON_TEMPLATE_BUSY_MODES)[number];
+
+export const PG_URL_SCHEMA_STYLES = ["auto", "search_path", "query-schema"] as const;
+export type PgUrlSchemaStyle = (typeof PG_URL_SCHEMA_STYLES)[number];
+
 /**
  * Strict POSIX-safe environment variable identifier pattern used across
  * configuration validation, dotenv parsing/serialization, and shell export.

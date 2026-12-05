@@ -18,6 +18,7 @@ import {
 
 export const REGISTRY_FILENAME = "registry.json" as const;
 export const REGISTRY_LOCK_FILENAME = "registry.lock" as const;
+export const TRUST_FILENAME = "trust.json" as const;
 export const PROXY_PID_FILENAME = "proxy.pid" as const;
 export const PROXY_SOCK_FILENAME = "proxy.sock" as const;
 export const PROXY_LOG_FILENAME = "proxy.log" as const;
@@ -267,6 +268,10 @@ export function resolveRegistryPath(options: StatePathOptions = {}): string {
 
 export function resolveRegistryLockPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), REGISTRY_LOCK_FILENAME);
+}
+
+export function resolveTrustPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), TRUST_FILENAME);
 }
 
 export function resolveProxyPidPath(options: StatePathOptions = {}): string {

@@ -32,7 +32,9 @@ import {
   analyzeComposeFiles,
   assertDockerComposeVersion,
   buildStateDirSqliteRelPath,
+  COMPOSE_RESET_MIN_VERSION,
   type ComposeCommandRunner,
+  isComposeResetSupported,
   PG_FORCE_DROP_MIN_VERSION,
   type PostgresClientFactory,
   type PostgresClientLike,
@@ -47,6 +49,7 @@ import {
 import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { resolveWorkspaceArtifactDir, WORKSPACE_ID_PATTERN } from "../utils/xdg.js";
+import { isPythonVenvPath, isWsl9pPath, parseWorktreeIncludeLines } from "./bootstrap.js";
 import { runGc } from "./gc.js";
 import { isPortAvailable } from "./ports.js";
 import {
@@ -680,6 +683,51 @@ async function runGitChecks(params: {
       message: `Unable to scan registry.json for orphan records: ${sanitizeDiagnosticText(
         error instanceof Error ? error.message : String(error),
       )}`,
+    });
+  }
+
+  // 3. Check `.worktreeinclude` and `[bootstrap].copy_files` for forbidden Python `.venv`/`venv` copies
+  const includeRead = await readSafeOptionalTextFile(
+    worktree.primaryWorktreePath,
+    ".worktreeinclude",
+  );
+  if (includeRead.status === "ok") {
+    const patterns = parseWorktreeIncludeLines(includeRead.content);
+    const venvPatterns = patterns.filter((p) => isPythonVenvPath(p));
+    if (venvPatterns.length > 0) {
+      checks.push({
+        id: "git.worktreeinclude.venv",
+        category: "git",
+        severity: "error",
+        message: `.worktreeinclude contains Python virtualenv pattern(s) (${venvPatterns.join(", ")}): copying .venv/venv across worktrees breaks absolute interpreter paths.`,
+        fix_hint:
+          'Remove .venv/venv from .worktreeinclude and configure [bootstrap] post_create = "uv sync --frozen --offline" instead.',
+      });
+    }
+  }
+  if (config?.bootstrap?.copy_files?.length) {
+    const venvCopyFiles = config.bootstrap.copy_files.filter((p) => isPythonVenvPath(p));
+    if (venvCopyFiles.length > 0) {
+      checks.push({
+        id: "git.bootstrap.venv",
+        category: "git",
+        severity: "error",
+        message: `[bootstrap].copy_files contains Python virtualenv path(s) (${venvCopyFiles.join(", ")}): copying .venv/venv breaks absolute interpreter paths.`,
+        fix_hint:
+          'Remove .venv/venv from [bootstrap].copy_files and use post_create = "uv sync --frozen --offline" instead.',
+      });
+    }
+  }
+
+  // 4. Warn when running on WSL2 Windows 9P mount (`/mnt/<drive>/`)
+  if (isWsl9pPath(worktree.path) || isWsl9pPath(worktree.primaryWorktreePath)) {
+    checks.push({
+      id: "git.wsl9p_path",
+      category: "git",
+      severity: "warn",
+      message: `Worktree path (${worktree.path}) is on a WSL2 Windows 9P mount (/mnt/<drive>/), which has slow I/O and no CoW reflink support.`,
+      fix_hint:
+        "Move the repository to the Linux native filesystem (e.g. ~/projects/) for best performance.",
     });
   }
 
@@ -1511,12 +1559,22 @@ async function checkDockerDriver(params: {
 
   try {
     const composeVer = await assertDockerComposeVersion(dockerRunner, sanitizedEnv, stateNames[0]);
-    checks.push({
-      id: "drivers.docker.compose_version",
-      category: "drivers",
-      severity: "pass",
-      message: `Docker Compose ${composeVer.raw} meets >= 2.20.0 requirement (supports !override).`,
-    });
+    if (isComposeResetSupported(composeVer)) {
+      checks.push({
+        id: "drivers.docker.compose_version",
+        category: "drivers",
+        severity: "pass",
+        message: `Docker Compose ${composeVer.raw} meets >= ${COMPOSE_RESET_MIN_VERSION} requirement (supports !override and !reset null).`,
+      });
+    } else {
+      checks.push({
+        id: "drivers.docker.compose_version",
+        category: "drivers",
+        severity: "warn",
+        message: `Docker Compose ${composeVer.raw} meets >= 2.20.0 (!override) but is older than ${COMPOSE_RESET_MIN_VERSION} (!reset null); hardcoded container_name will use scalar rename fallback.`,
+        fix_hint: `Upgrade Docker Compose to >= ${COMPOSE_RESET_MIN_VERSION} to enable native "container_name: !reset null".`,
+      });
+    }
   } catch (error) {
     checks.push({
       id: "drivers.docker.compose_version",
