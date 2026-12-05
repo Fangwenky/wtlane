@@ -88,6 +88,8 @@ describe("wtlane CLI skeleton", () => {
       "ui",
       "trust",
       "bootstrap",
+      "ps",
+      "logs",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });

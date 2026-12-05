@@ -14,6 +14,8 @@ import { loadWtlaneConfig } from "../config/loader.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
+import type { ProcessMode } from "../core/process-ledger.js";
+import { listManagedProcessesWithStatus } from "../core/process-manager.js";
 import { readRegistry } from "../core/registry.js";
 import type { ResourceMetadata, WorkspaceRegistryEntry } from "../core/registry-schema.js";
 import {
@@ -51,6 +53,17 @@ export interface ControlTowerPortInfo {
   readonly port: number;
   readonly listening: boolean;
   readonly latency_ms: number | null;
+  readonly unmanaged?: boolean;
+}
+
+export interface ControlTowerProcessInfo {
+  readonly procId: string;
+  readonly pid: number;
+  readonly pgid: number;
+  readonly mode: ProcessMode;
+  readonly commandDisplay: string;
+  readonly startedAt: string;
+  readonly alive: boolean;
 }
 
 export interface ControlTowerRouteInfo {
@@ -92,6 +105,7 @@ export interface ControlTowerLane {
   readonly ports: readonly ControlTowerPortInfo[];
   readonly routes: readonly ControlTowerRouteInfo[];
   readonly states: readonly ControlTowerStateSummary[];
+  readonly processes?: readonly ControlTowerProcessInfo[];
   readonly requests_60s: number;
   readonly primary_fuse_protected: boolean;
   readonly updated_at: string;
@@ -539,15 +553,32 @@ export async function collectControlTowerSnapshot(
 
     const laneConfig = await getLaneConfigInfo(entry, repoRoot, pathPresent);
 
+    const trackedProcs = await listManagedProcessesWithStatus(entry.workspace_id, {
+      stateDir: effectiveStateDir,
+      env: hostEnv,
+    });
+    const processes: ControlTowerProcessInfo[] = trackedProcs.map((item) => ({
+      procId: item.entry.proc_id,
+      pid: item.entry.pid,
+      pgid: item.entry.pgid,
+      mode: item.entry.mode,
+      commandDisplay: sanitizeSafeText(item.entry.command_display),
+      startedAt: item.entry.started_at,
+      alive: item.alive,
+    }));
+    const hasAliveManagedProcess = processes.some((p) => p.alive);
+
     const ports: ControlTowerPortInfo[] = Object.entries(entry.ports)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([service, port]) => {
         const probed = shouldProbePorts ? probeMap.get(port) : undefined;
+        const listening = probed?.listening ?? false;
         return {
           service,
           port,
-          listening: probed?.listening ?? false,
+          listening,
           latency_ms: probed?.latency_ms ?? null,
+          ...(listening && !hasAliveManagedProcess ? { unmanaged: true } : {}),
         };
       });
 
@@ -606,6 +637,7 @@ export async function collectControlTowerSnapshot(
       ports,
       routes,
       states,
+      processes,
       requests_60s: requests60s,
       primary_fuse_protected: laneConfig.protectMainDb,
       updated_at: entry.updated_at,

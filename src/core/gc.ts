@@ -35,6 +35,7 @@ import {
   WORKSPACE_ID_PATTERN,
 } from "../utils/xdg.js";
 import { sanitizeDiagnosticText } from "./primary-fuse.js";
+import { type StoppedProcessSummary, stopWorkspaceProcesses } from "./process-manager.js";
 import { type RegistryOptions, readRegistryLocked, updateRegistry } from "./registry.js";
 import type {
   ResourceMetadata,
@@ -78,6 +79,8 @@ export interface GcOptions {
   readonly dockerRunner?: ComposeCommandRunner;
   /** Skip Docker label fallback scan when set to false (defaults to true). */
   readonly scanDockerLabels?: boolean;
+  /** Graceful SIGTERM-to-SIGKILL timeout when stopping orphaned managed processes. */
+  readonly stopTimeoutMs?: number;
 }
 
 export interface GcDockerLabelOrphan {
@@ -110,6 +113,7 @@ export interface GcCleanedWorkspace {
   readonly worktree_path: string;
   readonly slot: number;
   readonly released_ports: Record<string, number>;
+  readonly stopped_procs: readonly StoppedProcessSummary[];
   readonly torn_down_resources: Record<string, ResourceMetadata>;
   readonly removed_routes: readonly string[];
   readonly unregistered_aliases: readonly string[];
@@ -989,8 +993,26 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     const entryCleanedResources: Record<string, ResourceMetadata> = {};
     const entryRemainingResources: Record<string, ResourceMetadata> = { ...entry.resources };
     const entryUnregisteredAliases: string[] = [];
+    let entryStoppedProcs: StoppedProcessSummary[] = [];
     let entryRemainingAliases: readonly string[] = [...aliases];
     let entryHasFailure = false;
+
+    // Gracefully stop any managed process groups registered under this orphaned workspace
+    // BEFORE releasing databases, Docker Compose stacks, routes, or artifact dirs.
+    if (WORKSPACE_ID_PATTERN.test(entry.workspace_id)) {
+      try {
+        entryStoppedProcs = await stopWorkspaceProcesses(entry.workspace_id, {
+          ...registryOptions,
+          ...(options.stopTimeoutMs !== undefined ? { stopTimeoutMs: options.stopTimeoutMs } : {}),
+        });
+      } catch (error) {
+        warnings.push(
+          `Failed to stop managed processes for orphan "${entry.slug}": ${sanitizeDiagnosticText(
+            error instanceof Error ? error.message : String(error),
+          )}`,
+        );
+      }
+    }
 
     for (const [resName, resMeta] of Object.entries(entry.resources)) {
       const kind = resMeta.kind ?? resMeta.driver;
@@ -1075,6 +1097,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
         worktree_path: entry.worktree_path,
         slot: entry.slot,
         released_ports: { ...entry.ports },
+        stopped_procs: entryStoppedProcs,
         torn_down_resources: entryCleanedResources,
         removed_routes: Object.keys(entry.routes),
         unregistered_aliases: entryUnregisteredAliases,

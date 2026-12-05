@@ -366,6 +366,12 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
     return;
   }
 
+  if (mode === "proc-daemon") {
+    const { runProcDaemonCli } = await import("../core/process-manager.js");
+    await runProcDaemonCli();
+    return;
+  }
+
   let stateDir = "";
   let portStr = "";
   let token: string | undefined;

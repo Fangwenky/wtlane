@@ -27,9 +27,12 @@ export const PROXY_META_FILENAME = "proxy-meta.json" as const;
 export const UI_PID_FILENAME = "ui.pid" as const;
 export const UI_LOCK_FILENAME = "ui.lock" as const;
 export const UI_LOG_FILENAME = "ui.log" as const;
+export const WORKSPACE_PROCS_DIRNAME = "procs" as const;
+export const WORKSPACE_LOGS_DIRNAME = "logs" as const;
 
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
+export const PROC_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 
 export class XdgPathSecurityError extends Error {
   readonly target: string;
@@ -226,6 +229,23 @@ export function assertValidWorkspaceId(workspaceId: string): string {
   return workspaceId;
 }
 
+export function assertValidProcId(procId: string): string {
+  if (
+    !procId ||
+    procId.includes("/") ||
+    procId.includes("\\") ||
+    procId.includes("..") ||
+    procId.includes("\0") ||
+    !PROC_ID_PATTERN.test(procId)
+  ) {
+    throw new XdgPathSecurityError(
+      procId,
+      `Invalid procId ${JSON.stringify(procId)}: must match ${PROC_ID_PATTERN.toString()} without path traversal`,
+    );
+  }
+  return procId;
+}
+
 export function resolveRepoSidecarConfigPath(
   repoKey: string,
   options: ConfigPathOptions = {},
@@ -258,6 +278,67 @@ export function resolveWorkspaceArtifactDir(
       workspaceId,
       `Workspace artifact directory for "${workspaceId}" escapes "${workspacesRoot}"`,
     );
+  }
+  return target;
+}
+
+export function resolveWorkspaceProcsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_PROCS_DIRNAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace procs directory for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceLogsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_LOGS_DIRNAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace logs directory for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceProcFilePath(
+  workspaceId: string,
+  procId: string,
+  options: StatePathOptions = {},
+): string {
+  const validProcId = assertValidProcId(procId);
+  const procsDir = resolveWorkspaceProcsDir(workspaceId, options);
+  const target = path.resolve(procsDir, `${validProcId}.json`);
+  if (path.dirname(target) !== procsDir) {
+    throw new XdgPathSecurityError(
+      procId,
+      `Process ledger path for "${procId}" escapes "${procsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceLogFilePath(
+  workspaceId: string,
+  procId: string,
+  options: StatePathOptions = {},
+): string {
+  const validProcId = assertValidProcId(procId);
+  const logsDir = resolveWorkspaceLogsDir(workspaceId, options);
+  const target = path.resolve(logsDir, `${validProcId}.log`);
+  if (path.dirname(target) !== logsDir) {
+    throw new XdgPathSecurityError(procId, `Process log path for "${procId}" escapes "${logsDir}"`);
   }
   return target;
 }
@@ -479,6 +560,98 @@ export async function ensureWorkspaceArtifactDir(
     0o700,
   );
   return ensureSecureNonSymlinkSubdir(realWorkspacesRoot, validId, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/workspaces/<workspaceId>/procs` (`0o700`),
+ * enforcing `lstat` non-symlink and `realpath` ownership checks on every segment.
+ */
+export async function ensureWorkspaceProcsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<string> {
+  const realWsDir = await ensureWorkspaceArtifactDir(workspaceId, options);
+  return ensureSecureNonSymlinkSubdir(realWsDir, WORKSPACE_PROCS_DIRNAME, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/workspaces/<workspaceId>/logs` (`0o700`),
+ * enforcing `lstat` non-symlink and `realpath` ownership checks on every segment.
+ */
+export async function ensureWorkspaceLogsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<string> {
+  const realWsDir = await ensureWorkspaceArtifactDir(workspaceId, options);
+  return ensureSecureNonSymlinkSubdir(realWsDir, WORKSPACE_LOGS_DIRNAME, 0o700);
+}
+
+/**
+ * Read-only verification of `<stateDir>/workspaces/<workspaceId>/<subdir>` that
+ * returns the canonical directory path if it exists and is non-symlink + owned
+ * strictly under `<stateDir>/workspaces/<workspaceId>`, or `null` if missing.
+ * Throws `XdgPathSecurityError` if any segment is a symlink or escapes ownership.
+ */
+export async function verifyExistingWorkspaceSubdir(
+  workspaceId: string,
+  subdir: typeof WORKSPACE_PROCS_DIRNAME | typeof WORKSPACE_LOGS_DIRNAME,
+  options: StatePathOptions = {},
+): Promise<string | null> {
+  const validId = assertValidWorkspaceId(workspaceId);
+  const stateDir = resolveStateDir(options);
+  const workspacesRoot = resolveWorkspacesArtifactsRoot(options);
+  const wsDir = resolveWorkspaceArtifactDir(validId, options);
+  const leafDir = path.join(wsDir, subdir);
+
+  const checkDir = async (dirPath: string): Promise<boolean> => {
+    try {
+      const st = await lstat(dirPath);
+      if (st.isSymbolicLink()) {
+        throw new XdgPathSecurityError(
+          dirPath,
+          `Refusing to use directory "${dirPath}": path is a symbolic link`,
+        );
+      }
+      if (!st.isDirectory()) {
+        throw new XdgPathSecurityError(
+          dirPath,
+          `Refusing to use directory "${dirPath}": path exists and is not a directory`,
+        );
+      }
+      return true;
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        return false;
+      }
+      throw error;
+    }
+  };
+
+  if (!(await checkDir(stateDir))) return null;
+  if (!(await checkDir(workspacesRoot))) return null;
+  if (!(await checkDir(wsDir))) return null;
+  if (!(await checkDir(leafDir))) return null;
+
+  const [realStateDir, realRoot, realWs, realLeaf] = await Promise.all([
+    realpath(stateDir),
+    realpath(workspacesRoot),
+    realpath(wsDir),
+    realpath(leafDir),
+  ]);
+  if (
+    path.dirname(realRoot) !== realStateDir ||
+    path.basename(realRoot) !== WORKSPACES_ARTIFACTS_DIRNAME ||
+    path.dirname(realWs) !== realRoot ||
+    path.basename(realWs) !== validId ||
+    path.dirname(realLeaf) !== realWs ||
+    path.basename(realLeaf) !== subdir
+  ) {
+    throw new XdgPathSecurityError(
+      leafDir,
+      `Refusing to use directory "${leafDir}": resolved path escapes "${realWs}"`,
+    );
+  }
+  return realLeaf;
 }
 
 /**

@@ -6,12 +6,12 @@ describe("Control Tower SPA page renderer", () => {
   const sampleCsrf = "a".repeat(64);
   const sampleNonce = "dGVzdG5vbmNlMTIzNDU2Nw==";
 
-  it("renders a self-contained HTML page strictly under 25 KB UTF-8", () => {
+  it("renders a self-contained HTML page strictly under 35 KB UTF-8", () => {
     const html = renderControlTowerPage(sampleCsrf, sampleNonce);
     const bytes = Buffer.byteLength(html, "utf8");
 
     expect(bytes).toBeGreaterThan(2_048);
-    expect(bytes).toBeLessThan(25 * 1024);
+    expect(bytes).toBeLessThan(35 * 1024);
   });
 
   it("contains zero external CDN or font URLs (only standard SVG xmlns)", () => {

@@ -1,22 +1,49 @@
 import { type FSWatcher, watch } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
+import { DEFAULT_PROXY_PORT, WTLANE_CONFIG_FILENAME } from "../config/constants.js";
+import { loadGlobalConfig } from "../config/global-schema.js";
+import { loadWtlaneConfig } from "../config/loader.js";
 import { type DoctorOptions, type DoctorResult, runDoctor } from "../core/doctor.js";
 import { type GcOptions, type GcResult, runGc } from "../core/gc.js";
-import { type DownOptions, type DownResult, runDown } from "../core/orchestrator.js";
+import {
+  type FollowRotatingLogHandle,
+  followRotatingLog,
+  readTailLines,
+} from "../core/log-rotator.js";
+import {
+  type DownOptions,
+  type DownResult,
+  runDown,
+  runUp,
+  type UpOptions,
+  type UpResult,
+} from "../core/orchestrator.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
+import { listWorkspaceLogCandidates } from "../core/process-manager.js";
 import { readRegistry } from "../core/registry.js";
-import type { ResourceMetadata } from "../core/registry-schema.js";
+import type { ResourceMetadata, WorkspaceRegistryEntry } from "../core/registry-schema.js";
+import { canonicalizePath, detectWorktree, listGitWorktrees } from "../core/worktree.js";
 import type { DriverRegistry } from "../drivers/index.js";
 import {
   createDefaultProxyManager,
+  formatRouteUrl,
   getBuiltinProxyTelemetry,
   type ProxyBackendKind,
   type ProxyManager,
+  type ProxyProtocol,
   type ProxyTelemetryRecord,
   type ProxyTelemetrySnapshot,
   type ProxyTelemetryStore,
 } from "../proxy/index.js";
-import { WORKSPACE_ID_PATTERN } from "../utils/xdg.js";
+import { isSensitiveEnvKey, redactEnvValue, redactTextLine } from "../utils/redact.js";
+import {
+  buildRepoKey,
+  PROC_ID_PATTERN,
+  resolveGlobalConfigPath,
+  resolveRepoSidecarConfigPath,
+  WORKSPACE_ID_PATTERN,
+} from "../utils/xdg.js";
 import { renderControlTowerPage } from "./page.js";
 import {
   BASE_SECURITY_HEADERS,
@@ -37,6 +64,7 @@ import {
   type ControlTowerSnapshotOptions,
   type ControlTowerStateSummary,
   collectControlTowerSnapshot,
+  deriveRepoIdentity,
 } from "./snapshot.js";
 
 export const DEFAULT_MAX_SSE_CLIENTS = 16;
@@ -84,6 +112,7 @@ export interface ControlTowerHandlerDeps {
   ) => Promise<ControlTowerSnapshot>;
   readonly runDoctorFn?: (options?: DoctorOptions) => Promise<DoctorResult>;
   readonly runDownFn?: (options?: DownOptions) => Promise<DownResult>;
+  readonly runUpFn?: (options?: UpOptions) => Promise<UpResult>;
   readonly runGcFn?: (options?: GcOptions) => Promise<GcResult>;
 }
 
@@ -92,6 +121,7 @@ export interface ControlTowerHandler {
   dispose(): Promise<void>;
   getCsrfToken(): string;
   getActiveSseClientCount(): number;
+  getActiveLogWatcherCount(): number;
   isPortProbeTimerActive(): boolean;
   isStateWatcherActive(): boolean;
   isTelemetrySubscriptionActive(): boolean;
@@ -195,26 +225,203 @@ function parseRawPathname(rawUrl: string | undefined): {
   };
 }
 
+type LaneRouteAction = "doctor" | "down" | "reset" | "logs" | "logs_stream" | "env_snippet";
+
 function extractLaneActionRoute(
   rawPath: string,
-): { readonly action: "doctor" | "down"; readonly rawWorkspaceId: string } | null {
+): { readonly action: LaneRouteAction; readonly rawWorkspaceId: string } | null {
   const prefix = "/api/lanes/";
   if (!rawPath.startsWith(prefix)) {
     return null;
   }
-  if (rawPath.endsWith("/doctor")) {
-    return {
-      action: "doctor",
-      rawWorkspaceId: rawPath.slice(prefix.length, rawPath.length - "/doctor".length),
-    };
-  }
-  if (rawPath.endsWith("/down")) {
-    return {
-      action: "down",
-      rawWorkspaceId: rawPath.slice(prefix.length, rawPath.length - "/down".length),
-    };
+  const suffixes: ReadonlyArray<readonly [string, LaneRouteAction]> = [
+    ["/logs/stream", "logs_stream"],
+    ["/env-snippet", "env_snippet"],
+    ["/doctor", "doctor"],
+    ["/down", "down"],
+    ["/reset", "reset"],
+    ["/logs", "logs"],
+  ];
+  for (const [suffix, action] of suffixes) {
+    if (rawPath.endsWith(suffix)) {
+      return {
+        action,
+        rawWorkspaceId: rawPath.slice(prefix.length, rawPath.length - suffix.length),
+      };
+    }
   }
   return null;
+}
+
+const SAFE_PORT_ENV_VAR_NAME = /^(?:PORT|[A-Z][A-Z0-9_]*_PORT)$/;
+
+function formatSafeEnvVarName(raw: string, suffix: string): string {
+  const normalized = raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `${normalized || "APP"}_${suffix}`;
+}
+
+async function resolveIsPrimaryWorkspace(entry: WorkspaceRegistryEntry): Promise<boolean> {
+  // 1. Live git detection directly on the worktree directory when present.
+  try {
+    const wt = await detectWorktree(entry.worktree_path);
+    return wt.isPrimary;
+  } catch {
+    // Fall back to canonical repo root comparison below.
+  }
+
+  let gitWorktrees: Awaited<ReturnType<typeof listGitWorktrees>> | null = null;
+  for (const probeDir of [
+    entry.worktree_path,
+    path.dirname(entry.repo_common_dir),
+    entry.repo_common_dir,
+  ]) {
+    try {
+      gitWorktrees = await listGitWorktrees(probeDir);
+      break;
+    } catch {
+      // Try next probe dir.
+    }
+  }
+  const { repoRoot } = deriveRepoIdentity(entry.repo_common_dir, gitWorktrees);
+  const [canonicalWt, canonicalRoot] = await Promise.all([
+    canonicalizePath(entry.worktree_path),
+    canonicalizePath(repoRoot),
+  ]);
+  return canonicalWt === canonicalRoot;
+}
+
+async function buildSafeNonSecretEnvSnippet(
+  entry: WorkspaceRegistryEntry,
+  options: {
+    readonly configDir?: string;
+    readonly homeDir?: string;
+    readonly env: NodeJS.ProcessEnv;
+  },
+): Promise<{
+  readonly vars: Record<string, string>;
+  readonly snippet: string;
+  readonly ports: Record<string, number>;
+  readonly routes: Record<string, string>;
+}> {
+  let proxyPort = DEFAULT_PROXY_PORT;
+  const configuredPortEnvNames: Record<string, string> = {};
+
+  try {
+    const globalCfg = (
+      await loadGlobalConfig(
+        resolveGlobalConfigPath({
+          configDir: options.configDir,
+          homeDir: options.homeDir,
+          env: options.env,
+        }),
+      )
+    ).config;
+    proxyPort = globalCfg.proxy.port;
+
+    const configCandidates = [path.join(entry.worktree_path, WTLANE_CONFIG_FILENAME)];
+    try {
+      const repoKey = buildRepoKey(entry.repo_common_dir);
+      configCandidates.push(
+        resolveRepoSidecarConfigPath(repoKey, {
+          configDir: options.configDir,
+          homeDir: options.homeDir,
+          env: options.env,
+        }),
+      );
+    } catch {
+      // Ignore invalid repo key.
+    }
+
+    for (const candidate of configCandidates) {
+      try {
+        const cfg = await loadWtlaneConfig(candidate, globalCfg);
+        proxyPort = cfg.proxy.port;
+        for (const [svc, def] of Object.entries(cfg.ports.services)) {
+          if (typeof def === "object" && def.env && SAFE_PORT_ENV_VAR_NAME.test(def.env)) {
+            configuredPortEnvNames[svc] = def.env;
+          }
+        }
+        break;
+      } catch {
+        // Try next candidate.
+      }
+    }
+  } catch {
+    // Keep defaults if config cannot be loaded.
+  }
+
+  const vars: Record<string, string> = {};
+  const safePorts: Record<string, number> = {};
+  const safeRoutes: Record<string, string> = {};
+
+  // 1. Whitelisted non-secret port variables.
+  for (const [service, port] of Object.entries(entry.ports).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      continue;
+    }
+    safePorts[service] = port;
+    const configuredKey = configuredPortEnvNames[service];
+    const defaultKey =
+      service === "web" || service === "app" ? "PORT" : formatSafeEnvVarName(service, "PORT");
+    const envKey = configuredKey ?? defaultKey;
+    if (SAFE_PORT_ENV_VAR_NAME.test(envKey) && !isSensitiveEnvKey(envKey)) {
+      vars[envKey] = String(port);
+    }
+  }
+
+  // 2. Whitelisted non-secret route URLs (strictly http/https, zero credentials).
+  for (const [name, route] of Object.entries(entry.routes).sort(([a], [b]) => a.localeCompare(b))) {
+    const protocol: ProxyProtocol =
+      route.proxy_mode === "off" ? "http" : (route.protocol ?? "http");
+    const effectivePort = route.proxy_mode === "off" ? route.port : (route.proxy_port ?? proxyPort);
+    const hostname = route.proxy_mode === "off" ? "127.0.0.1" : route.host;
+    const rawUrl = formatRouteUrl(protocol, hostname, effectivePort, route.path);
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      continue;
+    }
+    if (
+      (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") ||
+      parsedUrl.username !== "" ||
+      parsedUrl.password !== ""
+    ) {
+      continue;
+    }
+    const cleanUrl = redactTextLine(parsedUrl.toString());
+    if (cleanUrl !== parsedUrl.toString()) {
+      continue;
+    }
+
+    const envKey = formatSafeEnvVarName(name, "URL");
+    if (isSensitiveEnvKey(envKey)) {
+      continue;
+    }
+    const check = redactEnvValue(envKey, cleanUrl);
+    if (check.redacted) {
+      continue;
+    }
+    safeRoutes[name] = cleanUrl;
+    vars[envKey] = cleanUrl;
+  }
+
+  const lines = Object.entries(vars)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`);
+
+  return {
+    vars,
+    ports: safePorts,
+    routes: safeRoutes,
+    snippet: lines.length > 0 ? `${lines.join("\n")}\n` : "",
+  };
 }
 
 function isSafeWorkspaceIdSegment(rawSegment: string): boolean {
@@ -259,9 +466,14 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
   const collectSnapshotFn = deps.collectSnapshotFn ?? collectControlTowerSnapshot;
   const runDoctorFn = deps.runDoctorFn ?? runDoctor;
   const runDownFn = deps.runDownFn ?? runDown;
+  const runUpFn = deps.runUpFn ?? runUp;
   const runGcFn = deps.runGcFn ?? runGc;
 
   const sseClients = new Set<ServerResponse>();
+  const logSseStreams = new Set<{
+    readonly res: ServerResponse;
+    readonly close: () => void;
+  }>();
   const doctorCache = new Map<string, DoctorCacheEntry>();
 
   let disposed = false;
@@ -651,7 +863,7 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
         });
         return;
       }
-      if (sseClients.size >= maxSseClients) {
+      if (sseClients.size + logSseStreams.size >= maxSseClients) {
         writeJson(res, 429, {
           ok: false,
           error: "too_many_sse_clients",
@@ -823,28 +1035,50 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
 
     const laneAction = extractLaneActionRoute(rawPath);
     if (laneAction) {
-      if (method !== "POST") {
+      const { action, rawWorkspaceId } = laneAction;
+      const isGetAction = action === "logs" || action === "logs_stream" || action === "env_snippet";
+
+      if (isGetAction) {
+        if (method !== "GET") {
+          writeJson(res, 405, { ok: false, error: "method_not_allowed" }, { Allow: "GET" });
+          return;
+        }
+        const getCheck = validateGetFetchMetadata(req);
+        if (!getCheck.ok) {
+          writeJson(res, 403, {
+            ok: false,
+            error: "forbidden_cross_site",
+            message: getCheck.reason,
+          });
+          return;
+        }
+      } else if (method !== "POST") {
         writeJson(res, 405, { ok: false, error: "method_not_allowed" }, { Allow: "POST" });
         return;
       }
 
-      let body: Record<string, unknown>;
-      try {
-        body = await readJsonBody(req, maxJsonBodyBytes);
-      } catch (error) {
-        if (error instanceof PayloadTooLargeError) {
-          writeJson(res, 413, { ok: false, error: "payload_too_large", message: error.message });
+      let body: Record<string, unknown> = {};
+      if (!isGetAction) {
+        try {
+          body = await readJsonBody(req, maxJsonBodyBytes);
+        } catch (error) {
+          if (error instanceof PayloadTooLargeError) {
+            writeJson(res, 413, { ok: false, error: "payload_too_large", message: error.message });
+            return;
+          }
+          if (error instanceof InvalidJsonBodyError) {
+            writeJson(res, 400, { ok: false, error: "invalid_json", message: error.message });
+            return;
+          }
+          writeJson(res, 400, {
+            ok: false,
+            error: "invalid_body",
+            message: "Invalid request body",
+          });
           return;
         }
-        if (error instanceof InvalidJsonBodyError) {
-          writeJson(res, 400, { ok: false, error: "invalid_json", message: error.message });
-          return;
-        }
-        writeJson(res, 400, { ok: false, error: "invalid_body", message: "Invalid request body" });
-        return;
       }
 
-      const { action, rawWorkspaceId } = laneAction;
       if (!isSafeWorkspaceIdSegment(rawWorkspaceId)) {
         writeJson(res, 400, {
           ok: false,
@@ -864,6 +1098,264 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
           error: "workspace_not_found",
           message: "Workspace ID does not exist in registry.json",
         });
+        return;
+      }
+
+      if (action === "env_snippet") {
+        try {
+          const snippet = await buildSafeNonSecretEnvSnippet(entry, {
+            configDir: deps.configDir,
+            homeDir: deps.homeDir,
+            env: hostEnv,
+          });
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: entry.slug,
+            ports: snippet.ports,
+            routes: snippet.routes,
+            vars: snippet.vars,
+            snippet: snippet.snippet,
+          });
+        } catch (error) {
+          writeJson(res, 500, {
+            ok: false,
+            error: "env_snippet_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
+        return;
+      }
+
+      if (action === "logs" || action === "logs_stream") {
+        const rawProc = searchParams.get("proc")?.trim() ?? "";
+        if (rawProc.length > 0 && !PROC_ID_PATTERN.test(rawProc)) {
+          writeJson(res, 400, {
+            ok: false,
+            error: "invalid_proc_id",
+            message: "Invalid proc query parameter",
+          });
+          return;
+        }
+
+        const rawTail = searchParams.get("tail");
+        let tail = 200;
+        if (rawTail !== null && rawTail.trim().length > 0) {
+          if (!/^\d+$/.test(rawTail.trim())) {
+            writeJson(res, 400, {
+              ok: false,
+              error: "invalid_tail",
+              message: "tail query parameter must be an integer between 1 and 2000",
+            });
+            return;
+          }
+          tail = Math.min(2000, Math.max(1, Number.parseInt(rawTail.trim(), 10)));
+        }
+
+        const candidates = await listWorkspaceLogCandidates(rawWorkspaceId, {
+          stateDir: deps.stateDir,
+          env: hostEnv,
+        });
+        const target =
+          rawProc.length > 0
+            ? candidates.find((c) => c.procId === rawProc || c.procId.startsWith(rawProc))
+            : candidates[0];
+
+        if (rawProc.length > 0 && !target) {
+          writeJson(res, 404, {
+            ok: false,
+            error: "process_not_found",
+            message: `Process "${rawProc}" was not found for this workspace`,
+          });
+          return;
+        }
+
+        const procsMeta = candidates.map((c) => ({
+          procId: c.procId,
+          alive: c.alive,
+          commandDisplay: c.commandDisplay ? redactTextLine(c.commandDisplay) : null,
+          startedAt: c.startedAt ?? null,
+        }));
+
+        if (action === "logs") {
+          if (!target) {
+            writeJson(res, 200, {
+              ok: true,
+              workspace_id: rawWorkspaceId,
+              slug: entry.slug,
+              proc_id: null,
+              command_display: null,
+              alive: false,
+              procs: procsMeta,
+              lines: [],
+              total_bytes: 0,
+            });
+            return;
+          }
+          try {
+            const readRes = await readTailLines(target.logPath, tail);
+            writeJson(res, 200, {
+              ok: true,
+              workspace_id: rawWorkspaceId,
+              slug: entry.slug,
+              proc_id: target.procId,
+              command_display: target.commandDisplay ? redactTextLine(target.commandDisplay) : null,
+              alive: target.alive,
+              procs: procsMeta,
+              lines: readRes.lines,
+              total_bytes: readRes.totalBytes,
+            });
+          } catch (error) {
+            writeJson(res, 500, {
+              ok: false,
+              error: "logs_read_failed",
+              message: sanitizeDiagnosticText(
+                error instanceof Error ? error.message : String(error),
+              ),
+            });
+          }
+          return;
+        }
+
+        // action === "logs_stream" (SSE)
+        if (sseClients.size + logSseStreams.size >= maxSseClients) {
+          writeJson(res, 429, {
+            ok: false,
+            error: "too_many_sse_clients",
+            message: `Maximum concurrent SSE client limit (${maxSseClients}) reached`,
+          });
+          return;
+        }
+
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.flushHeaders?.();
+
+        let streamClosed = false;
+        let followHandle: FollowRotatingLogHandle | null = null;
+        let streamKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+        const streamRecord = {
+          res,
+          close: (): void => {
+            if (streamClosed) {
+              return;
+            }
+            streamClosed = true;
+            if (streamKeepaliveTimer) {
+              clearInterval(streamKeepaliveTimer);
+              streamKeepaliveTimer = null;
+            }
+            if (followHandle) {
+              followHandle.close();
+              followHandle = null;
+            }
+            logSseStreams.delete(streamRecord);
+          },
+        };
+
+        logSseStreams.add(streamRecord);
+        const onClose = (): void => {
+          streamRecord.close();
+        };
+        req.once("close", onClose);
+        res.once("close", onClose);
+        res.once("error", onClose);
+
+        const metaPayload = {
+          workspace_id: rawWorkspaceId,
+          slug: entry.slug,
+          proc_id: target?.procId ?? null,
+          command_display: target?.commandDisplay ? redactTextLine(target.commandDisplay) : null,
+          alive: target?.alive ?? false,
+          procs: procsMeta,
+        };
+        if (!writeSseFrame(res, `event: meta\ndata: ${JSON.stringify(metaPayload)}\n\n`)) {
+          streamRecord.close();
+          return;
+        }
+
+        streamKeepaliveTimer = setInterval(() => {
+          if (streamClosed || !writeSseFrame(res, ": keepalive\n\n")) {
+            streamRecord.close();
+          }
+        }, keepaliveIntervalMs);
+        streamKeepaliveTimer.unref();
+
+        if (target && !streamClosed) {
+          try {
+            const handle = await followRotatingLog({
+              logPath: target.logPath,
+              tailLines: tail,
+              pollIntervalMs: 250,
+              keepAlive: false,
+              onLine: (line) => {
+                if (streamClosed) {
+                  return;
+                }
+                if (!writeSseFrame(res, `event: log\ndata: ${JSON.stringify({ line })}\n\n`)) {
+                  streamRecord.close();
+                }
+              },
+              onError: () => {
+                // Non-fatal transient read error on rotating file.
+              },
+            });
+            if (streamClosed) {
+              handle.close();
+            } else {
+              followHandle = handle;
+            }
+          } catch {
+            // Keep stream open with meta event if log file cannot be followed yet.
+          }
+        }
+        return;
+      }
+
+      if (action === "reset") {
+        const isPrimary = await resolveIsPrimaryWorkspace(entry);
+        if (isPrimary) {
+          writeJson(res, 403, {
+            ok: false,
+            error: "primary_lane_reset_forbidden",
+            message: "Resetting isolated state is forbidden on the primary worktree lane.",
+          });
+          return;
+        }
+
+        try {
+          const upResult = await runUpFn({
+            worktreePath: entry.worktree_path,
+            resetState: true,
+            registry: { stateDir: deps.stateDir, env: hostEnv },
+            env: hostEnv,
+            configDir: deps.configDir,
+            homeDir: deps.homeDir,
+            proxyManager,
+            driverRegistry: deps.driverRegistry,
+          });
+          doctorCache.delete(rawWorkspaceId);
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: upResult.slug,
+            slot: upResult.slot,
+            ports: upResult.ports,
+            states: projectStatesRecord(upResult.resources),
+            warnings: upResult.warnings.map(sanitizeDiagnosticText),
+          });
+        } catch (error) {
+          writeJson(res, 500, {
+            ok: false,
+            error: "reset_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
         return;
       }
 
@@ -953,6 +1445,10 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
           workspace_state: downResult.workspaceState,
           released_slot: downResult.releasedSlot,
           released_ports: downResult.releasedPorts,
+          stopped_procs: (downResult.stoppedProcs ?? []).map((p) => ({
+            ...p,
+            command_display: redactTextLine(p.command_display),
+          })),
           torn_down_states: projectStatesRecord(downResult.tornDownResources),
           kept_states: projectStatesRecord(downResult.keptResources),
           unregistered_aliases: downResult.unregisteredAliases,
@@ -978,6 +1474,17 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
 
   const dispose = async (): Promise<void> => {
     disposed = true;
+    for (const stream of Array.from(logSseStreams)) {
+      stream.close();
+      try {
+        if (!stream.res.writableEnded && !stream.res.destroyed) {
+          stream.res.end();
+        }
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    logSseStreams.clear();
     for (const client of Array.from(sseClients)) {
       try {
         if (!client.writableEnded && !client.destroyed) {
@@ -996,13 +1503,14 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
     handleRequest,
     dispose,
     getCsrfToken: () => csrfToken,
-    getActiveSseClientCount: () => sseClients.size,
+    getActiveSseClientCount: () => sseClients.size + logSseStreams.size,
+    getActiveLogWatcherCount: () => logSseStreams.size,
     isPortProbeTimerActive: () => portProbeTimer !== null,
     isStateWatcherActive: () => stateWatcher !== null,
     isTelemetrySubscriptionActive: () =>
       telemetryUnsubscribe !== null || standaloneTelemetryTimer !== null,
     getMetrics: () => ({
-      activeSseClients: sseClients.size,
+      activeSseClients: sseClients.size + logSseStreams.size,
       portProbeTimerActive: portProbeTimer !== null,
       keepaliveTimerActive: keepaliveTimer !== null,
       stateWatcherActive: stateWatcher !== null,
