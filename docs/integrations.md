@@ -4,14 +4,17 @@
 
 ## One-Command Global Agent Setup (`wtlane setup`)
 
-`wtlane setup` detects which AI coding agents are actually installed on your machine and registers the global `wtlane` Skill, the global multi-repo `wtlane mcp` server, and lightweight non-blocking (`advise`) hooks for Claude Code and Cursor in one pass.
+`wtlane setup` detects which AI coding agents are actually installed on your machine and registers the global `wtlane` Skill, the global multi-repo `wtlane mcp` server, and tiered **`guard`** hooks for Claude Code, Cursor, Codex CLI, Gemini CLI, and Antigravity in one pass.
 
 ```sh
 # Preview every planned change (zero writes, zero mutating CLI calls)
 wtlane setup --dry-run
 
-# Default: install global Skill + global MCP server + non-blocking (advise) hooks for detected agents
+# Default: install global Skill + global MCP server + tiered guard hooks for detected agents
 wtlane setup
+
+# Set global hook mode in ~/.config/wtlane/config.toml (guard default | advise | enforce)
+wtlane setup --hook-mode guard
 
 # Skip hooks and install only global Skill + global MCP server (never touches settings.json / hooks.json)
 wtlane setup --no-hooks
@@ -38,22 +41,22 @@ wtlane setup --uninstall
 ### Safety Guarantees
 
 - **Detect-Only**: Never creates `~/.cursor`, `~/.codeium`, `~/.codex`, etc. for agents that are not installed on your machine.
-- **Non-Blocking `advise` Hooks by Default (Easy Opt-Out)**: Default `wtlane setup` registers lightweight, fail-open, non-blocking (`advise`) hooks for Claude Code and Cursor. Prefer Skill + MCP only? Pass `--no-hooks` (or `--skills-only` / `--mcp-only`) and `wtlane setup` will never touch `settings.json` or `hooks.json`.
+- **Tiered `guard` Hooks by Default (Easy Opt-Out)**: Default `wtlane setup` registers fast, fail-open hooks in **`guard`** mode (blocking destructive DB/volume wipes in linked worktrees while keeping regular `dev`/`test` runs non-blocking). Pass `--no-hooks` to skip hooks, or `--hook-mode advise|guard|enforce` to customize.
 - **Automatic Backups & Atomic Writes**: Every modified existing file is backed up to `$WTLANE_STATE_DIR/backups/` (`0700` directory, `0600` backup files) before an atomic write.
 - **Zero Clobber**: Refuses to overwrite invalid JSON, JSONC files containing comments, or user-authored `[mcp_servers.wtlane]` TOML sections — instead skips safely and prints a manual snippet.
-- **Never Touches Global Git Hooks or `WorktreeCreate`**: Never modifies `git config --global core.hooksPath` and never registers Claude Code `WorktreeCreate`.
+- **Never Touches Global Git Hooks or Global `WorktreeCreate`**: Never modifies `git config --global core.hooksPath` and never writes `WorktreeCreate` into global `~/.claude/settings.json` (project-local opt-in is available via `wtlane init --with-claude` into `.claude/settings.local.json`).
 
 ### Supported Agents (7)
 
-| Agent                | Detection Signal                                  | Global Skill Target (symlink to `~/.agents/skills/wtlane`) | MCP Registration Strategy                                                                | Default `advise` Hooks (`--no-hooks` to skip)                              |
-| -------------------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| **Claude Code**      | `~/.claude` or `claude` in `PATH`                 | `~/.claude/skills/wtlane`                                  | `claude mcp add --scope user wtlane -- wtlane mcp` (fallback: `~/.claude.json`)          | `~/.claude/settings.json` (`SessionStart` + `PreToolUse` matcher `"Bash"`) |
-| **OpenAI Codex CLI** | `~/.codex` or `codex` in `PATH`                   | `~/.codex/skills/wtlane`                                   | `codex mcp add wtlane -- wtlane mcp` (fallback: managed block in `~/.codex/config.toml`) | —                                                                          |
-| **Cursor**           | `~/.cursor`                                       | `~/.cursor/skills/wtlane`                                  | Atomic merge into `~/.cursor/mcp.json` (`mcpServers.wtlane`)                             | `~/.cursor/hooks.json` (`beforeShellExecution`)                            |
-| **Gemini CLI**       | `~/.gemini/settings.json` or `gemini` in `PATH`   | `~/.gemini/skills/wtlane`                                  | `gemini mcp add --scope user wtlane wtlane mcp` (fallback: `~/.gemini/settings.json`)    | —                                                                          |
-| **Antigravity**      | `~/.gemini/config` or `~/.gemini/antigravity-cli` | `~/.gemini/config/skills/wtlane`                           | Atomic merge into `~/.gemini/config/mcp_config.json` (`mcpServers.wtlane`)               | —                                                                          |
-| **OpenCode**         | `~/.config/opencode` or `opencode` in `PATH`      | `~/.config/opencode/skills/wtlane`                         | Atomic merge into `~/.config/opencode/opencode.json` (`mcp.wtlane`)                      | —                                                                          |
-| **Windsurf**         | `~/.codeium/windsurf`                             | `~/.codeium/windsurf/skills/wtlane`                        | Atomic merge into `~/.codeium/windsurf/mcp_config.json` (`mcpServers.wtlane`)            | —                                                                          |
+| Agent                | Detection Signal                                  | Global Skill Target (symlink to `~/.agents/skills/wtlane`) | MCP Registration Strategy                                                                | Default `guard` Hooks (`--no-hooks` to skip)                                                     |
+| -------------------- | ------------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| **Claude Code**      | `~/.claude` or `claude` in `PATH`                 | `~/.claude/skills/wtlane`                                  | `claude mcp add --scope user wtlane -- wtlane mcp` (fallback: `~/.claude.json`)          | `~/.claude/settings.json` (`SessionStart` + `PreToolUse` matcher `"Bash"`)                       |
+| **OpenAI Codex CLI** | `~/.codex` or `codex` in `PATH`                   | `~/.codex/skills/wtlane`                                   | `codex mcp add wtlane -- wtlane mcp` (fallback: managed block in `~/.codex/config.toml`) | `~/.codex/hooks.json` (`PreToolUse` matcher `"Bash"`; run `/hooks` in Codex CLI to trust wtlane) |
+| **Cursor**           | `~/.cursor`                                       | `~/.cursor/skills/wtlane`                                  | Atomic merge into `~/.cursor/mcp.json` (`mcpServers.wtlane`)                             | `~/.cursor/hooks.json` (`beforeShellExecution` with Claude double-trigger deduplication)         |
+| **Gemini CLI**       | `~/.gemini/settings.json` or `gemini` in `PATH`   | `~/.gemini/skills/wtlane`                                  | `gemini mcp add --scope user wtlane wtlane mcp` (fallback: `~/.gemini/settings.json`)    | `~/.gemini/settings.json` (`BeforeTool` matcher `"run_shell_command"`, strict pure JSON stdout)  |
+| **Antigravity**      | `~/.gemini/config` or `~/.gemini/antigravity-cli` | `<base>/skills/wtlane`                                     | Atomic merge into `<base>/mcp_config.json` (`mcpServers.wtlane`)                         | `<base>/hooks.json` (`PreToolUse` `wtlane` node)                                                 |
+| **OpenCode**         | `~/.config/opencode` or `opencode` in `PATH`      | `~/.config/opencode/skills/wtlane`                         | Atomic merge into `~/.config/opencode/opencode.json` (`mcp.wtlane`)                      | —                                                                                                |
+| **Windsurf**         | `~/.codeium/windsurf`                             | `~/.codeium/windsurf/skills/wtlane`                        | Atomic merge into `~/.codeium/windsurf/mcp_config.json` (`mcpServers.wtlane`)            | —                                                                                                |
 
 ### Installing Only the Bundled `agentskills.io` Skill
 
@@ -139,27 +142,30 @@ args = ["mcp"]
 }
 ```
 
-## Lightweight Deterministic Agent Hooks (`wtlane hook`)
+## Tiered Deterministic Agent Hooks (`wtlane hook`)
 
-Installed by default via `wtlane setup` (pass `--no-hooks` to skip; `--with-hooks` remains accepted for backward compatibility), `wtlane` registers fast, deterministic, fail-open hooks that remind agents to wrap dev servers, database migrations, and Docker Compose startup with `wtlane exec -- <cmd>` inside linked git worktrees:
+Installed by default via `wtlane setup` (pass `--no-hooks` to skip), `wtlane` registers fast, deterministic, fail-open hooks across 5 agents:
 
-- `wtlane hook claude-session-start` — emits a 3-line read-only context reminder when a Claude Code session starts inside a linked git worktree (never blocks).
+- `wtlane hook claude-session-start` — emits a 3-line read-only context reminder on Claude Code `SessionStart` (never blocks).
 - `wtlane hook claude-pre-tool` — inspects Claude Code `PreToolUse` (`Bash`) payloads.
-- `wtlane hook cursor-before-shell` — inspects Cursor `beforeShellExecution` payloads.
+- `wtlane hook cursor-before-shell` — inspects Cursor `beforeShellExecution` payloads (with context-marker deduplication when Cursor imports Claude hooks).
+- `wtlane hook codex-pre-tool` — inspects Codex CLI `PreToolUse` (`Bash`) payloads (`~/.codex/hooks.json`; run `/hooks` in Codex CLI to trust `wtlane`).
+- `wtlane hook gemini-before-tool` — inspects Gemini CLI `BeforeTool` payloads (`~/.gemini/settings.json`), outputting strictly pure JSON on stdout.
+- `wtlane hook antigravity-pre-tool` — inspects Antigravity `PreToolUse` payloads (`<base>/hooks.json`).
 
 ### Performance, Safety & Modes
 
-- **`< 5ms` Fast Short-Circuit**: Walks upward from `cwd` using local `lstat` + bounded `.git` file header inspection only (zero `git` subprocesses). Non-Git directories, primary worktrees (`.git` directory), and Git submodules (`gitdir:` pointing to `.../modules/...`) exit `0` immediately; only real linked git worktrees (`gitdir:` pointing to `.../worktrees/<name>`) are evaluated.
-- **High-Confidence Matching Only**: Matches unwrapped dev servers (`pnpm/npm/yarn/bun dev`, `next dev`, `vite`, `uvicorn`, `flask run`, `go run`, `air`, `cargo run`, `mvn spring-boot:run`, `gradle bootRun`, `php artisan serve`, `mix phx.server`, `turbo dev`, `nx serve`, `make dev`, `just dev`, `tsx watch`, `nodemon`), DB migrations (`prisma migrate`, `drizzle-kit`, `alembic upgrade`, `goose up/down/reset`, `sqlx migrate/database`, `php artisan migrate`, `mix ecto.migrate`), integration/E2E test runners (`vitest`, `jest`, `pytest`, `go test`, `cargo test`, `playwright test`), and `docker compose up`. Benign static/read-only commands (`git`, `ls`, `rg`, `tsc`, `eslint`, `biome`, `go fmt/vet`, `cargo check/clippy/fmt`) and commands already wrapped with `wtlane exec` pass through silently.
-- **`advise` (Default) vs `enforce` (Opt-in)**: Configured via `~/.config/wtlane/config.toml` under `[hooks].mode`:
+- **`< 5ms` Fast Short-Circuit**: Walks upward from `cwd` using local `lstat` + bounded `.git` file header inspection only (zero `git` subprocesses). Non-Git directories, primary worktrees, and Git submodules exit `0` immediately.
+- **Tiered `guard` (Default) vs `advise` vs `enforce`**: Configured via `~/.config/wtlane/config.toml` under `[hooks].mode` (or `wtlane setup --hook-mode <mode>`):
+  - **`guard` (default)**: Denies high-risk destructive commands (`prisma migrate reset`, `prisma db push --force-reset`, `drizzle-kit push`, `dropdb`, `rails db:reset/drop/purge`, `mix ecto.reset/drop`, `alembic downgrade`, `php artisan migrate:fresh/refresh/reset|db:wipe`, `sqlx database drop/reset`, `goose reset/down`, `docker compose down -v/--volumes`, `pnpm/npm/yarn/bun [run] db:reset`) in linked worktrees with an exact `wtlane exec -- <cmd>` rewrite, while keeping normal `dev`/`test`/`compose up` commands non-blocking (`advise`).
+  - **`advise`**: Non-blocking recommendations for all matched commands.
+  - **`enforce`**: Denies all unwrapped matched commands in linked worktrees.
+- **Escape Hatch & Fail-Open**: Set `WTLANE_HOOK_DISABLE=1` or `WTLANE_BYPASS_HOOK=1` to bypass hooks silently (`exit 0`). Any malformed stdin or unexpected runtime error exits `0` immediately without stalling your agent session.
 
-  ```toml
-  [hooks]
-  mode = "advise" # default (non-blocking); set "enforce" to deny unwrapped commands with rewrite hint
-  ```
-- **Escape Hatch**: Set `WTLANE_HOOK_DISABLE=1` or `WTLANE_BYPASS_HOOK=1` to bypass hooks silently (`exit 0`).
-- **Fail-Open**: Any invalid JSON stdin or unexpected runtime error exits `0` immediately without stalling your agent session.
-- **Cursor + Claude Code Note**: When both Claude Code and Cursor are installed and hooks are enabled (the default in `wtlane setup`), `wtlane setup` warns that Cursor's third-party Claude Code hook import may trigger hooks twice. Disable third-party hook import in Cursor settings if you see duplicate hook messages (or skip hooks with `--no-hooks`).
+## Opt-in Native Worktree Bridges (Claude Code & Cursor)
+
+- **Claude Code (`wtlane init --with-claude`)**: Non-destructively merges project-local `.claude/settings.local.json` (never global `~/.claude/settings.json`) with `WorktreeCreate` (`wtlane hook claude-worktree-create`) and `WorktreeRemove` (`wtlane hook claude-worktree-remove`). `claude-worktree-create` redirects all `git worktree add` and `wtlane up` diagnostics to `stderr`, emitting strictly a single normalized absolute path line on `stdout` on success (and empty `stdout` + non-zero exit on error).
+- **Cursor (`wtlane init --with-cursor`)**: Non-destructively merges project-local `.cursor/worktrees.json`, idempotently appending `"wtlane up --worktree . --non-interactive"` to `setup-worktree-unix` while preserving all existing commands and keys (refuses to overwrite malformed JSON).
 
 ## Lightweight `wtlane wt` Wrapper
 
@@ -195,18 +201,18 @@ pre-remove = "wtlane down"
 
 When you run `wt switch --create feat/search`, Worktrunk calls `wtlane up` inside the new worktree, allocating deterministic ports, cloning/isolating state, configuring isolated env, and registering `.localhost` routes. When you run `wt remove`, Worktrunk calls `wtlane down` to tear everything down cleanly.
 
-## `portless` & Built-in Proxy (`:1355`)
+## `portless` Chain Mode & Optional Built-in TLS (`:1355`)
 
 In `[proxy].mode = "auto"` (the default):
 
 1. `wtlane` probes `node_modules/.bin/portless` and `PATH` (without shell interpolation).
-2. If `portless` is **already running** (for example on HTTPS port `443` or HTTP port `1355`), `wtlane` reuses it without restarting it and renders `{{routes.<name>.url}}` using the active protocol and port.
-3. If `portless` is installed and stopped, `wtlane` starts it non-privileged (`portless proxy start --port <port>`).
-4. If `portless` is not installed or unavailable, `wtlane` seamlessly starts its built-in pure-Node HTTP/1.1 + WebSocket/HMR reverse proxy on `127.0.0.1:1355` (controlled over a `0600` Unix Domain Socket in `$WTLANE_STATE_DIR/proxy.sock`).
+2. If `portless` is available, **`portless_telemetry = "chain"`** (default) starts a lightweight loopback HTTP/WS telemetry relay (preferring `:13558`, falling back to an ephemeral loopback port—never touching `portless`'s `:1355`) and registers `portless alias <sub.localhost> <relayPort> --force`. Traffic flows `https://<sub.localhost>` → `portless` → `wtlane` relay → app, delivering `:443` HTTPS **and** live Control Tower telemetry with `508 Loop Detected` protection (`X-Wtlane-Hop: 1`), `X-Forwarded-Proto: https` preservation, `X-Forwarded-Host` fallback, and automatic self-healing fallback to `"direct"` if the relay cannot start.
+3. If `portless` is not installed, `wtlane` runs its built-in pure-Node HTTP/1.1 + WebSocket/HMR reverse proxy on `127.0.0.1:1355`. Enable optional HTTPS + WSS anytime with `wtlane proxy start --tls mkcert` (uses host `mkcert` into `$WTLANE_STATE_DIR/certs/` at `0o700`/`0o600`; never builds a custom OS Root CA) or `wtlane proxy start --tls custom --tls-cert <pem> --tls-key <key>`.
 
 Inspect proxy status and fallback details anytime:
 
 ```sh
+wtlane proxy start [--tls [mkcert|custom]]
 wtlane proxy status
 wtlane proxy logs --lines 50
 wtlane proxy stop
@@ -216,16 +222,16 @@ wtlane proxy stop
 
 `wtlane` ships two zero-dependency observability surfaces for managing parallel lanes across repositories:
 
-- **`wtlane ui`** — local single-page Web Control Tower with live SSE port probes, clickable `.localhost` routes, sanitized proxy traffic stream, read-only Doctor drawer, controlled lane stop (`--keep-state`), and GC preview/reclaim.
-- **`wtlane top`** — live zero-dependency terminal dashboard (`wtlane top [--repo] [--once] [--interval <ms>] [--json]`).
+- **`wtlane ui`** — local single-page Web Control Tower (`< 35 KB`, zero `innerHTML`, zero external CDNs) with live SSE port probes, managed process pills, clickable `.localhost` routes, sanitized proxy traffic stream, **Redacted SSE Log Drawer**, **Reset DB** (hard `403` on primary lanes), **Copy Non-Secret Env Snippet**, **Stop Lane** (zero-zombie PGID teardown), read-only Doctor drawer, and GC preview/reclaim.
+- **`wtlane top`** — live interactive zero-dependency terminal dashboard (`↑/↓/j/k` navigate, `l`/`Enter` view logs, `d` stop lane, `g` trigger GC).
 
 ### `wtlane ui` Hosting Modes
 
-| Proxy Mode / Flags                            | Control Tower URL                    | Lifecycle & Notes                                                                                                                                                    |
-| --------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `builtin` (default fallback `:1355` HTTP)     | `http://wtlane.localhost:1355/`      | Embedded inside the built-in local HTTP proxy with zero extra process and real-time traffic telemetry (`wtlane ui --stop` preserves the proxy).                      |
-| `portless` (portless HTTPS when enabled)      | `http(s)://wtlane.localhost:<port>/` | Runs a detached loopback UI server + `portless alias wtlane <uiPort> --force`; live Control Tower traffic stream is currently shown as unavailable under `portless`. |
-| `--port <n>`, `--foreground`, or `mode="off"` | `http://127.0.0.1:<uiPort>/`         | Strictly binds loopback `127.0.0.1`; `--foreground` refuses to overwrite a running background UI daemon until `wtlane ui --stop`.                                    |
+| Proxy Mode / Flags                            | Control Tower URL                    | Lifecycle & Notes                                                                                                                                                                 |
+| --------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `builtin` (HTTP or `--tls mkcert\|custom`)    | `http(s)://wtlane.localhost:1355/`   | Embedded inside the built-in proxy with zero extra process and real-time traffic telemetry (`wtlane ui --stop` preserves the proxy).                                              |
+| `portless` (Chain Mode default)               | `http(s)://wtlane.localhost:<port>/` | Runs a detached loopback UI server + `portless alias wtlane <uiPort> --force`; receives live traffic telemetry via the `portless` Chain Mode relay (`direct` disables telemetry). |
+| `--port <n>`, `--foreground`, or `mode="off"` | `http://127.0.0.1:<uiPort>/`         | Strictly binds loopback `127.0.0.1`; `--foreground` refuses to overwrite a running background UI daemon until `wtlane ui --stop`.                                                 |
 
 ### Security Guardrails
 

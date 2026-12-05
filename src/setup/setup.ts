@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { CliError } from "../cli/output.js";
+import { HOOK_MODES, type HookMode, WTLANE_CONFIG_VERSION } from "../config/constants.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { resolveBundledSkillPath } from "../utils/skill.js";
-import type { StatePathOptions } from "../utils/xdg.js";
+import { resolveGlobalConfigPath, type StatePathOptions } from "../utils/xdg.js";
 import {
   type AgentSpec,
   buildAgentSpecs,
@@ -16,12 +18,22 @@ import {
 } from "./agents.js";
 import { createConfigBackup } from "./backup.js";
 import {
+  CODEX_HOOKS_TRUST_HINT,
+  inspectAntigravityHooksInstalled,
   inspectClaudeHooksInstalled,
+  inspectCodexHooksInstalled,
   inspectCursorHooksInstalled,
+  inspectGeminiHooksInstalled,
+  installAntigravityHooks,
   installClaudeHooks,
+  installCodexHooks,
   installCursorHooks,
+  installGeminiHooks,
+  uninstallAntigravityHooks,
   uninstallClaudeHooks,
+  uninstallCodexHooks,
   uninstallCursorHooks,
+  uninstallGeminiHooks,
 } from "./hooks-config.js";
 import {
   isPlainObject,
@@ -108,10 +120,110 @@ export function validateSetupOptions(options: SetupOptions): readonly AgentId[] 
   if (options.withHooks && options.noHooks) {
     throw new CliError(
       "INVALID_ARGUMENT",
-      "Cannot combine --with-hooks and --no-hooks. Non-blocking (advise) hooks are enabled by default; pass --no-hooks to skip installing hooks.",
+      "Cannot combine --with-hooks and --no-hooks. Tiered guard hooks are enabled by default; pass --no-hooks to skip installing hooks.",
+    );
+  }
+  if (
+    options.hookMode !== undefined &&
+    !(HOOK_MODES as readonly string[]).includes(options.hookMode)
+  ) {
+    throw new CliError(
+      "INVALID_ARGUMENT",
+      `Unsupported --hook-mode "${String(options.hookMode)}". Supported modes: ${HOOK_MODES.join(", ")}`,
     );
   }
   return parseAgentFilter(options.agents);
+}
+
+async function persistGlobalHookMode(options: {
+  readonly hookMode: HookMode;
+  readonly env: NodeJS.ProcessEnv;
+  readonly homeDir: string;
+  readonly configDir?: string;
+  readonly dryRun: boolean;
+  readonly stateOpts: StatePathOptions;
+}): Promise<{
+  readonly action: SetupActionItem;
+  readonly backupPath?: string;
+}> {
+  const configPath = resolveGlobalConfigPath({
+    env: options.env,
+    homeDir: options.homeDir,
+    ...(options.configDir ? { configDir: options.configDir } : {}),
+  });
+  const existing = await readFileIfExists(configPath);
+  let parsed: Record<string, unknown> = { version: WTLANE_CONFIG_VERSION };
+  if (existing !== null && existing.trim().length > 0) {
+    try {
+      const raw = parseToml(existing);
+      if (isPlainObject(raw)) {
+        parsed = { ...raw };
+      }
+    } catch {
+      return {
+        action: {
+          agent: "canonical",
+          component: "hooks",
+          status: "skipped",
+          target: configPath,
+          method: "file",
+          message: `Skipped updating [hooks].mode in ${configPath}: existing file has invalid TOML.`,
+        },
+      };
+    }
+  }
+
+  const existingHooks = isPlainObject(parsed.hooks) ? { ...parsed.hooks } : {};
+  if (existingHooks.mode === options.hookMode) {
+    return {
+      action: {
+        agent: "canonical",
+        component: "hooks",
+        status: "unchanged",
+        target: configPath,
+        method: "file",
+        message: `Global hook mode is already "${options.hookMode}" in ${configPath}`,
+      },
+    };
+  }
+
+  if (options.dryRun) {
+    return {
+      action: {
+        agent: "canonical",
+        component: "hooks",
+        status: "planned",
+        target: configPath,
+        method: "file",
+        message: `Would set [hooks].mode = "${options.hookMode}" in ${configPath}`,
+      },
+    };
+  }
+
+  let backupPath: string | undefined;
+  if (existing !== null) {
+    backupPath = await createConfigBackup(configPath, options.stateOpts);
+  }
+
+  if (parsed.version === undefined) {
+    parsed.version = WTLANE_CONFIG_VERSION;
+  }
+  existingHooks.mode = options.hookMode;
+  parsed.hooks = existingHooks;
+
+  await writeFileAtomic(configPath, `${stringifyToml(parsed).trimEnd()}\n`, { mode: 0o644 });
+  return {
+    action: {
+      agent: "canonical",
+      component: "hooks",
+      status: existing !== null ? "updated" : "installed",
+      target: configPath,
+      method: "file",
+      ...(backupPath ? { backupPath } : {}),
+      message: `Set global [hooks].mode = "${options.hookMode}" in ${configPath}`,
+    },
+    ...(backupPath ? { backupPath } : {}),
+  };
 }
 
 const defaultSymlinkCreator: SymlinkCreator = async (target, linkPath) => {
@@ -682,6 +794,22 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
     }
   }
 
+  // Persist explicit --hook-mode to global config.toml when requested
+  if (options.hookMode) {
+    const modeRes = await persistGlobalHookMode({
+      hookMode: options.hookMode,
+      env,
+      homeDir,
+      ...(options.configDir ? { configDir: options.configDir } : {}),
+      dryRun,
+      stateOpts,
+    });
+    actions.push(modeRes.action);
+    if (modeRes.backupPath) {
+      backups.push(modeRes.backupPath);
+    }
+  }
+
   if (detectedList.length === 0) {
     return {
       mode: "install",
@@ -928,16 +1056,24 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
       }
     }
 
-    // 2c. Lightweight non-blocking (advise) Hooks (enabled by default unless --no-hooks, --skills-only, or --mcp-only)
+    // 2c. Tiered guard Hooks (enabled by default unless --no-hooks, --skills-only, or --mcp-only)
     if (installHooks && spec.hooksPath) {
-      if (spec.id === "claude") {
-        const hookRes = await installClaudeHooks({
+      const hookInstallers = {
+        claude: installClaudeHooks,
+        cursor: installCursorHooks,
+        codex: installCodexHooks,
+        gemini: installGeminiHooks,
+        antigravity: installAntigravityHooks,
+      } as const;
+      const installer = hookInstallers[spec.id as keyof typeof hookInstallers];
+      if (installer) {
+        const hookRes = await installer({
           filePath: spec.hooksPath,
           dryRun,
           stateOpts,
         });
         actions.push({
-          agent: "claude",
+          agent: spec.id,
           component: "hooks",
           status: hookRes.status,
           target: spec.hooksPath,
@@ -949,52 +1085,24 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
         if (hookRes.backupPath) {
           backups.push(hookRes.backupPath);
         }
-        if (
+        const hookActive =
           hookRes.status === "installed" ||
           hookRes.status === "updated" ||
           hookRes.status === "unchanged" ||
-          hookRes.status === "planned"
-        ) {
+          hookRes.status === "planned";
+        if (spec.id === "claude" && hookActive) {
           claudeHooksActiveInRun = true;
         }
+        if (spec.id === "cursor" && hookActive) {
+          cursorHooksActiveInRun = true;
+        }
         if (
-          !dryRun &&
+          spec.id === "codex" &&
           (hookRes.status === "installed" ||
             hookRes.status === "updated" ||
-            hookRes.status === "unchanged")
+            hookRes.status === "planned")
         ) {
-          updatedHooks = {
-            path: spec.hooksPath,
-            events: [...hookRes.events],
-            installedAt: prevEntry.hooks?.installedAt ?? nowIso,
-          };
-        }
-      } else if (spec.id === "cursor") {
-        const hookRes = await installCursorHooks({
-          filePath: spec.hooksPath,
-          dryRun,
-          stateOpts,
-        });
-        actions.push({
-          agent: "cursor",
-          component: "hooks",
-          status: hookRes.status,
-          target: spec.hooksPath,
-          method: "file",
-          ...(hookRes.backupPath ? { backupPath: hookRes.backupPath } : {}),
-          message: hookRes.message,
-          ...(hookRes.manualSnippet ? { manualSnippet: hookRes.manualSnippet } : {}),
-        });
-        if (hookRes.backupPath) {
-          backups.push(hookRes.backupPath);
-        }
-        if (
-          hookRes.status === "installed" ||
-          hookRes.status === "updated" ||
-          hookRes.status === "unchanged" ||
-          hookRes.status === "planned"
-        ) {
-          cursorHooksActiveInRun = true;
+          warnings.push(CODEX_HOOKS_TRUST_HINT);
         }
         if (
           !dryRun &&
@@ -1135,35 +1243,22 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
 
     // 1. Uninstall hooks if present in manifest
     if (entry.hooks && uninstallHooks) {
-      if (agentId === "claude") {
-        const res = await uninstallClaudeHooks({
+      const hookUninstallers = {
+        claude: uninstallClaudeHooks,
+        cursor: uninstallCursorHooks,
+        codex: uninstallCodexHooks,
+        gemini: uninstallGeminiHooks,
+        antigravity: uninstallAntigravityHooks,
+      } as const;
+      const uninstaller = hookUninstallers[agentId as keyof typeof hookUninstallers];
+      if (uninstaller) {
+        const res = await uninstaller({
           filePath: entry.hooks.path,
           dryRun,
           stateOpts,
         });
         actions.push({
-          agent: "claude",
-          component: "hooks",
-          status: res.status,
-          target: entry.hooks.path,
-          method: "file",
-          ...(res.backupPath ? { backupPath: res.backupPath } : {}),
-          message: res.message,
-        });
-        if (res.backupPath) {
-          backups.push(res.backupPath);
-        }
-        if (!dryRun && (res.status === "removed" || res.status === "unchanged")) {
-          remainingHooks = undefined;
-        }
-      } else if (agentId === "cursor") {
-        const res = await uninstallCursorHooks({
-          filePath: entry.hooks.path,
-          dryRun,
-          stateOpts,
-        });
-        actions.push({
-          agent: "cursor",
+          agent: agentId,
           component: "hooks",
           status: res.status,
           target: entry.hooks.path,
@@ -1658,24 +1753,25 @@ export async function runSetupStatus(options: SetupOptions = {}): Promise<SetupS
 
     // Inspect hooks status
     let hooksEntry: AgentStatusEntry["hooks"];
-    if (!spec.hooksPath) {
+    const hookInspectors = {
+      claude: inspectClaudeHooksInstalled,
+      cursor: inspectCursorHooksInstalled,
+      codex: inspectCodexHooksInstalled,
+      gemini: inspectGeminiHooksInstalled,
+      antigravity: inspectAntigravityHooksInstalled,
+    } as const;
+    const inspector = spec.hooksPath
+      ? hookInspectors[spec.id as keyof typeof hookInspectors]
+      : undefined;
+    if (!spec.hooksPath || !inspector) {
       hooksEntry = { supported: false, status: "not_supported" };
-    } else if (spec.id === "claude") {
-      const installed = await inspectClaudeHooksInstalled(spec.hooksPath);
-      hooksEntry = {
-        supported: true,
-        status: installed ? "installed" : "not_installed",
-        path: spec.hooksPath,
-      };
-    } else if (spec.id === "cursor") {
-      const installed = await inspectCursorHooksInstalled(spec.hooksPath);
-      hooksEntry = {
-        supported: true,
-        status: installed ? "installed" : "not_installed",
-        path: spec.hooksPath,
-      };
     } else {
-      hooksEntry = { supported: false, status: "not_supported" };
+      const installed = await inspector(spec.hooksPath);
+      hooksEntry = {
+        supported: true,
+        status: installed ? "installed" : "not_installed",
+        path: spec.hooksPath,
+      };
     }
 
     agents.push({

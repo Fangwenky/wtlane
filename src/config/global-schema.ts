@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
 import {
+  DEFAULT_HOOK_MODE,
   DEFAULT_PORT_POOL,
   DEFAULT_PROXY_DOMAIN,
   DEFAULT_PROXY_MODE,
@@ -67,7 +68,7 @@ export const globalZeroConfigSchema = z
 
 export const globalHooksConfigSchema = z
   .object({
-    mode: z.enum(HOOK_MODES).default("advise"),
+    mode: z.enum(HOOK_MODES).default(DEFAULT_HOOK_MODE),
   })
   .strict();
 

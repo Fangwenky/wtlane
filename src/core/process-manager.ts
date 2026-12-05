@@ -939,16 +939,13 @@ export async function listWorkspaceLogCandidates(
   const validWorkspaceId = assertValidWorkspaceId(workspaceId);
   const byProcId = new Map<string, WorkspaceLogCandidate>();
 
-  let realLogsDir: string | null = null;
-  try {
-    realLogsDir = await verifyExistingWorkspaceSubdir(
-      validWorkspaceId,
-      WORKSPACE_LOGS_DIRNAME,
-      options,
-    );
-  } catch {
-    realLogsDir = null;
-  }
+  // Only fall back to resolving the future path when logs/ does not exist yet (`null`).
+  // Never swallow `XdgPathSecurityError` (e.g. symlink tampering on logs/).
+  const realLogsDir = await verifyExistingWorkspaceSubdir(
+    validWorkspaceId,
+    WORKSPACE_LOGS_DIRNAME,
+    options,
+  );
 
   const tracked = await listManagedProcessesWithStatus(validWorkspaceId, options);
   for (const item of tracked) {

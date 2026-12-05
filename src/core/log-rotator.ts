@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
-import { createRedactingLineSplitter, redactText, redactTextLine } from "../utils/redact.js";
+import { createRedactingLineSplitter, redactText } from "../utils/redact.js";
 import { XdgPathSecurityError } from "../utils/xdg.js";
 
 /** Default per-file size limit: 2 MB (two files max = 4 MB total per process). */
@@ -313,23 +313,27 @@ export async function followRotatingLog(
   let timer: ReturnType<typeof setInterval> | null = null;
   let currentIno: number | null = null;
   let currentOffset = 0;
-  let partialLine = "";
+
+  const createLineSplitter = () =>
+    createRedactingLineSplitter((lineWithNewline) => {
+      if (closed) {
+        return;
+      }
+      const stripped = lineWithNewline.endsWith("\r\n")
+        ? lineWithNewline.slice(0, -2)
+        : lineWithNewline.endsWith("\n")
+          ? lineWithNewline.slice(0, -1)
+          : lineWithNewline;
+      options.onLine(stripped);
+    });
+
+  let lineSplitter = createLineSplitter();
 
   const emitTextDelta = (delta: string): void => {
     if (closed || delta.length === 0) {
       return;
     }
-    partialLine += delta;
-    let nlIdx = partialLine.indexOf("\n");
-    while (nlIdx !== -1) {
-      const hasCr = nlIdx > 0 && partialLine.charCodeAt(nlIdx - 1) === 0x0d;
-      const rawLine = hasCr ? partialLine.slice(0, nlIdx - 1) : partialLine.slice(0, nlIdx);
-      partialLine = partialLine.slice(nlIdx + 1);
-      if (!closed) {
-        options.onLine(redactTextLine(rawLine));
-      }
-      nlIdx = partialLine.indexOf("\n");
-    }
+    lineSplitter.push(delta);
   };
 
   const cleanup = (): void => {
@@ -447,10 +451,9 @@ export async function followRotatingLog(
         }
 
         // Flush any partial line carried over from the old file before reading the new inode.
-        if (partialLine.length > 0 && !closed) {
-          const flushed = partialLine;
-          partialLine = "";
-          options.onLine(redactTextLine(flushed));
+        if (!closed) {
+          lineSplitter.flush();
+          lineSplitter = createLineSplitter();
         }
 
         currentIno = activeStat.ino;

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, symlink } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -261,5 +261,50 @@ describe("log-rotator & red-team credential redaction", () => {
     const result = emitted.join("");
     expect(result).toBe(original);
     expect(result).not.toContain("\uFFFD");
+  });
+
+  it("redacts unredacted multi-line PEM private keys appended externally while followRotatingLog is tailing", async () => {
+    const dir = await makeTempDir();
+    const logPath = path.join(dir, "external.log");
+    await writeFile(logPath, "initial-line\n", "utf8");
+
+    const received: string[] = [];
+    const handle = await followRotatingLog({
+      logPath,
+      tailLines: 10,
+      pollIntervalMs: 30,
+      onLine: (line) => received.push(line),
+    });
+
+    try {
+      const secretBody1 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjSecretLineOne";
+      const secretBody2 = "AgEAAoIBAQC7ExternalAppendedPrivateKeyBodyLineTwo";
+      const pemPayload = [
+        "before-external-pem",
+        "-----BEGIN PRIVATE KEY-----",
+        secretBody1,
+        secretBody2,
+        "-----END PRIVATE KEY-----",
+        "after-external-pem",
+        "",
+      ].join("\n");
+
+      await appendFile(logPath, pemPayload, "utf8");
+
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && !received.includes("after-external-pem")) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(received).toContain("before-external-pem");
+      expect(received).toContain("after-external-pem");
+      const allOutput = received.join("\n");
+      expect(allOutput).not.toContain(secretBody1);
+      expect(allOutput).not.toContain(secretBody2);
+      expect(allOutput).not.toContain("BEGIN PRIVATE KEY");
+      expect(allOutput).toContain(REDACTED_PLACEHOLDER);
+    } finally {
+      handle.close();
+    }
   });
 });

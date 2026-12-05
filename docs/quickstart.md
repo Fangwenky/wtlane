@@ -1,6 +1,6 @@
 # Quickstart Guide
 
-_Git for humans, wtlane for Agents. Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, zero collisions._
+_Git for humans, wtlane for Agents. Parallel agents. Zero collisions. Zero zombies._
 
 Get parallel git worktrees running with isolated ports, databases, Docker Compose stacks, and `.localhost` URLs in under a minute — **even in repositories with no `wtlane.toml`**.
 
@@ -9,8 +9,8 @@ Get parallel git worktrees running with isolated ports, databases, Docker Compos
 - **Supported platforms:** **macOS**, **Linux**, and **WSL2** _(native Windows support is on the roadmap)_
 - **Node.js >= 22.12.0**
 - **Git** with worktree support
-- Optional: **Docker Desktop / Docker Engine** with Docker Compose `>= 2.20.0` (required for `[state.*]` `docker-compose` `!override` support)
-- Optional: [**Worktrunk**](https://github.com/max-sixty/worktrunk) (`wt`) and [**portless**](https://github.com/vercel-labs/portless) (for portless HTTPS; note that Control Tower live traffic telemetry runs in built-in `:1355` HTTP mode and is currently shown as unavailable under `portless`)
+- Optional: **Docker Desktop / Docker Engine** with Docker Compose `>= 2.24.4` recommended (`>= 2.20.0` minimum; `2.24.4+` enables `!reset null` for `container_name`)
+- Optional: [**Worktrunk**](https://github.com/max-sixty/worktrunk) (`wt`) and [**portless**](https://github.com/vercel-labs/portless) (with `portless_telemetry = "chain"` enabled by default so Control Tower receives live traffic telemetry alongside `:443` HTTPS; or run built-in `:1355` with optional `wtlane proxy start --tls mkcert`)
 
 ## 1. Install `wtlane` Globally (Once Per Machine)
 
@@ -34,14 +34,17 @@ wtlane --version
 
 ## 2. Connect Your AI Coding Agents Once (`wtlane setup`)
 
-Run `wtlane setup` once to detect every coding agent installed on your machine (Claude Code, OpenAI Codex CLI, Cursor, Gemini CLI, Antigravity, OpenCode, Windsurf) and register the global `wtlane` Skill, global multi-repo MCP server, and lightweight non-blocking (`advise`) hooks for Claude Code and Cursor — without touching existing configs or creating directories for uninstalled agents:
+Run `wtlane setup` once to detect every coding agent installed on your machine (Claude Code, OpenAI Codex CLI, Cursor, Gemini CLI, Antigravity, OpenCode, Windsurf) and register the global `wtlane` Skill, global multi-repo MCP server, and tiered **`guard`** hooks for Claude Code, Cursor, Codex CLI, Gemini CLI, and Antigravity — without touching existing configs or creating directories for uninstalled agents:
 
 ```sh
 # Preview changes without writing any files
 wtlane setup --dry-run
 
-# Install global Skill + global multi-repo MCP server + default non-blocking (advise) hooks
+# Install global Skill + global multi-repo MCP server + default tiered guard hooks
 wtlane setup
+
+# Optionally switch global hook mode (guard default | advise | enforce)
+wtlane setup --hook-mode guard
 
 # Verify PATH reachability, Skill sync, and MCP/Hook status
 wtlane setup --status
@@ -75,12 +78,16 @@ wtlane config show --worktree ../my-app-feat-a
 # Inspect allocated ports, routes, and status
 wtlane status
 
-# Launch dev servers, tests, or scripts with isolated env injected in-memory
-wtlane exec --worktree ../my-app-feat-a -- pnpm dev
-wtlane exec --worktree ../my-app-feat-b -- pnpm dev
+# Launch dev servers under zero-zombie PGID tracking (foreground, --daemon, or -i TTY)
+wtlane exec --worktree ../my-app-feat-a --daemon -- pnpm dev
+wtlane exec --worktree ../my-app-feat-b --daemon -- pnpm dev
+
+# Inspect managed processes and stream redacted rotating logs
+wtlane ps --all
+wtlane logs --worktree ../my-app-feat-a --follow
 ```
 
-Pass `--no-up` to `wtlane wt add` if you only want to create the worktree without provisioning yet.
+Pass `--no-up` to `wtlane wt add` if you only want to create the worktree without provisioning yet, or `--skip-bootstrap` to skip automatic `.worktreeinclude` / CoW `node_modules` hydration. If a repository defines custom lifecycle hooks in `wtlane.toml`, approve them once with `wtlane trust`.
 
 ### Using Plain `git worktree`
 
@@ -149,14 +156,14 @@ wtlane exec -- npm run dev
 Monitor every active worktree lane, TCP port health probe, `.localhost` route, isolated state summary, and sanitized proxy request stream across all repositories on your machine:
 
 ```sh
-# Open the built-in zero-dependency Web Control Tower (http://wtlane.localhost:1355)
+# Open the built-in zero-dependency Web Control Tower (SSE redacted logs, Reset DB, Copy Env, Stop Lane, GC)
 wtlane ui
 
 # Print the URL without opening a browser, or stop a standalone UI daemon
 wtlane ui --no-open
 wtlane ui --stop
 
-# Zero-dependency live terminal dashboard (interactive TTY, or single snapshot with --once)
+# Zero-dependency live terminal dashboard (interactive keys: j/k navigate, l/Enter logs, d stop lane, g gc)
 wtlane top
 wtlane top --repo --once
 ```

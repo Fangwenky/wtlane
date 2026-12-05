@@ -4,7 +4,11 @@ import { access, open, readFile, unlink } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_PROXY_PORT } from "../config/constants.js";
+import {
+  DEFAULT_CHAIN_RELAY_PORT,
+  DEFAULT_PROXY_PORT,
+  type ProxyTlsMode,
+} from "../config/constants.js";
 import type { ProxyConfig } from "../config/schema.js";
 import { isProcessAlive, withFileLock } from "../core/lock.js";
 import { isPortAvailable } from "../core/ports.js";
@@ -16,10 +20,11 @@ import {
   resolveProxySockPath,
   resolveStateDir,
 } from "../utils/xdg.js";
-import { type ProxyPidMetadata, readProxyPidMetadata } from "./daemon.js";
+import { type ProxyDaemonRole, type ProxyPidMetadata, readProxyPidMetadata } from "./daemon.js";
 import { ProxyError } from "./errors.js";
 import type { ProxyMemoryRoute } from "./server.js";
 import type { ProxyTelemetryRecord, ProxyTelemetrySnapshot } from "./telemetry.js";
+import { resolveProxyTlsCredentials, resolveProxyTlsMode } from "./tls.js";
 import {
   assertValidSubdomain,
   assertValidUnixSocketPath,
@@ -29,6 +34,7 @@ import {
   type ProxyBackendStatus,
   type ProxyContext,
   type ProxyDetectResult,
+  type ProxyProtocol,
   type ProxyRegisterResult,
   type ProxyRoutesRegistration,
   type ProxyRoutesUnregistration,
@@ -41,6 +47,9 @@ export interface ProxyHealthResponse {
   readonly ok: boolean;
   readonly pid: number;
   readonly port: number;
+  readonly protocol?: ProxyProtocol;
+  readonly tlsMode?: ProxyTlsMode;
+  readonly role?: ProxyDaemonRole;
   readonly token: string;
   readonly startedAt: string;
   readonly uptimeMs: number;
@@ -450,22 +459,32 @@ export class BuiltinProxyBackend implements ProxyBackend {
       return {
         available: true,
         running: true,
-        protocol: "http",
+        protocol: health.protocol ?? "http",
         port: health.port,
         pid: health.pid,
         activeRoutes: health.activeRoutes,
         uptimeMs: health.uptimeMs,
       };
     }
+    const configuredProtocol: ProxyProtocol =
+      resolveProxyTlsMode(config) !== "off" ? "https" : "http";
     return {
       available: true,
       running: false,
-      protocol: "http",
+      protocol: configuredProtocol,
       port: config.port,
     };
   }
 
-  async ensureStarted(config: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyStartedInfo> {
+  /**
+   * Starts (or reuses) a lightweight HTTP/WS loopback telemetry relay daemon for
+   * `portless` Chain Mode. Prefers `13558`, falling back to an OS-assigned
+   * ephemeral loopback port (`0`) on collision — never touching portless's `:1355`.
+   */
+  async ensureChainRelayStarted(
+    ctx: ProxyContext = {},
+    options: { readonly preferredPort?: number } = {},
+  ): Promise<{ readonly port: number; readonly pid: number; readonly reusedExisting: boolean }> {
     const env = ctx.env ?? process.env;
     const stateDir = await ensureStateDir(resolveStateDir({ stateDir: ctx.stateDir, env }));
     const sockPath = resolveProxySockPath({ stateDir });
@@ -478,19 +497,166 @@ export class BuiltinProxyBackend implements ProxyBackend {
     return withFileLock(
       lockPath,
       async () => {
+        const existingHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
+        if (
+          existingHealth &&
+          isProcessAlive(existingHealth.pid) &&
+          (existingHealth.protocol ?? "http") === "http" &&
+          existingHealth.role === "chain-relay"
+        ) {
+          return {
+            port: existingHealth.port,
+            pid: existingHealth.pid,
+            reusedExisting: true,
+          };
+        }
+
+        if (existingHealth && isProcessAlive(existingHealth.pid)) {
+          throw new ProxyError(
+            "PROXY_PORT_MISMATCH",
+            `Built-in proxy daemon is already running on 127.0.0.1:${existingHealth.port} (role=${existingHealth.role ?? "proxy"}); skipping chain relay.`,
+            { backend: "builtin" },
+          );
+        }
+
+        await unlink(sockPath).catch(() => {});
+        await unlink(pidPath).catch(() => {});
+
+        const preferred = options.preferredPort ?? DEFAULT_CHAIN_RELAY_PORT;
+        const preferredFree = preferred > 0 ? await isPortAvailable(preferred) : false;
+        const bindPort = preferredFree ? preferred : 0;
+
+        const token = randomUUID();
+        const daemonArgs = [
+          "--state-dir",
+          stateDir,
+          "--port",
+          String(bindPort),
+          "--token",
+          token,
+          "--role",
+          "chain-relay",
+          "--no-control-tower",
+        ];
+        const spawnSpec = await resolveDaemonSpawnSpec(daemonArgs, env);
+
+        const logHandle = await open(logPath, "a", 0o600);
+        let childPid: number | undefined;
+        let spawnError: Error | undefined;
+        const getSpawnError = (): Error | undefined => spawnError;
+        try {
+          const child = spawn(spawnSpec.command, [...spawnSpec.args], {
+            detached: true,
+            stdio: ["ignore", logHandle.fd, logHandle.fd],
+            env: {
+              ...env,
+              WTLANE_STATE_DIR: stateDir,
+            },
+          });
+          child.on("error", (err) => {
+            spawnError = err;
+          });
+          childPid = child.pid;
+          child.unref();
+        } finally {
+          await logHandle.close();
+        }
+
+        const initialSpawnErr = getSpawnError();
+        if (initialSpawnErr || !childPid) {
+          throw new ProxyError(
+            "PROXY_DAEMON_START_FAILED",
+            `Failed to spawn telemetry chain relay daemon${initialSpawnErr ? `: ${initialSpawnErr.message}` : "."}`,
+            { backend: "builtin" },
+          );
+        }
+
+        const deadline = Date.now() + 6_000;
+        while (Date.now() < deadline) {
+          const asyncSpawnErr = getSpawnError();
+          if (asyncSpawnErr) {
+            throw new ProxyError(
+              "PROXY_DAEMON_START_FAILED",
+              `Telemetry chain relay daemon spawn failed: ${asyncSpawnErr.message}`,
+              { backend: "builtin", cause: asyncSpawnErr },
+            );
+          }
+          const health = await queryBuiltinProxyHealth(sockPath, 500);
+          if (health && health.token === token) {
+            return {
+              port: health.port,
+              pid: health.pid,
+              reusedExisting: false,
+            };
+          }
+          if (!isProcessAlive(childPid)) {
+            const tail = await readLogTail(logPath, 10);
+            throw new ProxyError(
+              "PROXY_DAEMON_START_FAILED",
+              `Telemetry chain relay daemon (PID ${childPid}) exited unexpectedly.${tail ? `\n${tail}` : ""}`,
+              { backend: "builtin" },
+            );
+          }
+          await sleep(35);
+        }
+
+        if (isProcessAlive(childPid)) {
+          try {
+            process.kill(childPid, "SIGTERM");
+          } catch {
+            // Ignore.
+          }
+        }
+        throw new ProxyError(
+          "PROXY_DAEMON_START_FAILED",
+          `Timed out waiting for telemetry chain relay daemon (PID ${childPid}) on ${sockPath}.`,
+          { backend: "builtin" },
+        );
+      },
+      { timeoutMs: 10_000 },
+    );
+  }
+
+  async ensureStarted(config: ProxyConfig, ctx: ProxyContext = {}): Promise<ProxyStartedInfo> {
+    const env = ctx.env ?? process.env;
+    const stateDir = await ensureStateDir(resolveStateDir({ stateDir: ctx.stateDir, env }));
+    const sockPath = resolveProxySockPath({ stateDir });
+    const pidPath = resolveProxyPidPath({ stateDir });
+    const logPath = resolveProxyLogPath({ stateDir });
+    const lockPath = resolveProxyLockPath({ stateDir });
+
+    assertValidUnixSocketPath(sockPath);
+
+    const tlsMode = resolveProxyTlsMode(config);
+    const tlsCredentials =
+      tlsMode !== "off"
+        ? await resolveProxyTlsCredentials(config, {
+            stateDir,
+            env,
+            cwd: ctx.cwd,
+          })
+        : null;
+    const expectedProtocol: ProxyProtocol = tlsCredentials ? "https" : "http";
+
+    return withFileLock(
+      lockPath,
+      async () => {
         // 1. Check if a live daemon is already running for this stateDir.
         const existingHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
         if (existingHealth && isProcessAlive(existingHealth.pid)) {
-          if (existingHealth.port !== config.port) {
+          const runningProtocol: ProxyProtocol = existingHealth.protocol ?? "http";
+          if (existingHealth.port !== config.port || runningProtocol !== expectedProtocol) {
             throw new ProxyError(
               "PROXY_PORT_MISMATCH",
-              `Built-in wtlane proxy is already running on 127.0.0.1:${existingHealth.port} (PID ${existingHealth.pid}), which differs from requested port ${config.port}. ` +
-                'Run "wtlane proxy stop" first or update [proxy].port in wtlane.toml.',
+              `Built-in wtlane proxy is already running on ${runningProtocol}://127.0.0.1:${existingHealth.port} (PID ${existingHealth.pid}), which differs from requested ${expectedProtocol}://127.0.0.1:${config.port}. ` +
+                'Run "wtlane proxy stop" first or update [proxy] in wtlane.toml.',
               {
                 backend: "builtin",
                 details: {
                   running_port: existingHealth.port,
+                  running_protocol: runningProtocol,
                   requested_port: config.port,
+                  requested_protocol: expectedProtocol,
                   pid: existingHealth.pid,
                 },
               },
@@ -499,7 +665,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
           return {
             kind: "builtin",
             running: true,
-            protocol: "http",
+            protocol: runningProtocol,
             port: existingHealth.port,
             pid: existingHealth.pid,
             reusedExisting: true,
@@ -513,16 +679,19 @@ export class BuiltinProxyBackend implements ProxyBackend {
           await sleep(150);
           const retryHealth = await queryBuiltinProxyHealth(sockPath, 1_500);
           if (retryHealth) {
-            if (retryHealth.port !== config.port) {
+            const runningProtocol: ProxyProtocol = retryHealth.protocol ?? "http";
+            if (retryHealth.port !== config.port || runningProtocol !== expectedProtocol) {
               throw new ProxyError(
                 "PROXY_PORT_MISMATCH",
-                `Built-in wtlane proxy is already running on 127.0.0.1:${retryHealth.port} (PID ${retryHealth.pid}), which differs from requested port ${config.port}. ` +
-                  'Run "wtlane proxy stop" first or update [proxy].port in wtlane.toml.',
+                `Built-in wtlane proxy is already running on ${runningProtocol}://127.0.0.1:${retryHealth.port} (PID ${retryHealth.pid}), which differs from requested ${expectedProtocol}://127.0.0.1:${config.port}. ` +
+                  'Run "wtlane proxy stop" first or update [proxy] in wtlane.toml.',
                 {
                   backend: "builtin",
                   details: {
                     running_port: retryHealth.port,
+                    running_protocol: runningProtocol,
                     requested_port: config.port,
+                    requested_protocol: expectedProtocol,
                     pid: retryHealth.pid,
                   },
                 },
@@ -531,7 +700,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
             return {
               kind: "builtin",
               running: true,
-              protocol: "http",
+              protocol: runningProtocol,
               port: retryHealth.port,
               pid: retryHealth.pid,
               reusedExisting: true,
@@ -568,6 +737,10 @@ export class BuiltinProxyBackend implements ProxyBackend {
           String(config.port),
           "--token",
           token,
+          ...(tlsMode !== "off" ? ["--tls", tlsMode] : []),
+          ...(tlsCredentials && tlsMode === "custom"
+            ? ["--tls-cert", tlsCredentials.certPath, "--tls-key", tlsCredentials.keyPath]
+            : []),
         ];
         const spawnSpec = await resolveDaemonSpawnSpec(daemonArgs, env);
 
@@ -620,7 +793,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
             return {
               kind: "builtin",
               running: true,
-              protocol: "http",
+              protocol: health.protocol ?? expectedProtocol,
               port: health.port,
               pid: health.pid,
               reusedExisting: false,
@@ -667,7 +840,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
   resolveRoute(input: ResolveRouteInput): ResolvedProxyRoute {
     const subdomain = assertValidSubdomain(input.subdomain);
     const hostname = `${subdomain}.${input.domain}`;
-    const protocol = "http" as const;
+    const protocol: ProxyProtocol = input.proxyProtocol;
     const host = formatRouteHost(protocol, hostname, input.proxyPort);
     const url = formatRouteUrl(protocol, hostname, input.proxyPort, input.path);
 
@@ -822,7 +995,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
       return {
         kind: "builtin",
         running: true,
-        protocol: "http",
+        protocol: health.protocol ?? "http",
         port: health.port,
         pid: health.pid,
         activeRoutes: health.activeRoutes,
@@ -831,10 +1004,12 @@ export class BuiltinProxyBackend implements ProxyBackend {
       };
     }
 
+    const configuredProtocol: ProxyProtocol =
+      resolveProxyTlsMode(config) !== "off" ? "https" : "http";
     return {
       kind: "builtin",
       running: false,
-      protocol: "http",
+      protocol: configuredProtocol,
       port: config?.port ?? DEFAULT_PROXY_PORT,
       activeRoutes: 0,
       sockPath,

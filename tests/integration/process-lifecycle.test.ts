@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -9,11 +9,17 @@ import { createProgram } from "../../src/cli/program.js";
 import { runDown, runUp } from "../../src/core/orchestrator.js";
 import {
   buildManagedChildEnv,
+  listWorkspaceLogCandidates,
   resolveExecMode,
   runManagedForegroundProcess,
 } from "../../src/core/process-manager.js";
 import { probePort } from "../../src/ui/probe.js";
-import { resolveWorkspaceProcsDir } from "../../src/utils/xdg.js";
+import {
+  ensureWorkspaceArtifactDir,
+  resolveWorkspaceLogsDir,
+  resolveWorkspaceProcsDir,
+  XdgPathSecurityError,
+} from "../../src/utils/xdg.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -465,5 +471,30 @@ setInterval(tick, 100);
     // External unmanaged server MUST still be listening!
     const stillUp = await probePort(webPort, 200);
     expect(stillUp.listening).toBe(true);
+  });
+
+  it("throws XdgPathSecurityError in listWorkspaceLogCandidates when logs/ is tampered with a symlink (never silently bypasses)", async () => {
+    const fixture = await makeGitWorkspaceFixture();
+    const upRes = await runUp({
+      worktreePath: fixture.linkedDir,
+      registry: { stateDir: fixture.stateDir },
+      env: fixture.env,
+      noProxy: true,
+    });
+
+    const workspaceId = upRes.worktree.workspaceId;
+    await ensureWorkspaceArtifactDir(workspaceId, { stateDir: fixture.stateDir });
+    const decoyDir = path.join(fixture.rootDir, "decoy-logs");
+    await mkdir(decoyDir, { recursive: true });
+    const logsDir = resolveWorkspaceLogsDir(workspaceId, { stateDir: fixture.stateDir });
+    await rm(logsDir, { recursive: true, force: true });
+    await symlink(decoyDir, logsDir);
+
+    await expect(
+      listWorkspaceLogCandidates(workspaceId, {
+        stateDir: fixture.stateDir,
+        env: fixture.env,
+      }),
+    ).rejects.toThrow(XdgPathSecurityError);
   });
 });

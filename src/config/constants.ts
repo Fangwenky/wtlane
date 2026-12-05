@@ -24,6 +24,9 @@ export const DEFAULT_SLOT_SIZE = 10;
 export const DEFAULT_PROXY_MODE = "auto" as const;
 export const DEFAULT_PROXY_PORT = 1355;
 export const DEFAULT_PROXY_DOMAIN = "localhost" as const;
+export const DEFAULT_CHAIN_RELAY_PORT = 13558;
+export const DEFAULT_PROXY_TLS_MODE = "off" as const;
+export const DEFAULT_PORTLESS_TELEMETRY_MODE = "chain" as const;
 
 export const RESERVED_CONTROL_TOWER_SUBDOMAIN = "wtlane" as const;
 export const RESERVED_CONTROL_TOWER_HOSTNAME = "wtlane.localhost" as const;
@@ -35,11 +38,18 @@ export type StateDriverKind = (typeof STATE_DRIVERS)[number];
 export const PROXY_MODES = ["auto", "portless", "builtin", "off"] as const;
 export type ProxyMode = (typeof PROXY_MODES)[number];
 
+export const PROXY_TLS_MODES = ["off", "mkcert", "custom"] as const;
+export type ProxyTlsMode = (typeof PROXY_TLS_MODES)[number];
+
+export const PORTLESS_TELEMETRY_MODES = ["chain", "direct"] as const;
+export type PortlessTelemetryMode = (typeof PORTLESS_TELEMETRY_MODES)[number];
+
 export const ENV_OUTPUT_MODES = ["file", "managed-block", "none"] as const;
 export type EnvOutputMode = (typeof ENV_OUTPUT_MODES)[number];
 
-export const HOOK_MODES = ["advise", "enforce"] as const;
+export const HOOK_MODES = ["advise", "guard", "enforce"] as const;
 export type HookMode = (typeof HOOK_MODES)[number];
+export const DEFAULT_HOOK_MODE: HookMode = "guard";
 
 export const CONFIG_SOURCES = ["repo", "sidecar", "zero-config"] as const;
 export type ConfigSource = (typeof CONFIG_SOURCES)[number];

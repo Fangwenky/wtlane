@@ -2,15 +2,19 @@ import type { HookMode } from "../config/constants.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { resolveGlobalConfigPath } from "../utils/xdg.js";
 import { detectLinkedWorktreeFast } from "./detect.js";
-import { matchRiskyUnwrappedCommand } from "./matcher.js";
+import { type HookCommandSeverity, matchRiskyUnwrappedCommand } from "./matcher.js";
 
 export const HOOK_EVENTS = [
   "claude-session-start",
   "claude-pre-tool",
   "cursor-before-shell",
+  "codex-pre-tool",
+  "gemini-before-tool",
+  "antigravity-pre-tool",
 ] as const;
 
 export type HookEvent = (typeof HOOK_EVENTS)[number];
+type ShellInspectionHookEvent = Exclude<HookEvent, "claude-session-start">;
 
 export interface RunHookOptions {
   readonly event: HookEvent;
@@ -116,25 +120,143 @@ function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
   }
 }
 
+const CLAUDE_TOOL_NAMES = new Set(["Bash"]);
+const GEMINI_SHELL_TOOL_NAMES = new Set(["run_shell_command", "shell", "Bash", "bash"]);
+const ANTIGRAVITY_SHELL_TOOL_NAMES = new Set([
+  "run_command",
+  "run_shell_command",
+  "Bash",
+  "bash",
+  "shell",
+]);
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+/**
+ * Detects context markers indicating Cursor is also executing imported Claude
+ * Code hooks, preventing duplicate interceptions on `beforeShellExecution`.
+ */
+export function isCursorClaudeDedupContext(
+  payload: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  if (
+    isTruthyEnvFlag(env.WTLANE_CLAUDE_HOOK_HANDLED) ||
+    isTruthyEnvFlag(env.WTLANE_CLAUDE_HOOK_ACTIVE) ||
+    isTruthyEnvFlag(env.CURSOR_CLAUDE_HOOKS_IMPORTED) ||
+    isTruthyEnvFlag(env.CURSOR_THIRD_PARTY_HOOKS) ||
+    isTruthyEnvFlag(env.CLAUDECODE) ||
+    isTruthyEnvFlag(env.CLAUDE_CODE)
+  ) {
+    return true;
+  }
+
+  if (
+    payload.claude_hook_handled === true ||
+    payload.claude_hooks_enabled === true ||
+    payload.third_party_hooks === true
+  ) {
+    return true;
+  }
+
+  const hookEventName = typeof payload.hook_event_name === "string" ? payload.hook_event_name : "";
+  if (hookEventName === "PreToolUse") {
+    return true;
+  }
+
+  const source =
+    typeof payload.imported_from === "string"
+      ? payload.imported_from.toLowerCase()
+      : typeof payload.hook_source === "string"
+        ? payload.hook_source.toLowerCase()
+        : typeof payload.source === "string"
+          ? payload.source.toLowerCase()
+          : "";
+  if (source === "claude" || source === "claude-code") {
+    return true;
+  }
+
+  return false;
+}
+
+function shouldDenyHookCommand(mode: HookMode, severity: HookCommandSeverity): boolean {
+  if (mode === "enforce") {
+    return true;
+  }
+  if (mode === "guard") {
+    return severity === "destructive";
+  }
+  return false;
+}
+
+function extractCommandFromToolInput(toolInput: unknown): string | null {
+  if (typeof toolInput !== "object" || toolInput === null || Array.isArray(toolInput)) {
+    return null;
+  }
+  const input = toolInput as Record<string, unknown>;
+  if (typeof input.command === "string") {
+    return input.command;
+  }
+  if (typeof input.CommandLine === "string") {
+    return input.CommandLine;
+  }
+  if (typeof input.cmd === "string") {
+    return input.cmd;
+  }
+  return null;
+}
+
 function extractCommandFromPayload(
-  event: "claude-pre-tool" | "cursor-before-shell",
+  event: ShellInspectionHookEvent,
   payload: Record<string, unknown>,
 ): string | null {
-  if (event === "claude-pre-tool") {
-    if (typeof payload.tool_name === "string" && payload.tool_name !== "Bash") {
+  if (event === "claude-pre-tool" || event === "codex-pre-tool") {
+    if (typeof payload.tool_name === "string" && !CLAUDE_TOOL_NAMES.has(payload.tool_name)) {
       return null;
     }
-    const toolInput = payload.tool_input;
-    if (
-      typeof toolInput === "object" &&
-      toolInput !== null &&
-      !Array.isArray(toolInput) &&
-      typeof (toolInput as Record<string, unknown>).command === "string"
-    ) {
-      return (toolInput as Record<string, unknown>).command as string;
+    const fromInput = extractCommandFromToolInput(payload.tool_input);
+    if (fromInput !== null) {
+      return fromInput;
     }
     if (typeof payload.command === "string") {
       return payload.command;
+    }
+    return null;
+  }
+
+  if (event === "gemini-before-tool") {
+    if (typeof payload.tool_name === "string" && !GEMINI_SHELL_TOOL_NAMES.has(payload.tool_name)) {
+      return null;
+    }
+    const fromInput = extractCommandFromToolInput(payload.tool_input);
+    if (fromInput !== null) {
+      return fromInput;
+    }
+    if (typeof payload.command === "string") {
+      return payload.command;
+    }
+    return null;
+  }
+
+  if (event === "antigravity-pre-tool") {
+    if (
+      typeof payload.tool_name === "string" &&
+      !ANTIGRAVITY_SHELL_TOOL_NAMES.has(payload.tool_name)
+    ) {
+      return null;
+    }
+    const fromInput = extractCommandFromToolInput(payload.tool_input);
+    if (fromInput !== null) {
+      return fromInput;
+    }
+    if (typeof payload.command === "string") {
+      return payload.command;
+    }
+    if (typeof payload.CommandLine === "string") {
+      return payload.CommandLine;
     }
     return null;
   }
@@ -143,16 +265,7 @@ function extractCommandFromPayload(
   if (typeof payload.command === "string") {
     return payload.command;
   }
-  const toolInput = payload.tool_input;
-  if (
-    typeof toolInput === "object" &&
-    toolInput !== null &&
-    !Array.isArray(toolInput) &&
-    typeof (toolInput as Record<string, unknown>).command === "string"
-  ) {
-    return (toolInput as Record<string, unknown>).command as string;
-  }
-  return null;
+  return extractCommandFromToolInput(payload.tool_input);
 }
 
 /**
@@ -161,8 +274,10 @@ function extractCommandFromPayload(
  * 2. `<5ms` fast short-circuit when `cwd` is not inside a linked git worktree
  *    (`.git` must be a regular file; zero `git` subprocesses).
  * 3. `claude-session-start`: emits 2-3 minimal read-only context lines (exit 0).
- * 4. `claude-pre-tool` / `cursor-before-shell`: matches unwrapped dev/migrate/compose
- *    commands and responds according to `[hooks].mode` (`advise` default vs `enforce`).
+ * 4. Shell pre-execution hooks (`claude-pre-tool`, `cursor-before-shell`,
+ *    `codex-pre-tool`, `gemini-before-tool`, `antigravity-pre-tool`): matches
+ *    unwrapped dev/migrate/compose/destructive commands and responds according
+ *    to `[hooks].mode` (`guard` default vs `advise` vs `enforce`).
  * 5. Fail-open on any invalid stdin, JSON error, or unexpected exception.
  */
 export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
@@ -202,6 +317,11 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
       return PASS_THROUGH;
     }
 
+    // Cursor double-trigger guard when Claude hooks are already active/imported
+    if (options.event === "cursor-before-shell" && isCursorClaudeDedupContext(payload, env)) {
+      return PASS_THROUGH;
+    }
+
     const command = extractCommandFromPayload(options.event, payload);
     if (!command) {
       return PASS_THROUGH;
@@ -212,19 +332,27 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
       return PASS_THROUGH;
     }
 
+    const severity: HookCommandSeverity = match.severity ?? "standard";
     const mode = await resolveHookModeSafe({
       env,
       homeDir: options.homeDir,
       configDir: options.configDir,
     });
+    const deny = shouldDenyHookCommand(mode, severity);
+    const reasonText = match.reason ?? "Unwrapped service command in linked worktree";
+    const modeLabel = `${mode} mode`;
 
-    if (options.event === "claude-pre-tool") {
-      if (mode === "enforce") {
+    if (
+      options.event === "claude-pre-tool" ||
+      options.event === "codex-pre-tool" ||
+      options.event === "antigravity-pre-tool"
+    ) {
+      if (deny) {
         const decision = {
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
-            permissionDecisionReason: `[wtlane] ${match.reason ?? "Unwrapped service command in linked worktree"}. Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+            permissionDecisionReason: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
           },
         };
         return {
@@ -238,7 +366,35 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
           permissionDecision: "allow",
-          additionalContext: `[wtlane] ${match.reason ?? "Unwrapped service command in linked worktree"} (advise mode). Recommended command: ${match.suggestedCommand}`,
+          additionalContext: `[wtlane] ${reasonText} (${modeLabel}). Recommended command: ${match.suggestedCommand}`,
+        },
+      };
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify(advisory)}\n`,
+        stderr: "",
+      };
+    }
+
+    if (options.event === "gemini-before-tool") {
+      // Gemini CLI requires strictly pure JSON on stdout (no banners or stray logs).
+      if (deny) {
+        const decision = {
+          decision: "deny",
+          reason: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+        };
+        return {
+          exitCode: 0,
+          stdout: `${JSON.stringify(decision)}\n`,
+          stderr: "",
+        };
+      }
+
+      const advisory = {
+        decision: "allow",
+        hookSpecificOutput: {
+          hookEventName: "BeforeTool",
+          additionalContext: `[wtlane] ${reasonText} (${modeLabel}). Recommended command: ${match.suggestedCommand}`,
         },
       };
       return {
@@ -249,11 +405,11 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
     }
 
     // cursor-before-shell
-    if (mode === "enforce") {
+    if (deny) {
       const decision = {
         permission: "deny",
-        user_message: `[wtlane] Blocked unwrapped command in linked worktree. Run instead: ${match.suggestedCommand}`,
-        agent_message: `[wtlane] ${match.reason ?? "Unwrapped service command in linked worktree"} (enforce mode). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+        user_message: `[wtlane] Blocked unwrapped command in linked worktree (${modeLabel}). Run instead: ${match.suggestedCommand}`,
+        agent_message: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
       };
       return {
         exitCode: 0,
@@ -265,7 +421,7 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
     const advisory = {
       permission: "allow",
       user_message: `[wtlane] Linked worktree detected. Recommended command: ${match.suggestedCommand}`,
-      agent_message: `[wtlane] ${match.reason ?? "Unwrapped service command in linked worktree"} (advise mode). Prefer running with isolated ports/state: ${match.suggestedCommand}`,
+      agent_message: `[wtlane] ${reasonText} (${modeLabel}). Prefer running with isolated ports/state: ${match.suggestedCommand}`,
     };
     return {
       exitCode: 0,

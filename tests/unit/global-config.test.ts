@@ -53,7 +53,7 @@ describe("global config schema (~/.config/wtlane/config.toml)", () => {
         auto_compose: false,
       },
       hooks: {
-        mode: "advise",
+        mode: "guard",
       },
     });
   });

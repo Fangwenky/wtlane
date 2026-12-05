@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { access, constants as fsConstants, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -78,8 +79,22 @@ export function resolveCanonicalSkillFile(homeDir: string): string {
   return path.join(resolveCanonicalSkillDir(homeDir), "SKILL.md");
 }
 
+export function resolveAntigravityBaseDir(homeDir: string): string {
+  const home = path.resolve(homeDir);
+  const configDir = path.join(home, ".gemini", "config");
+  const cliDir = path.join(home, ".gemini", "antigravity-cli");
+  if (existsSync(configDir)) {
+    return configDir;
+  }
+  if (existsSync(cliDir)) {
+    return cliDir;
+  }
+  return configDir;
+}
+
 export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
   const home = path.resolve(homeDir);
+  const antigravityBaseDir = resolveAntigravityBaseDir(home);
   return [
     {
       id: "claude",
@@ -120,6 +135,7 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
         path: path.join(home, ".codex", "config.toml"),
         manualSnippet: CODEX_WTLANE_MCP_SNIPPET,
       },
+      hooksPath: path.join(home, ".codex", "hooks.json"),
     },
     {
       id: "cursor",
@@ -158,11 +174,12 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
         entryValue: STANDARD_MCP_ENTRY,
         manualSnippet: STANDARD_MCP_SNIPPET,
       },
+      hooksPath: path.join(home, ".gemini", "settings.json"),
     },
     {
       id: "antigravity",
       displayName: "Antigravity",
-      skillTargetDir: path.join(home, ".gemini", "config", "skills", "wtlane"),
+      skillTargetDir: path.join(antigravityBaseDir, "skills", "wtlane"),
       detectDirs: [
         path.join(home, ".gemini", "config"),
         path.join(home, ".gemini", "antigravity-cli"),
@@ -170,12 +187,13 @@ export function buildAgentSpecs(homeDir: string): readonly AgentSpec[] {
       detectFiles: [],
       fileMcp: {
         kind: "json",
-        path: path.join(home, ".gemini", "config", "mcp_config.json"),
+        path: path.join(antigravityBaseDir, "mcp_config.json"),
         containerKey: "mcpServers",
         entryKey: "wtlane",
         entryValue: STANDARD_MCP_ENTRY,
         manualSnippet: STANDARD_MCP_SNIPPET,
       },
+      hooksPath: path.join(antigravityBaseDir, "hooks.json"),
     },
     {
       id: "opencode",

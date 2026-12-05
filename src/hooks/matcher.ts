@@ -1,8 +1,10 @@
 export type RiskyCommandCategory = "dev-server" | "db-migration" | "docker-compose" | "test-suite";
+export type HookCommandSeverity = "standard" | "destructive";
 
 export interface HookCommandMatch {
   readonly matched: boolean;
   readonly category?: RiskyCommandCategory;
+  readonly severity?: HookCommandSeverity;
   readonly reason?: string;
   readonly matchedSegment?: string;
   readonly suggestedCommand?: string;
@@ -242,10 +244,43 @@ const ELIXIR_ECTO_MUTATING_SUBCOMMANDS = new Set([
   "ecto.rollback",
 ]);
 
-const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-v", "-V", "--version"]);
+const DESTRUCTIVE_MIGRATION_SCRIPT_NAMES = new Set(["db:reset"]);
+const DESTRUCTIVE_RAILS_SUBCOMMANDS = new Set([
+  "db:reset",
+  "db:drop",
+  "db:drop:all",
+  "db:purge",
+  "db:purge:all",
+]);
+const DESTRUCTIVE_ECTO_SUBCOMMANDS = new Set(["ecto.reset", "ecto.drop"]);
+const DESTRUCTIVE_ARTISAN_SUBCOMMANDS = new Set([
+  "migrate:fresh",
+  "migrate:refresh",
+  "migrate:reset",
+  "db:wipe",
+]);
+const DESTRUCTIVE_GOOSE_SUBCOMMANDS = new Set(["reset", "down"]);
+const ALEMBIC_VALUE_FLAGS = new Set(["-c", "--config", "-n", "--name", "-x"]);
+
+const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-v", "-V", "--version", "-?"]);
 
 function isHelpOrVersionOnly(args: readonly string[]): boolean {
   return args.length > 0 && args.every((arg) => HELP_OR_VERSION_FLAGS.has(arg));
+}
+
+function hasComposeVolumesFlag(args: readonly string[]): boolean {
+  for (const tok of args) {
+    if (tok === "--") {
+      break;
+    }
+    if (tok === "-v" || tok === "--volumes") {
+      return true;
+    }
+    if (tok.startsWith("-") && !tok.startsWith("--") && tok.includes("v")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPackageManagerWrapper(tokens: readonly string[]): {
@@ -312,9 +347,51 @@ function isPackageManagerWrapper(tokens: readonly string[]): {
   return { isRunner: false, subtokens: [...tokens] };
 }
 
-function classifyExecutableTokens(
-  rawTokens: readonly string[],
-): { category: RiskyCommandCategory; reason: string } | null {
+interface ClassifiedTokens {
+  readonly category: RiskyCommandCategory;
+  readonly severity: HookCommandSeverity;
+  readonly reason: string;
+}
+
+function classifyDockerComposeArgs(rest: readonly string[]): ClassifiedTokens | null {
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i] ?? "";
+    if (
+      tok === "-f" ||
+      tok === "--file" ||
+      tok === "-p" ||
+      tok === "--project-name" ||
+      tok === "--env-file" ||
+      tok === "--profile" ||
+      tok === "--project-directory"
+    ) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      continue;
+    }
+    const sub = tok.toLowerCase();
+    if (sub === "up") {
+      return {
+        category: "docker-compose",
+        severity: "standard",
+        reason: "Unwrapped Docker Compose stack startup in linked worktree",
+      };
+    }
+    if (sub === "down" && hasComposeVolumesFlag(rest.slice(i + 1))) {
+      return {
+        category: "docker-compose",
+        severity: "destructive",
+        reason: 'Destructive "docker compose down -v/--volumes" in linked worktree',
+      };
+    }
+    break;
+  }
+  return null;
+}
+
+function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedTokens | null {
   if (rawTokens.length === 0) {
     return null;
   }
@@ -338,62 +415,12 @@ function classifyExecutableTokens(
     return classifyExecutableTokens(unwrapped.subtokens);
   }
 
-  // 1. Docker Compose up (`docker compose ... up` / `docker-compose ... up`)
+  // 1. Docker Compose up / destructive down -v (`docker compose` / `docker-compose`)
   if (firstBase === "docker" && (rawTokens[1] ?? "").toLowerCase() === "compose") {
-    const rest = rawTokens.slice(2);
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i] ?? "";
-      if (
-        tok === "-f" ||
-        tok === "--file" ||
-        tok === "-p" ||
-        tok === "--project-name" ||
-        tok === "--env-file" ||
-        tok === "--profile"
-      ) {
-        i += 1;
-        continue;
-      }
-      if (tok.startsWith("-")) {
-        continue;
-      }
-      if (tok.toLowerCase() === "up") {
-        return {
-          category: "docker-compose",
-          reason: "Unwrapped Docker Compose stack startup in linked worktree",
-        };
-      }
-      break;
-    }
-    return null;
+    return classifyDockerComposeArgs(rawTokens.slice(2));
   }
   if (firstBase === "docker-compose") {
-    const rest = rawTokens.slice(1);
-    for (let i = 0; i < rest.length; i += 1) {
-      const tok = rest[i] ?? "";
-      if (
-        tok === "-f" ||
-        tok === "--file" ||
-        tok === "-p" ||
-        tok === "--project-name" ||
-        tok === "--env-file" ||
-        tok === "--profile"
-      ) {
-        i += 1;
-        continue;
-      }
-      if (tok.startsWith("-")) {
-        continue;
-      }
-      if (tok.toLowerCase() === "up") {
-        return {
-          category: "docker-compose",
-          reason: "Unwrapped Docker Compose stack startup in linked worktree",
-        };
-      }
-      break;
-    }
-    return null;
+    return classifyDockerComposeArgs(rawTokens.slice(1));
   }
 
   // 2. Package manager dev / migration scripts (`pnpm`, `npm`, `yarn`, `bun`)
@@ -441,12 +468,14 @@ function classifyExecutableTokens(
     if (DEV_SCRIPT_NAMES.has(scriptName)) {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: `Unwrapped local dev server command ("${firstBase} ${cmd === "run" ? `run ${next}` : cmd}") in linked worktree`,
       };
     }
     if (MIGRATION_SCRIPT_NAMES.has(scriptName)) {
       return {
         category: "db-migration",
+        severity: DESTRUCTIVE_MIGRATION_SCRIPT_NAMES.has(scriptName) ? "destructive" : "standard",
         reason: `Unwrapped database migration script ("${firstBase} ${cmd === "run" ? `run ${next}` : cmd}") in linked worktree`,
       };
     }
@@ -457,6 +486,7 @@ function classifyExecutableTokens(
   if (firstBase === "next" && (rawTokens[1] ?? "").toLowerCase() === "dev") {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: 'Unwrapped "next dev" server in linked worktree',
     };
   }
@@ -466,6 +496,7 @@ function classifyExecutableTokens(
     if (!sub || sub === "dev" || sub === "serve" || sub.startsWith("-")) {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "vite" dev server in linked worktree',
       };
     }
@@ -480,6 +511,7 @@ function classifyExecutableTokens(
   ) {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: `Unwrapped "${firstBase} dev" server in linked worktree`,
     };
   }
@@ -489,6 +521,7 @@ function classifyExecutableTokens(
   ) {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: "Unwrapped webpack dev server in linked worktree",
     };
   }
@@ -497,12 +530,14 @@ function classifyExecutableTokens(
   if (firstBase === "uvicorn" || firstBase === "gunicorn") {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: `Unwrapped "${firstBase}" server in linked worktree`,
     };
   }
   if (firstBase === "flask" && (rawTokens[1] ?? "").toLowerCase() === "run") {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: 'Unwrapped "flask run" server in linked worktree',
     };
   }
@@ -515,12 +550,14 @@ function classifyExecutableTokens(
     if (script === "manage.py" && action === "runserver") {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "manage.py runserver" in linked worktree',
       };
     }
     if (script === "manage.py" && action === "migrate") {
       return {
         category: "db-migration",
+        severity: "standard",
         reason: 'Unwrapped "manage.py migrate" in linked worktree',
       };
     }
@@ -531,45 +568,104 @@ function classifyExecutableTokens(
     if (sub === "server" || sub === "s") {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "rails server" in linked worktree',
       };
     }
-    if (sub === "db:migrate" || sub === "db:reset" || sub === "db:seed") {
+    if (DESTRUCTIVE_RAILS_SUBCOMMANDS.has(sub)) {
       return {
         category: "db-migration",
+        severity: "destructive",
+        reason: `Destructive "rails ${sub}" in linked worktree`,
+      };
+    }
+    if (sub === "db:migrate" || sub === "db:seed") {
+      return {
+        category: "db-migration",
+        severity: "standard",
         reason: `Unwrapped "rails ${sub}" in linked worktree`,
       };
     }
     return null;
   }
 
-  // 5. DB migration CLIs (`prisma migrate`, `prisma db push`, `drizzle-kit`, `alembic upgrade`, `knex migrate`, `sequelize db:migrate`)
+  // 5. DB migration & destructive database CLIs
+  if (firstBase === "dropdb") {
+    if (isHelpOrVersionOnly(rawTokens.slice(1))) {
+      return null;
+    }
+    return {
+      category: "db-migration",
+      severity: "destructive",
+      reason: 'Destructive "dropdb" command in linked worktree',
+    };
+  }
   if (firstBase === "prisma") {
     const sub = (rawTokens[1] ?? "").toLowerCase();
     const sub2 = (rawTokens[2] ?? "").toLowerCase();
-    if (
-      sub === "migrate" ||
-      (sub === "db" && (sub2 === "push" || sub2 === "seed" || sub2 === "execute"))
-    ) {
+    if (sub === "migrate") {
+      const isReset = sub2 === "reset";
       return {
         category: "db-migration",
-        reason: `Unwrapped "prisma ${sub}" command in linked worktree`,
+        severity: isReset ? "destructive" : "standard",
+        reason: isReset
+          ? 'Destructive "prisma migrate reset" command in linked worktree'
+          : `Unwrapped "prisma ${sub}" command in linked worktree`,
+      };
+    }
+    if (sub === "db" && (sub2 === "push" || sub2 === "seed" || sub2 === "execute")) {
+      const isForceReset =
+        sub2 === "push" && rawTokens.slice(3).some((tok) => tok === "--force-reset");
+      return {
+        category: "db-migration",
+        severity: isForceReset ? "destructive" : "standard",
+        reason: isForceReset
+          ? 'Destructive "prisma db push --force-reset" command in linked worktree'
+          : `Unwrapped "prisma ${sub}" command in linked worktree`,
       };
     }
     return null;
   }
   if (firstBase === "drizzle-kit") {
+    let idx = 1;
+    while (idx < rawTokens.length && (rawTokens[idx] ?? "").startsWith("-")) {
+      const tok = rawTokens[idx] ?? "";
+      idx += 1;
+      if ((tok === "--config" || tok === "-c") && idx < rawTokens.length) {
+        idx += 1;
+      }
+    }
+    const sub = (rawTokens[idx] ?? "").toLowerCase();
+    const isPush = sub === "push" || sub.startsWith("push:");
     return {
       category: "db-migration",
-      reason: 'Unwrapped "drizzle-kit" migration command in linked worktree',
+      severity: isPush ? "destructive" : "standard",
+      reason: isPush
+        ? 'Destructive "drizzle-kit push" schema push in linked worktree'
+        : 'Unwrapped "drizzle-kit" migration command in linked worktree',
     };
   }
   if (firstBase === "alembic") {
-    const sub = (rawTokens[1] ?? "").toLowerCase();
+    let idx = 1;
+    while (idx < rawTokens.length && (rawTokens[idx] ?? "").startsWith("-")) {
+      const tok = rawTokens[idx] ?? "";
+      if (HELP_OR_VERSION_FLAGS.has(tok)) {
+        return null;
+      }
+      idx += 1;
+      if (ALEMBIC_VALUE_FLAGS.has(tok) && idx < rawTokens.length) {
+        idx += 1;
+      }
+    }
+    const sub = (rawTokens[idx] ?? "").toLowerCase();
     if (sub === "upgrade" || sub === "downgrade") {
       return {
         category: "db-migration",
-        reason: `Unwrapped "alembic ${sub}" command in linked worktree`,
+        severity: sub === "downgrade" ? "destructive" : "standard",
+        reason:
+          sub === "downgrade"
+            ? 'Destructive "alembic downgrade" command in linked worktree'
+            : `Unwrapped "alembic ${sub}" command in linked worktree`,
       };
     }
     return null;
@@ -577,12 +673,14 @@ function classifyExecutableTokens(
   if (firstBase === "knex" && (rawTokens[1] ?? "").toLowerCase().startsWith("migrate")) {
     return {
       category: "db-migration",
+      severity: "standard",
       reason: 'Unwrapped "knex migrate" command in linked worktree',
     };
   }
   if (firstBase === "sequelize" && (rawTokens[1] ?? "").toLowerCase().startsWith("db:migrate")) {
     return {
       category: "db-migration",
+      severity: "standard",
       reason: 'Unwrapped "sequelize db:migrate" command in linked worktree',
     };
   }
@@ -593,12 +691,14 @@ function classifyExecutableTokens(
     if (sub === "run") {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "go run" command in linked worktree',
       };
     }
     if (sub === "test") {
       return {
         category: "test-suite",
+        severity: "standard",
         reason: 'Unwrapped "go test" suite in linked worktree',
       };
     }
@@ -610,6 +710,7 @@ function classifyExecutableTokens(
     }
     return {
       category: "dev-server",
+      severity: "standard",
       reason: 'Unwrapped "air" live-reload server in linked worktree',
     };
   }
@@ -639,7 +740,10 @@ function classifyExecutableTokens(
     if (matchedSub) {
       return {
         category: "db-migration",
-        reason: `Unwrapped "goose ${matchedSub}" migration command in linked worktree`,
+        severity: DESTRUCTIVE_GOOSE_SUBCOMMANDS.has(matchedSub) ? "destructive" : "standard",
+        reason: DESTRUCTIVE_GOOSE_SUBCOMMANDS.has(matchedSub)
+          ? `Destructive "goose ${matchedSub}" migration command in linked worktree`
+          : `Unwrapped "goose ${matchedSub}" migration command in linked worktree`,
       };
     }
     return null;
@@ -655,12 +759,14 @@ function classifyExecutableTokens(
     if (sub === "run") {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "cargo run" command in linked worktree',
       };
     }
     if (sub === "test") {
       return {
         category: "test-suite",
+        severity: "standard",
         reason: 'Unwrapped "cargo test" suite in linked worktree',
       };
     }
@@ -686,9 +792,13 @@ function classifyExecutableTokens(
     const sub = (rawTokens[idx] ?? "").toLowerCase();
     const sub2 = (rawTokens[idx + 1] ?? "").toLowerCase();
     if ((sub === "migrate" && sub2 !== "add") || sub === "database") {
+      const isDestructive = sub === "database" && (sub2 === "drop" || sub2 === "reset");
       return {
         category: "db-migration",
-        reason: `Unwrapped "sqlx ${sub}" command in linked worktree`,
+        severity: isDestructive ? "destructive" : "standard",
+        reason: isDestructive
+          ? `Destructive "sqlx database ${sub2}" command in linked worktree`
+          : `Unwrapped "sqlx ${sub}" command in linked worktree`,
       };
     }
     return null;
@@ -701,6 +811,7 @@ function classifyExecutableTokens(
       if (tok === "spring-boot:run") {
         return {
           category: "dev-server",
+          severity: "standard",
           reason: `Unwrapped "${firstBase} spring-boot:run" server in linked worktree`,
         };
       }
@@ -722,6 +833,7 @@ function classifyExecutableTokens(
       ) {
         return {
           category: "dev-server",
+          severity: "standard",
           reason: `Unwrapped "${firstBase} ${tok}" server in linked worktree`,
         };
       }
@@ -749,6 +861,7 @@ function classifyExecutableTokens(
       if (sub === "serve") {
         return {
           category: "dev-server",
+          severity: "standard",
           reason: 'Unwrapped "php artisan serve" server in linked worktree',
         };
       }
@@ -758,14 +871,19 @@ function classifyExecutableTokens(
         sub === "db:seed" ||
         sub === "db:wipe"
       ) {
+        const isDestructive = DESTRUCTIVE_ARTISAN_SUBCOMMANDS.has(sub);
         return {
           category: "db-migration",
-          reason: `Unwrapped "php artisan ${sub}" command in linked worktree`,
+          severity: isDestructive ? "destructive" : "standard",
+          reason: isDestructive
+            ? `Destructive "php artisan ${sub}" command in linked worktree`
+            : `Unwrapped "php artisan ${sub}" command in linked worktree`,
         };
       }
       if (sub === "test") {
         return {
           category: "test-suite",
+          severity: "standard",
           reason: 'Unwrapped "php artisan test" suite in linked worktree',
         };
       }
@@ -786,18 +904,24 @@ function classifyExecutableTokens(
     if (sub === "phx.server") {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: 'Unwrapped "mix phx.server" server in linked worktree',
       };
     }
     if (ELIXIR_ECTO_MUTATING_SUBCOMMANDS.has(sub)) {
+      const isDestructive = DESTRUCTIVE_ECTO_SUBCOMMANDS.has(sub);
       return {
         category: "db-migration",
-        reason: `Unwrapped "mix ${sub}" command in linked worktree`,
+        severity: isDestructive ? "destructive" : "standard",
+        reason: isDestructive
+          ? `Destructive "mix ${sub}" command in linked worktree`
+          : `Unwrapped "mix ${sub}" command in linked worktree`,
       };
     }
     if (sub === "test") {
       return {
         category: "test-suite",
+        severity: "standard",
         reason: 'Unwrapped "mix test" suite in linked worktree',
       };
     }
@@ -832,6 +956,7 @@ function classifyExecutableTokens(
     if (matchedTask) {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: `Unwrapped "turbo ${positionals[0] === "run" ? `run ${matchedTask}` : matchedTask}" command in linked worktree`,
       };
     }
@@ -846,6 +971,7 @@ function classifyExecutableTokens(
     if (DEV_SCRIPT_NAMES.has(sub)) {
       return {
         category: "dev-server",
+        severity: "standard",
         reason: `Unwrapped "nx ${sub}" server in linked worktree`,
       };
     }
@@ -855,6 +981,7 @@ function classifyExecutableTokens(
       if (DEV_SCRIPT_NAMES.has(targetName)) {
         return {
           category: "dev-server",
+          severity: "standard",
           reason: `Unwrapped "nx run ${rawTokens[idx + 1]}" server in linked worktree`,
         };
       }
@@ -867,6 +994,7 @@ function classifyExecutableTokens(
           if (val.split(",").some((t) => DEV_SCRIPT_NAMES.has(t))) {
             return {
               category: "dev-server",
+              severity: "standard",
               reason: `Unwrapped "nx run-many" dev target in linked worktree`,
             };
           }
@@ -876,6 +1004,7 @@ function classifyExecutableTokens(
           if (val.split(",").some((t) => DEV_SCRIPT_NAMES.has(t))) {
             return {
               category: "dev-server",
+              severity: "standard",
               reason: `Unwrapped "nx run-many" dev target in linked worktree`,
             };
           }
@@ -912,6 +1041,7 @@ function classifyExecutableTokens(
       if (DEV_SCRIPT_NAMES.has(lower)) {
         return {
           category: "dev-server",
+          severity: "standard",
           reason: `Unwrapped "${firstBase} ${lower}" command in linked worktree`,
         };
       }
@@ -921,6 +1051,7 @@ function classifyExecutableTokens(
   if (firstBase === "tsx" && (rawTokens[1] ?? "").toLowerCase() === "watch") {
     return {
       category: "dev-server",
+      severity: "standard",
       reason: 'Unwrapped "tsx watch" dev watcher in linked worktree',
     };
   }
@@ -930,6 +1061,7 @@ function classifyExecutableTokens(
     }
     return {
       category: "dev-server",
+      severity: "standard",
       reason: 'Unwrapped "nodemon" dev server in linked worktree',
     };
   }
@@ -941,6 +1073,7 @@ function classifyExecutableTokens(
     }
     return {
       category: "test-suite",
+      severity: "standard",
       reason: `Unwrapped "${firstBase}" test suite in linked worktree`,
     };
   }
@@ -953,6 +1086,7 @@ function classifyExecutableTokens(
       if (tok.toLowerCase() === "test") {
         return {
           category: "test-suite",
+          severity: "standard",
           reason: 'Unwrapped "playwright test" suite in linked worktree',
         };
       }
@@ -969,6 +1103,9 @@ function classifyExecutableTokens(
  * and integration/E2E test commands. Benign static/read-only commands (`git`,
  * `ls`, `rg`, `tsc`, `eslint`, `biome`, `go fmt/vet`, `cargo check/clippy/fmt`)
  * and commands already wrapped with `wtlane exec` pass through immediately.
+ *
+ * Across compound commands, destructive matches always take precedence over
+ * standard matches so `guard` mode never misses a destructive segment.
  */
 export function matchRiskyUnwrappedCommand(command: string): HookCommandMatch {
   const trimmed = command.trim();
@@ -976,6 +1113,7 @@ export function matchRiskyUnwrappedCommand(command: string): HookCommandMatch {
     return { matched: false };
   }
 
+  let firstStandardMatch: HookCommandMatch | null = null;
   const segments = splitShellSegments(trimmed);
   for (const segment of segments) {
     const tokens = tokenizeSegment(segment);
@@ -986,15 +1124,22 @@ export function matchRiskyUnwrappedCommand(command: string): HookCommandMatch {
 
     const classified = classifyExecutableTokens(effective);
     if (classified) {
-      return {
+      const match: HookCommandMatch = {
         matched: true,
         category: classified.category,
+        severity: classified.severity,
         reason: classified.reason,
         matchedSegment: segment,
         suggestedCommand: `wtlane exec -- ${segment}`,
       };
+      if (classified.severity === "destructive") {
+        return match;
+      }
+      if (!firstStandardMatch) {
+        firstStandardMatch = match;
+      }
     }
   }
 
-  return { matched: false };
+  return firstStandardMatch ?? { matched: false };
 }

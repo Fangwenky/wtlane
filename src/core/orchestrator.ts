@@ -54,6 +54,14 @@ import {
   type ProxyRouteTarget,
   reloadBuiltinProxyIfRunning,
 } from "../proxy/index.js";
+import {
+  type CursorWorktreesMergeResult,
+  mergeCursorWorktreesConfig,
+} from "../setup/cursor-worktrees.js";
+import {
+  type ClaudeLocalWorktreeHooksResult,
+  mergeClaudeLocalWorktreeHooks,
+} from "../setup/hooks-config.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import {
   buildRepoKey,
@@ -1780,6 +1788,8 @@ export interface InitOptions {
   readonly cwd?: string;
   readonly force?: boolean;
   readonly withWt?: boolean;
+  readonly withClaude?: boolean;
+  readonly withCursor?: boolean;
   readonly global?: boolean;
   readonly autoIsolate?: boolean;
   readonly env?: NodeJS.ProcessEnv;
@@ -1793,6 +1803,7 @@ export interface InitDetectionSummary {
   readonly hasEnvExample: boolean;
   readonly composeFile: string | null;
   readonly detectedServices: readonly string[];
+  readonly warnings?: readonly string[];
 }
 
 export interface InitResult {
@@ -1806,6 +1817,8 @@ export interface InitResult {
   readonly detected: InitDetectionSummary;
   readonly gitignoreSuggestions: readonly string[];
   readonly wtHooksSnippet: string | null;
+  readonly claudeWorktreeHooks?: ClaudeLocalWorktreeHooksResult;
+  readonly cursorWorktrees?: CursorWorktreesMergeResult;
 }
 
 export const WORKTRUNK_HOOKS_SNIPPET = `[hooks]
@@ -1817,6 +1830,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   const isGlobal = Boolean(options.global);
   const autoIsolate = Boolean(options.autoIsolate);
   const hostEnv = options.env ?? process.env;
+  const hasBridgeFlags = Boolean(options.withClaude || options.withCursor);
 
   if (isGlobal) {
     const worktree = await detectWorktree(targetDir);
@@ -1828,7 +1842,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     };
     const configPath = resolveRepoSidecarConfigPath(repoKey, configPathOpts);
     const alreadyExists = await fileExists(configPath);
-    if (alreadyExists && !options.force) {
+    if (alreadyExists && !options.force && !hasBridgeFlags) {
       throw new CliError(
         "FILE_EXISTS",
         `Sidecar config already exists at ${configPath}. Pass --force to overwrite.`,
@@ -1837,17 +1851,28 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
 
     const loadedGlobal = await loadGlobalConfig(resolveGlobalConfigPath(configPathOpts));
     const detection = await detectProject(worktree.primaryWorktreePath);
-    const tomlContent = renderInitConfigToml(detection, {
-      global: true,
-      globalConfig: loadedGlobal.config,
-      autoIsolate,
-    });
+    const shouldWriteConfig = !alreadyExists || Boolean(options.force);
 
-    // Guarantee the generated sidecar draft strictly passes wtlane.toml v1 schema validation.
-    parseWtlaneConfig(tomlContent, configPath);
+    if (shouldWriteConfig) {
+      const tomlContent = renderInitConfigToml(detection, {
+        global: true,
+        globalConfig: loadedGlobal.config,
+        autoIsolate,
+      });
 
-    await ensureRepoConfigsDir(configPathOpts);
-    await writeFileAtomic(configPath, tomlContent, { mode: 0o600 });
+      // Guarantee the generated sidecar draft strictly passes wtlane.toml v1 schema validation.
+      parseWtlaneConfig(tomlContent, configPath);
+
+      await ensureRepoConfigsDir(configPathOpts);
+      await writeFileAtomic(configPath, tomlContent, { mode: 0o600 });
+    }
+
+    const claudeWorktreeHooks = options.withClaude
+      ? await mergeClaudeLocalWorktreeHooks({ projectRoot: worktree.primaryWorktreePath })
+      : undefined;
+    const cursorWorktrees = options.withCursor
+      ? await mergeCursorWorktreesConfig({ projectRoot: worktree.primaryWorktreePath })
+      : undefined;
 
     const effectiveServices =
       loadedGlobal.config.ports.slot_size < 2 ? ["web"] : detection.detectedServices;
@@ -1858,7 +1883,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       configSource: "sidecar",
       artifactStorage: "state-dir",
       repoKey,
-      overwritten: alreadyExists,
+      overwritten: alreadyExists && shouldWriteConfig,
       autoIsolated: autoIsolate,
       isolatedStates,
       detected: {
@@ -1867,16 +1892,19 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
         hasEnvExample: detection.hasEnvExample,
         composeFile: detection.composeFile,
         detectedServices: effectiveServices,
+        ...(detection.warnings?.length ? { warnings: detection.warnings } : {}),
       },
       gitignoreSuggestions: [],
       wtHooksSnippet: options.withWt ? WORKTRUNK_HOOKS_SNIPPET : null,
+      ...(claudeWorktreeHooks ? { claudeWorktreeHooks } : {}),
+      ...(cursorWorktrees ? { cursorWorktrees } : {}),
     };
   }
 
   const configPath = path.join(targetDir, WTLANE_CONFIG_FILENAME);
 
   const alreadyExists = await fileExists(configPath);
-  if (alreadyExists && !options.force) {
+  if (alreadyExists && !options.force && !hasBridgeFlags) {
     throw new CliError(
       "FILE_EXISTS",
       `${WTLANE_CONFIG_FILENAME} already exists at ${configPath}. Pass --force to overwrite.`,
@@ -1884,27 +1912,38 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
   }
 
   let detectionRoot = targetDir;
-  if (autoIsolate) {
-    try {
-      const wt = await detectWorktree(targetDir);
-      if (!wt.isPrimary) {
-        detectionRoot = wt.primaryWorktreePath;
-      }
-    } catch {
-      // Non-git directory: inspect targetDir directly.
+  let bridgeProjectRoot = targetDir;
+  try {
+    const wt = await detectWorktree(targetDir);
+    bridgeProjectRoot = wt.primaryWorktreePath;
+    if (autoIsolate && !wt.isPrimary) {
+      detectionRoot = wt.primaryWorktreePath;
     }
+  } catch {
+    // Non-git directory: inspect targetDir directly.
   }
 
   const detection = await detectProject(detectionRoot);
-  const tomlContent = renderInitConfigToml(detection, {
-    global: false,
-    autoIsolate,
-  });
+  const shouldWriteConfig = !alreadyExists || Boolean(options.force);
 
-  // Guarantee the generated draft strictly passes wtlane.toml v1 schema validation.
-  parseWtlaneConfig(tomlContent, configPath);
+  if (shouldWriteConfig) {
+    const tomlContent = renderInitConfigToml(detection, {
+      global: false,
+      autoIsolate,
+    });
 
-  await writeFileAtomic(configPath, tomlContent, { mode: 0o644 });
+    // Guarantee the generated draft strictly passes wtlane.toml v1 schema validation.
+    parseWtlaneConfig(tomlContent, configPath);
+
+    await writeFileAtomic(configPath, tomlContent, { mode: 0o644 });
+  }
+
+  const claudeWorktreeHooks = options.withClaude
+    ? await mergeClaudeLocalWorktreeHooks({ projectRoot: bridgeProjectRoot })
+    : undefined;
+  const cursorWorktrees = options.withCursor
+    ? await mergeCursorWorktreesConfig({ projectRoot: bridgeProjectRoot })
+    : undefined;
 
   const isolatedStates = autoIsolate ? describeAutoIsolatedStates(detection) : [];
 
@@ -1913,7 +1952,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     configSource: "repo",
     artifactStorage: "worktree",
     repoKey: null,
-    overwritten: alreadyExists,
+    overwritten: alreadyExists && shouldWriteConfig,
     autoIsolated: autoIsolate,
     isolatedStates,
     detected: {
@@ -1922,8 +1961,11 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       hasEnvExample: detection.hasEnvExample,
       composeFile: detection.composeFile,
       detectedServices: detection.detectedServices,
+      ...(detection.warnings?.length ? { warnings: detection.warnings } : {}),
     },
     gitignoreSuggestions: [".wtlane/", ".env.wtlane"],
     wtHooksSnippet: options.withWt ? WORKTRUNK_HOOKS_SNIPPET : null,
+    ...(claudeWorktreeHooks ? { claudeWorktreeHooks } : {}),
+    ...(cursorWorktrees ? { cursorWorktrees } : {}),
   };
 }

@@ -1,133 +1,103 @@
 ---
 name: wtlane
-description: "Isolate ports, .localhost URLs, databases (Postgres, Redis, SQLite), and Docker Compose stacks per git worktree using wtlane. Use whenever creating or removing parallel git worktrees, running parallel dev servers, tests, or DB migrations, troubleshooting port/database conflicts or hardcoded ports, inspecting isolated routes, or cleaning up worktree state resources."
+description: "Isolate ports, .localhost URLs, databases (Postgres, Redis, SQLite), Docker Compose stacks, and managed background processes per git worktree using wtlane so parallel coding agents run conflict-free and clean up cleanly. Use whenever creating/removing parallel worktrees, running dev servers/tests/migrations, tailing logs, trusting repo hooks, or cleaning up orphaned worktree resources."
 license: MIT
 compatibility: Node.js >= 22.12 (macOS, Linux, WSL2), Git, wtlane CLI
 ---
 
-# wtlane — Parallel Git Worktree Isolation
+# wtlane — Parallel Git Worktree Runtime Isolation
 
-Use `wtlane` whenever you create, work in, or clean up a git worktree—especially linked
-worktrees or multi-agent parallel sessions—and whenever you run local servers, tests, DB
-migrations, or Docker Compose stacks.
+Use `wtlane` whenever creating, working in, or removing linked git worktrees—and whenever running dev servers, database migrations, test suites, or Docker Compose stacks across parallel agent sessions.
 
-`wtlane` works **even when a repository has no `wtlane.toml`**. Zero-Config automatically
-detects services, allocates deterministic ports and `.localhost` routes, and stores runtime
-artifacts under `$WTLANE_STATE_DIR` (`artifact_storage: "state-dir"`) so `git status` stays
-completely clean.
+`wtlane` works **Zero-Config** (no `wtlane.toml` required) with two-stage static monorepo auto-detection (pnpm, npm/yarn workspaces, Nx, Turbo, Go, Rust), storing runtime artifacts in `$WTLANE_STATE_DIR` so `git status` stays clean.
 
-## 1. Create and Remove Parallel Worktrees (`wtlane wt`)
-
-- **Prefer `wtlane wt` when creating or removing parallel worktrees** so git worktree
-  lifecycle and lane isolation happen in one step:
-
-  ```sh
-  wtlane wt add ../<repo>-<branch> -b <branch>
-  wtlane wt remove ../<repo>-<branch>
-  ```
-
-  - `wtlane wt add` runs `git worktree add` followed by `wtlane up` (use `--no-up` to defer
-    provisioning; if Primary-State Fuse trips, the new worktree is preserved on disk).
-  - `wtlane wt remove` runs `wtlane down` before `git worktree remove` (add `--keep-state` to
-    preserve isolated DB data or `--force` for dirty trees).
-- **Already inside a manually created linked worktree** (via `git worktree add` or `wt`)?
-  `wtlane` detects it automatically—proceed directly with Inspect and `wtlane exec`.
-
-## 2. Inspect Before Running (Never Guess Ports or Edit `.env`)
-
-Always discover the worktree's real allocated ports, URLs, and health before starting a
-server, running tests, or opening a browser URL.
-
-- **If the global `wtlane` MCP server is available**, pass the target worktree path as `cwd`:
-  - `wtlane_status({ cwd })` — check lane status, ports, routes, `config_source`, and `artifact_storage` (or `{ all: true }` across all repos on this machine).
-  - `wtlane_routes({ cwd })` — list active `.localhost` routes and proxy status (read-only; never starts a proxy daemon).
-  - `wtlane_env({ cwd })` — preview deterministic ports, route URLs, and strictly redacted env vars (read-only; zero disk writes).
-  - `wtlane_doctor({ cwd })` — run read-only diagnostics for `.gitignore`, Docker Compose, hardcoded ports, state drivers, proxy, and loopback health.
-  - `wtlane_ensure({ cwd })` — only exposed under `wtlane mcp --allow-up`; idempotently provisions the lane with Primary-State Fuse enforced.
-- **If MCP is unavailable**, inspect via CLI JSON output:
-
-  ```sh
-  wtlane status --json
-  wtlane env --json
-  wtlane doctor --json
-  wtlane config show --json
-  ```
-- **Never** assume default ports (`localhost:3000`, `5432`) and **never** hand-edit `.env` or
-  `.env.local` to patch around port collisions.
-
-## 3. Run Servers, Tests, and Migrations via `wtlane exec`
-
-Always launch commands through `wtlane exec -- <cmd>` so the child process inherits this
-worktree's isolated `PORT`, route URLs, `DATABASE_URL`, `REDIS_URL`, and `COMPOSE_PROJECT_NAME`:
+## 1. Create & Provision Worktrees (`wt`, `up`, `bootstrap`, `trust`)
 
 ```sh
-wtlane exec -- pnpm dev
-wtlane exec -- pnpm test
-wtlane exec -- pnpm db:migrate
+wtlane wt add ../<repo>-<branch> -b <branch>   # git worktree add + wtlane up + bootstrap
+wtlane up                                      # idempotently allocate ports, state & .localhost routes
+wtlane wt remove ../<repo>-<branch>            # stops PGID procs + wtlane down + git worktree remove
 ```
 
-- `wtlane exec` automatically provisions the lane (`wtlane up`) if not yet active. To
-  provision explicitly without running a command, run `wtlane up` (or `wtlane up --no-proxy`
-  for direct `http://127.0.0.1:<port>` URLs). Debug routing with `wtlane proxy status` /
-  `wtlane proxy logs`.
-- **Hardcoded ports in `package.json` scripts**: if a script hardcodes a port (e.g.
-  `next dev -p 3000` or `vite --port 5173`), injecting `PORT` alone may not override it.
-  Detect hardcoded ports ahead of time with `wtlane doctor --json` (or `wtlane_doctor({ cwd })`),
-  then forward the allocated port via the framework's flag (wrap in `sh -c '...'` so the outer
-  shell does not expand `$PORT` early, or pass the port inspected from `wtlane_env`):
+- **Cold-start bootstrap**: On first `up` in a linked worktree, `[bootstrap]` copies `.worktreeinclude` files (hard-excluding `.env*` and `.venv`) and CoW-clones `node_modules` when lockfile hashes match (`deps = "cow"` default; never copies `.venv`). Re-run manually with `wtlane bootstrap`, or skip with `--skip-bootstrap`.
+- **Repo hook trust boundary**: Repo-defined `post_create`, `post_up`, `pre_down`, `migrate_cmd`, and `seed_cmd` require one-time user approval (`wtlane trust`) and are skipped in non-TTY agent sessions until approved.
+- **Opt-in editor/agent bridges**:
+  - `wtlane init --with-claude` wires project-local `.claude/settings.local.json` (`WorktreeCreate`/`WorktreeRemove`), never mutating `~/.claude/settings.json`.
+  - `wtlane init --with-cursor` idempotently merges `.cursor/worktrees.json` (`setup-worktree-unix`).
 
-  ```sh
-  wtlane exec -- sh -c 'pnpm dev -- --port "$PORT"'
-  ```
+## 2. Inspect First (Never Guess Ports or Hand-Edit `.env`)
 
-## 4. Primary-State Fuse Red Line (Strict Safety Rule)
+Before starting servers or opening browser tabs, inspect the worktree lane:
 
-If `wtlane exec`, `wtlane up`, `wtlane env`, `wtlane wt add`, or `wtlane_ensure` fails with
-`PRIMARY_DB_FUSE`:
+- **MCP (preferred, read-only)**: always pass the target worktree directory as `cwd`:
+  - `wtlane_status({ cwd })` — ports, routes, state metadata, `config_source`, health (`{ all: true }` across repos).
+  - `wtlane_env({ cwd })` — deterministic ports, `.localhost` URLs, and strictly redacted env vars.
+  - `wtlane_routes({ cwd })` — active `.localhost` routes, TLS/HTTP protocol, and proxy status.
+  - `wtlane_doctor({ cwd })` — 6-category diagnostics (including monorepo sub-package hardcoded port warnings).
+  - `wtlane_ensure({ cwd })` — opt-in (`wtlane mcp --allow-up`); idempotent `up` with Primary-State Fuse enforced.
+- **CLI JSON fallback**:
+  - `wtlane status --json`
+  - `wtlane env --json`
+  - `wtlane doctor --json`
+  - `wtlane config show --json`
 
-1. **STOP immediately.** Do **NOT** pass `--unsafe-allow-primary-state` on your own.
-2. Explain to the user that this linked worktree currently points at the primary worktree's
-   database, Redis DB, SQLite file, or Docker Compose project, risking data loss or migration
-   corruption on the main workspace.
-3. Recommend the safe one-command fix:
-   - Run `wtlane init --global --auto-isolate` to automatically generate a zero-pollution
-     sidecar config (`config_source: "sidecar"`, `artifact_storage: "state-dir"`) with active
-     Postgres, SQLite, or Redis `[state.*]` drivers (env var names only, never plaintext secrets)
-     while leaving `git status` untouched, then re-run your command.
-   - Or, if the repository maintains shared config, run `wtlane init --auto-isolate` (or edit
-     `[state.*]` in `wtlane.toml`).
+## 3. Run Managed Processes & Inspect Logs (`exec`, `ps`, `logs`)
 
-Only proceed with shared primary state if the user explicitly confirms the risk and approves
-the override themselves.
+Always wrap dev servers, test runners, migrations, and Compose commands with `wtlane exec --`:
 
-## 5. Lifecycle Cleanup
+```sh
+wtlane exec -- pnpm dev                        # PGID-managed foreground (zero-zombie teardown)
+wtlane exec --daemon -- pnpm dev               # Detached background daemon with redacted rotating logs
+wtlane exec -i -- psql "$DATABASE_URL"         # Native TTY passthrough for interactive CLIs
+wtlane ps --all                                # List managed processes across lanes (or --json)
+wtlane logs --follow --lines 100               # Stream redacted rotating logs (2MB x 2, secrets masked)
+```
 
-- **Preferred one-step removal**: `wtlane wt remove <path>` tears down isolated state and
-  removes the git worktree together.
-- **Manual teardown inside a worktree**: run `wtlane down` before removing the worktree (use
-  `wtlane down --keep-state` to release ports/routes while retaining isolated DB data).
-- **After direct `git worktree remove` or `rm -rf`**: preview and sweep orphaned DBs, Compose
-  stacks, ports, and routes (`--all` sweeps across all repos on the machine):
+- **Hardcoded ports**: check `wtlane doctor --json` first; when scripts hardcode ports, forward `$PORT` explicitly via `wtlane exec -- sh -c 'pnpm dev -- --port "$PORT"'`.
+- **Tiered `guard` hooks (default)**:
+  - High-risk destructive commands (`prisma migrate reset`, `prisma db push --force-reset`, `drizzle-kit push`, `dropdb`, `rails db:reset`, `mix ecto.reset`, `alembic downgrade`, `php artisan migrate:fresh`, `sqlx database drop`, `goose reset`, `docker compose down -v`, `pnpm db:reset`) are blocked when unwrapped in linked worktrees; re-run via `wtlane exec -- <cmd>`.
+  - Standard commands (`dev`, `test`, `compose up`) advise without blocking.
 
-  ```sh
-  wtlane gc --dry-run
-  wtlane gc
-  wtlane gc --all
-  ```
+## 4. Primary-State Fuse Red Line
+
+If any command fails with `PRIMARY_DB_FUSE`:
+
+1. **STOP immediately.** Never pass `--unsafe-allow-primary-state` without explicit user approval.
+2. Inform the user that the linked worktree points to the primary database, Redis, SQLite, or Compose stack.
+3. Recommend the safe zero-pollution fix: `wtlane init --global --auto-isolate` (generates a global sidecar config referencing env var names only—zero plaintext secrets, clean `git status`).
+
+## 5. Observe, HTTPS/Telemetry & Clean Up (`ui`, `top`, `proxy`, `down`, `gc`)
+
+```sh
+wtlane ui                                      # Local Web Control Tower (Logs, Reset DB, Copy Env, Stop Lane)
+wtlane top                                     # Live terminal dashboard (j/k navigate, l logs, d stop, g gc)
+wtlane proxy start --tls mkcert                # Optional local HTTPS via user-installed mkcert (0o600 keys)
+wtlane down --volumes                          # Stop PGID process groups + tear down state, volumes & routes
+wtlane gc --dry-run                            # Preview orphaned DBs, labeled Compose stacks & routes
+wtlane gc --all                                # Reclaim orphaned resources across all repositories
+```
+
+- **Control Tower telemetry**: Works seamlessly with both the built-in proxy and `portless` via default loopback Chain Mode (`portless_telemetry = "chain"`), auto-falling back to `"direct"` if the relay is unavailable.
+
+## 6. Agent Setup & Guard Modes (`setup`)
+
+- Run `wtlane setup` once to register MCP, skills, and default `guard` hooks across Claude Code, Cursor, Codex CLI, Gemini CLI, Antigravity, OpenCode, and Windsurf.
+- Switch global hook policy anytime with `wtlane setup --hook-mode guard` (or `advise` / `enforce`), and uninstall cleanly with `wtlane setup --uninstall`.
 
 ## Quick Reference
 
-| Goal                                 | MCP Tool (preferred)                               | CLI Equivalent                                 |
-| ------------------------------------ | -------------------------------------------------- | ---------------------------------------------- |
-| Create / remove isolated worktree    | —                                                  | `wtlane wt add <path> -b <br>` / `wtlane wt remove <path>` |
-| Check lane, ports & config layer     | `wtlane_status({ cwd })`                           | `wtlane status --json`                         |
-| Live terminal monitor (all repos)    | —                                                  | `wtlane top` / `wtlane top --once --json`      |
-| Open local Web Control Tower         | —                                                  | `wtlane ui` / `wtlane ui --no-open --json`     |
-| Inspect `.localhost` routes          | `wtlane_routes({ cwd })`                           | `wtlane status --json` / `wtlane proxy status` |
-| Preview redacted env & ports         | `wtlane_env({ cwd })`                              | `wtlane env --json`                            |
-| Diagnose repo & hardcoded ports      | `wtlane_doctor({ cwd })`                           | `wtlane doctor --json`                         |
-| Ensure lane is provisioned           | `wtlane_ensure({ cwd })` _(requires `--allow-up`)_ | `wtlane up`                                    |
-| Run dev server / tests / scripts     | —                                                  | `wtlane exec -- <cmd>`                         |
-| Auto-isolate DB/cache (sidecar)      | —                                                  | `wtlane init --global --auto-isolate`          |
-| Tear down worktree resources         | —                                                  | `wtlane down`                                  |
-| Garbage-collect deleted worktrees    | —                                                  | `wtlane gc --dry-run` / `wtlane gc`            |
+| Goal                              | MCP Tool (preferred)               | CLI Equivalent                                        |
+| --------------------------------- | ---------------------------------- | ----------------------------------------------------- |
+| Create / remove isolated worktree | —                                  | `wtlane wt add <p> -b <br>` / `wtlane wt remove <p>`  |
+| Provision / re-sync current lane  | `wtlane_ensure({ cwd })`           | `wtlane up`                                           |
+| Check lane, ports & routes        | `wtlane_status({ cwd })`           | `wtlane status --json`                                |
+| Preview redacted env & ports      | `wtlane_env({ cwd })`              | `wtlane env --json`                                   |
+| Inspect active `.localhost` URLs  | `wtlane_routes({ cwd })`           | `wtlane proxy status --json`                          |
+| Diagnose repo & sub-package ports | `wtlane_doctor({ cwd })`           | `wtlane doctor --json`                                |
+| Run foreground / daemon / TTY     | —                                  | `wtlane exec -- <cmd>` / `wtlane exec --daemon -- <c>` |
+| Inspect managed processes & logs  | —                                  | `wtlane ps` / `wtlane logs --follow`                  |
+| Approve repo hooks / re-bootstrap | —                                  | `wtlane trust` / `wtlane bootstrap`                   |
+| Auto-isolate DB/Compose (sidecar) | —                                  | `wtlane init --global --auto-isolate`                 |
+| Opt-in Claude / Cursor bridges    | —                                  | `wtlane init --with-claude` / `wtlane init --with-cursor` |
+| Control Tower / terminal monitor  | —                                  | `wtlane ui` / `wtlane top`                            |
+| Teardown / orphan GC              | —                                  | `wtlane down` / `wtlane gc --dry-run`                 |

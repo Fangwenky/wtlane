@@ -45,12 +45,14 @@ export interface SetupOptions {
   readonly mcpOnly?: boolean;
   readonly withHooks?: boolean;
   readonly noHooks?: boolean;
+  readonly hookMode?: "advise" | "guard" | "enforce";
   readonly dryRun?: boolean;
   readonly status?: boolean;
   readonly uninstall?: boolean;
   readonly homeDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly stateDir?: string;
+  readonly configDir?: string;
   readonly bundledSkillPath?: string;
   readonly cliRunner?: SetupCliRunner;
   readonly symlinkFn?: SymlinkCreator;
