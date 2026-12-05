@@ -1,6 +1,6 @@
 {
   "name": "wtlane",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Git for humans, wtlane for Agents. Multi-agent dev environment for the AI-Native era — one repo, N parallel agents, zero collisions.",
   "type": "module",
   "license": "MIT",
