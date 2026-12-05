@@ -51,13 +51,21 @@ const PEM_PRIVATE_KEY_PATTERN = /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY----
 const PEM_PRIVATE_KEY_END_PATTERN = /-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----/i;
 const PEM_PRIVATE_KEY_REPLACE_PATTERN =
   /-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----[\s\S]*?(?:-----END\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----|$)/gi;
-const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
-const BEARER_TOKEN_REPLACE_PATTERN = /(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
-const AUTH_HEADER_BASIC_REPLACE_PATTERN = /(\bauthorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]{4,}/gi;
-const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
-
 const ESC = String.fromCharCode(0x1b);
+
+const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
+const BEARER_TOKEN_REPLACE_PATTERN = /(\bbearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
+const AUTH_HEADER_BEARER_REPLACE_PATTERN = new RegExp(
+  `(\\bauthorization\\s*[:=]\\s*bearer\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
+  "gi",
+);
+const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
+const AUTH_HEADER_BASIC_REPLACE_PATTERN = new RegExp(
+  `(\\bauthorization\\s*[:=]\\s*basic\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
+  "gi",
+);
+const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
+const ALREADY_REDACTED_AUTH_SCHEME_PATTERN = /^(?:bearer|basic)\s+\[REDACTED\]$/i;
 
 const KNOWN_SECRET_TOKEN_PREFIX_PATTERN =
   /(?:^|[\s"'`=:,;([{])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?=$|[\s"'`,;)\]}])/i;
@@ -68,9 +76,10 @@ const KNOWN_SECRET_TOKEN_REPLACE_PATTERN = new RegExp(
 );
 
 // Matches `KEY=VALUE`, `KEY="VALUE"`, `KEY='VALUE'`, `"KEY": "VALUE"`, `KEY: VALUE`
-// for sensitive env/log key names while leaving non-sensitive keys untouched.
+// for sensitive env/log key names while leaving non-sensitive keys and already-redacted
+// `[REDACTED]` / `Bearer [REDACTED]` / `Basic [REDACTED]` values untouched.
 const SENSITIVE_KV_LINE_PATTERN = new RegExp(
-  `(^|[\\s,;{([|]|${ESC}\\[[0-9;]*m)(["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\\2(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|${ESC}]+))`,
+  `(^|[\\s,;{([|]|${ESC}\\[[0-9;]*m)(["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\\2(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|(\\[REDACTED\\]|(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])\\s+\\[REDACTED\\]|[^\\s,;'"\`\\)\\]}|${ESC}]+))`,
   "g",
 );
 
@@ -222,6 +231,7 @@ function redactNonUriSecretsInLine(input: string): string {
   }
 
   out = out.replace(AUTH_HEADER_BASIC_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
+  out = out.replace(AUTH_HEADER_BEARER_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
   out = out.replace(BEARER_TOKEN_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
 
   out = out.replace(BASIC_TOKEN_CANDIDATE_PATTERN, (full, candidate: string) => {
@@ -254,7 +264,12 @@ function redactNonUriSecretsInLine(input: string): string {
         return full;
       }
       const rawVal = dblVal ?? sglVal ?? bareVal ?? "";
-      if (rawVal.length === 0 || rawVal === REDACTED_PLACEHOLDER || rawVal === "***") {
+      if (
+        rawVal.length === 0 ||
+        rawVal === REDACTED_PLACEHOLDER ||
+        rawVal === "***" ||
+        ALREADY_REDACTED_AUTH_SCHEME_PATTERN.test(rawVal)
+      ) {
         return full;
       }
       if (dblVal !== undefined) {
