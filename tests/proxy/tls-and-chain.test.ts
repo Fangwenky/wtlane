@@ -8,6 +8,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseWtlaneConfig } from "../../src/config/index.js";
+import { runUp } from "../../src/core/orchestrator.js";
 import type { Registry } from "../../src/core/registry-schema.js";
 import {
   BuiltinProxyBackend,
@@ -15,6 +16,7 @@ import {
   buildForwardedHeaders,
   buildRawUpgradeRequest,
   ensureMkcertCredentials,
+  getBuiltinProxyTelemetry,
   loadCustomTlsCredentials,
   MKCERT_HOSTS,
   PortlessBackend,
@@ -22,6 +24,7 @@ import {
   ProxyManager,
   WTLANE_HOP_HEADER,
 } from "../../src/proxy/index.js";
+import { CSRF_TOKEN_HEADER, ensureControlTowerRunning } from "../../src/ui/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -457,5 +460,217 @@ tls = "custom"
     expect(tlsResp.statusCode).toBe(200);
     expect(JSON.parse(tlsResp.body).proto).toBe("https");
     expect(httpsProxy.getTelemetrySnapshot().total_requests_60s).toBe(1);
+  });
+
+  it("P1-1: first wtlane up in portless Chain Mode hot-reloads the relay proxy so requests return 200 and increment telemetry", async () => {
+    const sandbox = await makeTempDir("wtlane-chain-e2e-");
+    const stateDir = await makeTempDir("wtl-ch-");
+    const repoDir = path.join(sandbox, "repo");
+    const binDir = path.join(sandbox, "bin");
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+
+    const git = (cwd: string, args: string[]) =>
+      execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+        cwd,
+        encoding: "utf8",
+      });
+
+    await git(repoDir, ["init", "-b", "main"]);
+    await writeFile(
+      path.join(repoDir, "wtlane.toml"),
+      `version = 1\n[project]\nname = "chain-e2e"\n[ports]\npool = [49600, 49699]\nslot_size = 10\n[ports.services]\nweb = 0\n[proxy]\nmode = "auto"\nport = 1355\nportless_telemetry = "chain"\n[routes.web]\nsubdomain = "{{worktree.slug}}"\nport_ref = "web"\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", "."]);
+    await git(repoDir, ["commit", "-m", "init"]);
+
+    const shimPath = path.join(binDir, "portless");
+    await writeFile(shimPath, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    await chmod(shimPath, 0o755);
+
+    const registeredAliasPorts: number[] = [];
+    const fakePortless = new PortlessBackend({
+      runner: async (_bin, args) => {
+        if (args[0] === "--help") {
+          return { exitCode: 0, stdout: "Commands:\n proxy\n alias\n", stderr: "" };
+        }
+        if (args[0] === "proxy" && args[1] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ running: true, protocol: "http", port: 1355, pid: 8888 }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "alias" && args[1] !== "--remove") {
+          registeredAliasPorts.push(Number.parseInt(args[2] ?? "0", 10));
+          return { exitCode: 0, stdout: "ok\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "ok\n", stderr: "" };
+      },
+    });
+    const builtin = new BuiltinProxyBackend();
+    serversToClose.push({
+      close: async () => {
+        await builtin.stop({ stateDir }).catch(() => {});
+      },
+    });
+    const proxyManager = new ProxyManager({ portless: fakePortless, builtin });
+    const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}` };
+
+    const up = await runUp({
+      worktreePath: repoDir,
+      registry: { stateDir },
+      env,
+      proxyManager,
+    });
+    expect(up.proxyBackend).toBe("portless");
+    const relayPort = registeredAliasPorts[0] ?? 0;
+    expect(relayPort).toBeGreaterThan(0);
+    const webPort = up.ports.web ?? 0;
+    expect(webPort).toBeGreaterThan(0);
+
+    // Bind app server on the exact port allocated by wtlane up
+    const appServer = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, slug: up.slug }));
+    });
+    await new Promise<void>((resolve) => appServer.listen(webPort, "127.0.0.1", resolve));
+    serversToClose.push({
+      close: () => new Promise<void>((resolve) => appServer.close(() => resolve())),
+    });
+
+    // Request through the chain relay IMMEDIATELY after first runUp (must return 200, NOT 404!)
+    const resp = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: relayPort,
+          path: "/hello-chain",
+          headers: { Host: `${up.slug}.localhost:${relayPort}` },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+    expect(resp.statusCode).toBe(200);
+    expect(JSON.parse(resp.body)).toEqual({ ok: true, slug: up.slug });
+
+    const telemetry = await getBuiltinProxyTelemetry({ stateDir });
+    expect(telemetry?.total_requests_60s).toBeGreaterThanOrEqual(1);
+    expect(telemetry?.recent.some((r) => r.pathname === "/hello-chain")).toBe(true);
+  });
+
+  it("P1-2: startUiServer returns https:// under builtin TLS and accepts 4-layer authenticated HTTPS POST mutations", async () => {
+    const stateDir = await makeTempDir("wtl-uitls-");
+    const certDir = await makeTempDir("wtlane-uitls-cert-");
+    const { certPath, keyPath } = await generateSelfSignedCert(certDir);
+
+    // Allocate free port for the TLS builtin daemon
+    const freeServer = http.createServer();
+    await new Promise<void>((resolve) => freeServer.listen(0, "127.0.0.1", resolve));
+    const tlsPort = (freeServer.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => freeServer.close(() => resolve()));
+
+    const builtin = new BuiltinProxyBackend();
+    serversToClose.push({
+      close: async () => {
+        await builtin.stop({ stateDir }).catch(() => {});
+      },
+    });
+    const proxyManager = new ProxyManager({ builtin });
+
+    const started = await ensureControlTowerRunning({
+      stateDir,
+      cwd: certDir,
+      proxyManager,
+      proxyConfig: {
+        mode: "builtin",
+        port: tlsPort,
+        domain: "localhost",
+        tls: "custom",
+        tls_cert: certPath,
+        tls_key: keyPath,
+      },
+    });
+    expect(started.hosting_mode).toBe("builtin");
+    expect(started.url).toBe(`https://wtlane.localhost:${tlsPort}/`);
+
+    // Fetch Control Tower HTML over HTTPS to obtain the runtime CSRF token
+    const htmlResp = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const req = https.request(
+        {
+          host: "127.0.0.1",
+          port: tlsPort,
+          path: "/",
+          headers: { Host: `wtlane.localhost:${tlsPort}` },
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(htmlResp.statusCode).toBe(200);
+    const tokenMatch = /<meta name="wtlane-csrf" content="([a-f0-9]{64})">/i.exec(htmlResp.body);
+    const csrfToken = tokenMatch?.[1] ?? "";
+    expect(csrfToken).toMatch(/^[a-f0-9]{64}$/);
+
+    // Authenticated POST /api/gc over HTTPS with all 4 CSRF layers must succeed (200)
+    const postResp = await new Promise<{ statusCode: number; body: string }>((resolve, reject) => {
+      const payload = JSON.stringify({ dry_run: true });
+      const req = https.request(
+        {
+          host: "127.0.0.1",
+          port: tlsPort,
+          method: "POST",
+          path: "/api/gc",
+          headers: {
+            Host: `wtlane.localhost:${tlsPort}`,
+            Origin: `https://wtlane.localhost:${tlsPort}`,
+            "Sec-Fetch-Site": "same-origin",
+            "Content-Type": "application/json",
+            "Content-Length": String(Buffer.byteLength(payload)),
+            [CSRF_TOKEN_HEADER]: csrfToken,
+          },
+          rejectUnauthorized: false,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              statusCode: res.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.write(payload);
+      req.end();
+    });
+    expect(postResp.statusCode).toBe(200);
+    expect(JSON.parse(postResp.body).ok).toBe(true);
   });
 });

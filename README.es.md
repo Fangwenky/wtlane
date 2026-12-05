@@ -59,7 +59,7 @@ Recuérdame abrir una nueva sesión o reiniciar mi agente/editor para que el Ski
 
 Funciona **Zero-Config** al instante. ¿Necesitas aislar Postgres, SQLite, Redis o Docker Compose sin ensuciar `git status`? Ejecuta **`wtlane init --global --auto-isolate`** una sola vez, o activa puentes nativos con **`wtlane init --with-claude`** / **`wtlane init --with-cursor`**.
 
-## Capacidades principales (v0.4.0)
+## Capacidades principales
 
 1. **Bootstrap en frío y confianza de scripts (`[bootstrap]`, `wtlane trust`, `wtlane bootstrap`)**
    Copia `.worktreeinclude` (excluyendo estrictamente `.env*`, `.wtlane/` y `.venv` de Python) y clona `node_modules` vía CoW (`deps = "cow"` por defecto: verificación SHA-256 del lockfile, `cp -cRP` en el mismo volumen en macOS, sonda `--reflink=always` en Linux, nunca copia `.venv`). Los hooks definidos en el repo requieren aprobación con `wtlane trust`.
@@ -113,7 +113,7 @@ wtlane top
 | `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | Aprovisiona puertos, bootstrap, drivers de estado aislados, rutas de proxy y entorno                                 |
 | `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | Detiene grupos PGID con gracia, desmonta estado/volúmenes/rutas y libera puertos                                     |
 | `wtlane exec [--daemon \| -i] [--worktree <path>] -- <cmd...>`                                                          | Ejecuta comandos con entorno aislado (PGID gestionado, `--daemon` en segundo plano o `-i` TTY nativo)                |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--lines <n>]`                                     | Lista procesos gestionados y transmite logs rotativos redactados                                                     |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | Lista procesos gestionados y transmite logs rotativos redactados                                                     |
 | `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | Aprueba/revoca huellas de scripts del repositorio y ejecuta bootstrap del worktree                                   |
 | `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | Abre la Torre de Control Web o el monitor interactivo de terminal                                                    |
 | `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | Gestiona `portless` (Chain Mode) o el proxy inverso integrado `:1355` HTTP/HTTPS                                     |

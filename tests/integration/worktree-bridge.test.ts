@@ -1,5 +1,14 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -11,6 +20,7 @@ import {
   mergeClaudeLocalWorktreeHooks,
   runClaudeWorktreeCreate,
   runClaudeWorktreeRemove,
+  validateSafeWorktreeName,
 } from "../../src/hooks/index.js";
 import { CURSOR_WORKTREE_SETUP_CMD, mergeCursorWorktreesConfig } from "../../src/setup/index.js";
 
@@ -290,5 +300,152 @@ port_ref = "web"
       /Refusing to overwrite invalid JSON/i,
     );
     expect(await readFile(cursorPath, "utf8")).toBe("{ broken,,,\n");
+  });
+
+  it("P0-1: blocks intermediate directory symlink escapes in claude-worktree-create and opt-in bridge mergers", async () => {
+    const fx = await initRepo("symlink-escape-app");
+    const outsideDir = path.join(fx.root, "outside");
+    await mkdir(outsideDir, { recursive: true });
+
+    // 1. .claude/worktrees -> outsideDir must be blocked by runClaudeWorktreeCreate
+    await mkdir(path.join(fx.repoDir, ".claude"), { recursive: true });
+    await symlink(outsideDir, path.join(fx.repoDir, ".claude", "worktrees"), "dir");
+
+    const createRes = await runClaudeWorktreeCreate({
+      stdin: JSON.stringify({ cwd: fx.repoDir, name: "escape-wt" }),
+      env: fx.env,
+      registry: { stateDir: fx.stateDir },
+      homeDir: fx.homeDir,
+    });
+    expect(createRes.exitCode).toBe(1);
+    expect(createRes.stdout).toBe("");
+    expect(await exists(path.join(outsideDir, "escape-wt"))).toBe(false);
+
+    // 2. .claude -> outsideClaude must be rejected by mergeClaudeLocalWorktreeHooks
+    await rm(path.join(fx.repoDir, ".claude"), { recursive: true, force: true });
+    const outsideClaude = path.join(fx.root, "outside-claude");
+    await mkdir(outsideClaude, { recursive: true });
+    await symlink(outsideClaude, path.join(fx.repoDir, ".claude"), "dir");
+    await expect(mergeClaudeLocalWorktreeHooks({ projectRoot: fx.repoDir })).rejects.toThrow(
+      /outside project root/i,
+    );
+    expect(await exists(path.join(outsideClaude, "settings.local.json"))).toBe(false);
+
+    // 3. .cursor -> outsideCursor must be rejected by mergeCursorWorktreesConfig
+    const outsideCursor = path.join(fx.root, "outside-cursor");
+    await mkdir(outsideCursor, { recursive: true });
+    await symlink(outsideCursor, path.join(fx.repoDir, ".cursor"), "dir");
+    await expect(mergeCursorWorktreesConfig({ projectRoot: fx.repoDir })).rejects.toThrow(
+      /outside project root/i,
+    );
+    expect(await exists(path.join(outsideCursor, "worktrees.json"))).toBe(false);
+  });
+
+  it("P0-2: runClaudeWorktreeRemove enforces repo ownership, rejects subdirectories, primary worktree, foreign repo, and non-git cwd", async () => {
+    const fxA = await initRepo("repo-a");
+    const fxB = await initRepo("repo-b");
+
+    // Create valid linked worktree in repo A and repo B
+    const createA = await runClaudeWorktreeCreate({
+      stdin: JSON.stringify({ cwd: fxA.repoDir, name: "wt-a" }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(createA.exitCode).toBe(0);
+    const wtAPath = createA.stdout.trim();
+
+    const createB = await runClaudeWorktreeCreate({
+      stdin: JSON.stringify({ cwd: fxB.repoDir, name: "wt-b" }),
+      env: fxB.env,
+      registry: { stateDir: fxB.stateDir },
+      homeDir: fxB.homeDir,
+    });
+    expect(createB.exitCode).toBe(0);
+    const wtBPath = createB.stdout.trim();
+
+    // 1. Subdirectory inside linked worktree must be refused (leaves worktree intact)
+    const subDir = path.join(wtAPath, "nested-dir");
+    await mkdir(subDir, { recursive: true });
+    const subRes = await runClaudeWorktreeRemove({
+      stdin: JSON.stringify({ cwd: fxA.repoDir, worktree_path: subDir }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(subRes.exitCode).toBe(1);
+    expect(subRes.stdout).toBe("");
+    expect(await exists(wtAPath)).toBe(true);
+
+    // 2. Foreign repository worktree must be refused when cwd is repo A
+    const foreignRes = await runClaudeWorktreeRemove({
+      stdin: JSON.stringify({ cwd: fxA.repoDir, worktree_path: wtBPath }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(foreignRes.exitCode).toBe(1);
+    expect(foreignRes.stdout).toBe("");
+    expect(await exists(wtBPath)).toBe(true);
+
+    // 3. Primary worktree must be refused
+    const primaryRes = await runClaudeWorktreeRemove({
+      stdin: JSON.stringify({ cwd: wtAPath, worktree_path: fxA.repoDir }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(primaryRes.exitCode).toBe(1);
+    expect(await exists(fxA.repoDir)).toBe(true);
+
+    // 4. Non-git cwd must fail-closed
+    const nonGit = path.join(fxA.root, "not-a-repo");
+    await mkdir(nonGit, { recursive: true });
+    const nonGitRes = await runClaudeWorktreeRemove({
+      stdin: JSON.stringify({ cwd: nonGit, worktree_path: wtAPath }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(nonGitRes.exitCode).toBe(1);
+    expect(await exists(wtAPath)).toBe(true);
+
+    // 5. Exact linked worktree root of same repo succeeds cleanly
+    const okRes = await runClaudeWorktreeRemove({
+      stdin: JSON.stringify({ cwd: fxA.repoDir, worktree_path: wtAPath }),
+      env: fxA.env,
+      registry: { stateDir: fxA.stateDir },
+      homeDir: fxA.homeDir,
+    });
+    expect(okRes.exitCode).toBe(0);
+    expect(okRes.stdout).toBe("");
+    expect(await exists(wtAPath)).toBe(false);
+  });
+
+  it("P1-6 & P2-3: rolls back newly created worktree and branch when runUp fails, and rejects reserved name HEAD", async () => {
+    expect(validateSafeWorktreeName("HEAD").valid).toBe(false);
+    expect(validateSafeWorktreeName("head").valid).toBe(false);
+
+    const fx = await initRepo("rollback-app");
+    // Corrupt wtlane.toml so git worktree add succeeds, then runUp fails
+    await writeFile(path.join(fx.repoDir, "wtlane.toml"), "version = [broken toml\n", "utf8");
+    await git(fx.repoDir, ["add", "wtlane.toml"]);
+    await git(fx.repoDir, ["commit", "-m", "add invalid toml"]);
+
+    const res = await runClaudeWorktreeCreate({
+      stdin: JSON.stringify({ cwd: fx.repoDir, name: "feat/rollback-branch" }),
+      env: fx.env,
+      registry: { stateDir: fx.stateDir },
+      homeDir: fx.homeDir,
+    });
+    expect(res.exitCode).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toMatch(/Rolled back/i);
+
+    // Neither the worktree dir nor the newly created branch may remain
+    const wtDir = path.join(fx.repoDir, ".claude", "worktrees", "feat-rollback-branch");
+    expect(await exists(wtDir)).toBe(false);
+    const branches = await git(fx.repoDir, ["branch", "--list", "feat/rollback-branch"]);
+    expect(branches).toBe("");
   });
 });

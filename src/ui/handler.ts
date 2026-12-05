@@ -43,6 +43,7 @@ import {
   resolveGlobalConfigPath,
   resolveRepoSidecarConfigPath,
   WORKSPACE_ID_PATTERN,
+  XdgPathSecurityError,
 } from "../utils/xdg.js";
 import { renderControlTowerPage } from "./page.js";
 import {
@@ -1158,10 +1159,28 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
           tail = Math.min(2000, Math.max(1, Number.parseInt(rawTail.trim(), 10)));
         }
 
-        const candidates = await listWorkspaceLogCandidates(rawWorkspaceId, {
-          stateDir: deps.stateDir,
-          env: hostEnv,
-        });
+        let candidates: Awaited<ReturnType<typeof listWorkspaceLogCandidates>>;
+        try {
+          candidates = await listWorkspaceLogCandidates(rawWorkspaceId, {
+            stateDir: deps.stateDir,
+            env: hostEnv,
+          });
+        } catch (error) {
+          if (error instanceof XdgPathSecurityError) {
+            writeJson(res, 403, {
+              ok: false,
+              error: "path_security_violation",
+              message: sanitizeDiagnosticText(error.message),
+            });
+            return;
+          }
+          writeJson(res, 500, {
+            ok: false,
+            error: "logs_list_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+          return;
+        }
         const target =
           rawProc.length > 0
             ? candidates.find((c) => c.procId === rawProc || c.procId.startsWith(rawProc))
@@ -1212,9 +1231,10 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
               total_bytes: readRes.totalBytes,
             });
           } catch (error) {
-            writeJson(res, 500, {
+            const isSecurityErr = error instanceof XdgPathSecurityError;
+            writeJson(res, isSecurityErr ? 403 : 500, {
               ok: false,
-              error: "logs_read_failed",
+              error: isSecurityErr ? "path_security_violation" : "logs_read_failed",
               message: sanitizeDiagnosticText(
                 error instanceof Error ? error.message : String(error),
               ),

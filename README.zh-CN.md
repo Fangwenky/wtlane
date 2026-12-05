@@ -132,7 +132,7 @@ wtlane top
 | `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | 分配端口、执行冷启动 bootstrap、拉起隔离状态驱动、注册路由与环境                                           |
 | `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | 优雅停机 PGID 进程组、销毁隔离状态/卷、注销路由并释放端口                                                  |
 | `wtlane exec [--daemon \| -i] [--worktree <path>] -- <cmd...>`                                                          | 注入隔离环境并托管运行进程（前台、`--daemon` 后台或 `-i` 原生 TTY 直通）                                   |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--lines <n>]`                                     | 查看各车道托管进程与实时追踪脱敏轮转日志                                                                   |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 查看各车道托管进程与实时追踪脱敏轮转日志                                                                   |
 | `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | 信任/撤销仓库脚本指纹与手动触发 worktree 冷启动 bootstrap                                                  |
 | `wtlane status [--all] [--json]` / `wtlane config show [--json]` / `wtlane env [--shell ...]`                           | 查看活跃车道、生效配置层与导出隔离环境变量                                                                 |
 | `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | 打开闭环 Web 控制塔或交互式终端实时看板                                                                    |

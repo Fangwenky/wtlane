@@ -5,6 +5,9 @@ import { parse as parseYaml } from "yaml";
 
 export const MAX_MONOREPO_SERVICES = 6;
 const MAX_SCAN_DEPTH = 3;
+const MAX_MANIFEST_BYTES = 1024 * 1024; // 1 MiB safety limit for static manifest reads
+const MAX_GLOB_PATTERNS = 256;
+const MAX_GLOB_PATTERN_LENGTH = 512;
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -107,6 +110,10 @@ export interface MonorepoDetectionResult {
   readonly rustFrameworks: readonly string[];
 }
 
+function compareCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -126,10 +133,14 @@ function readSafeTextSync(realRoot: string, relPath: string): string | null {
   }
   try {
     const info = lstatSync(candidate);
-    if (info.isSymbolicLink() || !info.isFile()) {
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_MANIFEST_BYTES) {
       return null;
     }
-    return readFileSync(candidate, "utf8");
+    const realCandidate = realpathSync(candidate);
+    if (!isPathInsideCanonicalRoot(realCandidate, realRoot)) {
+      return null;
+    }
+    return readFileSync(realCandidate, "utf8");
   } catch {
     return null;
   }
@@ -145,7 +156,11 @@ function isDirectoryInsideRootSync(realRoot: string, relPath: string): boolean {
   }
   try {
     const info = lstatSync(candidate);
-    return !info.isSymbolicLink() && info.isDirectory();
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return false;
+    }
+    const realCandidate = realpathSync(candidate);
+    return isPathInsideCanonicalRoot(realCandidate, realRoot);
   } catch {
     return false;
   }
@@ -156,44 +171,102 @@ function normalizePosixRel(raw: string): string {
   return cleaned;
 }
 
-function globToRegExp(pattern: string): RegExp {
-  const normalized = normalizePosixRel(pattern);
-  let regexStr = "^";
-  for (let i = 0; i < normalized.length; i += 1) {
-    const ch = normalized[i] ?? "";
-    if (ch === "*") {
-      if (normalized[i + 1] === "*") {
-        if (normalized[i + 2] === "/") {
-          regexStr += "(?:.+/)?";
-          i += 2;
-        } else {
-          regexStr += ".*";
-          i += 1;
-        }
-      } else {
-        regexStr += "[^/]*";
-      }
-      continue;
-    }
-    if (ch === "?") {
-      regexStr += "[^/]";
-      continue;
-    }
-    if (/[.+^${}()|[\]\\]/.test(ch)) {
-      regexStr += `\\${ch}`;
-      continue;
-    }
-    regexStr += ch;
-  }
-  regexStr += "$";
-  return new RegExp(regexStr);
+function collapseSegmentStars(pattern: string): string {
+  return pattern.replace(/\*+/g, "*");
 }
 
-function segmentMatchesGlob(segment: string, pattern: string): boolean {
-  if (pattern === "*" || pattern === "**") {
+/**
+ * Linear-time non-backtracking glob matcher for a single path segment (`*` and `?`).
+ * Guaranteed O(N + M) / O(N * M) worst-case with zero regex backtracking / ReDoS.
+ */
+function segmentMatchesGlob(segment: string, rawPattern: string): boolean {
+  const pattern = collapseSegmentStars(rawPattern);
+  if (pattern === "*") {
     return true;
   }
-  return globToRegExp(pattern).test(segment);
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < segment.length) {
+    const pch = pattern[pi];
+    if (pi < pattern.length && (pch === "?" || pch === segment[si])) {
+      si += 1;
+      pi += 1;
+    } else if (pi < pattern.length && pch === "*") {
+      starIdx = pi;
+      matchIdx = si;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < pattern.length && pattern[pi] === "*") {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
+function splitCollapsedGlobSegments(rawPattern: string): string[] {
+  const normalized = normalizePosixRel(rawPattern);
+  if (!normalized || normalized.length > MAX_GLOB_PATTERN_LENGTH) {
+    return [];
+  }
+  const rawSegs = normalized.split("/").filter((s) => s.length > 0);
+  const collapsed: string[] = [];
+  for (const seg of rawSegs) {
+    const next = seg === "**" ? "**" : collapseSegmentStars(seg);
+    if (next === "**" && collapsed[collapsed.length - 1] === "**") {
+      continue;
+    }
+    collapsed.push(next);
+  }
+  return collapsed;
+}
+
+/**
+ * Polynomial-time DP matcher for POSIX relative path globs supporting `*`, `?`, and `**`.
+ * Immune to catastrophic regex backtracking regardless of wildcard repetition.
+ */
+function pathMatchesGlob(relPath: string, rawPattern: string): boolean {
+  const patSegs = splitCollapsedGlobSegments(rawPattern);
+  if (patSegs.length === 0) {
+    return false;
+  }
+  const pathSegs = normalizePosixRel(relPath)
+    .split("/")
+    .filter((s) => s.length > 0);
+  const m = patSegs.length;
+  const n = pathSegs.length;
+
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (let i = 1; i <= m; i += 1) {
+    const pat = patSegs[i - 1] ?? "";
+    const curr = new Uint8Array(n + 1);
+    if (pat === "**") {
+      curr[0] = prev[0] ?? 0;
+      for (let j = 1; j <= n; j += 1) {
+        curr[j] = (prev[j] ?? 0) | (curr[j - 1] ?? 0);
+      }
+    } else {
+      for (let j = 1; j <= n; j += 1) {
+        if (prev[j - 1] === 1 && segmentMatchesGlob(pathSegs[j - 1] ?? "", pat)) {
+          curr[j] = 1;
+        }
+      }
+    }
+    prev = curr;
+  }
+
+  return prev[n] === 1;
 }
 
 /**
@@ -202,19 +275,32 @@ function segmentMatchesGlob(segment: string, pattern: string): boolean {
  */
 function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Set<string>): void {
   const normalized = normalizePosixRel(rawPattern);
-  if (!normalized || normalized === "." || normalized.includes("..")) {
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized.includes("..") ||
+    normalized.length > MAX_GLOB_PATTERN_LENGTH
+  ) {
     return;
   }
 
-  const segments = normalized.split("/").filter((s) => s.length > 0);
-  if (segments.length === 0 || segments.length > MAX_SCAN_DEPTH + 1) {
+  const segments = splitCollapsedGlobSegments(normalized);
+  if (segments.length === 0 || segments.length > MAX_SCAN_DEPTH + 2) {
     return;
   }
+
+  const visited = new Set<string>();
 
   const walk = (currentRel: string, segIdx: number, depth: number): void => {
     if (depth > MAX_SCAN_DEPTH) {
       return;
     }
+    const visitKey = `${currentRel}\0${segIdx}`;
+    if (visited.has(visitKey)) {
+      return;
+    }
+    visited.add(visitKey);
+
     if (segIdx >= segments.length) {
       if (currentRel && isDirectoryInsideRootSync(rootDir, currentRel)) {
         outDirs.add(currentRel);
@@ -229,6 +315,9 @@ function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Se
       if (depth >= MAX_SCAN_DEPTH) {
         return;
       }
+      if (currentRel && !isDirectoryInsideRootSync(rootDir, currentRel)) {
+        return;
+      }
       const absDir = currentRel ? path.join(rootDir, currentRel) : rootDir;
       let entries: Dirent[];
       try {
@@ -241,6 +330,9 @@ function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Se
           continue;
         }
         const nextRel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+        if (!isDirectoryInsideRootSync(rootDir, nextRel)) {
+          continue;
+        }
         walk(nextRel, segIdx, depth + 1);
       }
       return;
@@ -257,6 +349,9 @@ function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Se
       return;
     }
 
+    if (currentRel && !isDirectoryInsideRootSync(rootDir, currentRel)) {
+      return;
+    }
     const absDir = currentRel ? path.join(rootDir, currentRel) : rootDir;
     let entries: Dirent[];
     try {
@@ -272,6 +367,9 @@ function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Se
         continue;
       }
       const nextRel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+      if (!isDirectoryInsideRootSync(rootDir, nextRel)) {
+        continue;
+      }
       walk(nextRel, segIdx + 1, depth + 1);
     }
   };
@@ -281,20 +379,20 @@ function expandPositiveGlobSync(rootDir: string, rawPattern: string, outDirs: Se
 
 function expandWorkspacePatternsSync(rootDir: string, rawPatterns: readonly string[]): string[] {
   const positive: string[] = [];
-  const negativeRegexes: RegExp[] = [];
+  const negativePatterns: string[] = [];
 
-  for (const raw of rawPatterns) {
+  for (const raw of rawPatterns.slice(0, MAX_GLOB_PATTERNS)) {
     if (typeof raw !== "string") {
       continue;
     }
     const trimmed = raw.trim();
-    if (!trimmed) {
+    if (!trimmed || trimmed.length > MAX_GLOB_PATTERN_LENGTH) {
       continue;
     }
     if (trimmed.startsWith("!")) {
       const negPattern = normalizePosixRel(trimmed.slice(1));
       if (negPattern) {
-        negativeRegexes.push(globToRegExp(negPattern));
+        negativePatterns.push(negPattern);
       }
     } else {
       positive.push(trimmed);
@@ -307,8 +405,8 @@ function expandWorkspacePatternsSync(rootDir: string, rawPatterns: readonly stri
   }
 
   return Array.from(matched)
-    .filter((rel) => !negativeRegexes.some((rx) => rx.test(rel)))
-    .sort((a, b) => a.localeCompare(b));
+    .filter((rel) => !negativePatterns.some((pat) => pathMatchesGlob(rel, pat)))
+    .sort(compareCodePoint);
 }
 
 function sanitizeServiceKey(raw: string): string {
@@ -321,9 +419,25 @@ function sanitizeServiceKey(raw: string): string {
 }
 
 function detectGoFrameworks(goModContent: string): string[] {
+  const activeLines: string[] = [];
+  for (const rawLine of goModContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("//")) {
+      continue;
+    }
+    if (/\/\/\s*indirect\b/i.test(rawLine)) {
+      continue;
+    }
+    const commentIdx = rawLine.indexOf("//");
+    const codePart = commentIdx >= 0 ? rawLine.slice(0, commentIdx) : rawLine;
+    if (codePart.trim().length > 0) {
+      activeLines.push(codePart);
+    }
+  }
+  const activeText = activeLines.join("\n");
   const found: string[] = [];
   for (const item of GO_WEB_FRAMEWORK_PATTERNS) {
-    if (item.pattern.test(goModContent)) {
+    if (item.pattern.test(activeText)) {
       found.push(item.name);
     }
   }
@@ -333,9 +447,11 @@ function detectGoFrameworks(goModContent: string): string[] {
 function detectRustFrameworks(cargoTomlContent: string): {
   readonly frameworks: string[];
   readonly workspaceMembers: string[];
+  readonly workspaceExclude: string[];
 } {
   const frameworks: string[] = [];
   const workspaceMembers: string[] = [];
+  const workspaceExclude: string[] = [];
 
   try {
     const parsed = parseToml(cargoTomlContent) as Record<string, unknown>;
@@ -354,6 +470,13 @@ function detectRustFrameworks(cargoTomlContent: string): {
           }
         }
       }
+      if (Array.isArray(parsed.workspace.exclude)) {
+        for (const excl of parsed.workspace.exclude) {
+          if (typeof excl === "string" && excl.trim()) {
+            workspaceExclude.push(excl.trim());
+          }
+        }
+      }
     }
     for (const fw of RUST_WEB_FRAMEWORKS) {
       if (depTables.some((table) => fw in table)) {
@@ -369,7 +492,18 @@ function detectRustFrameworks(cargoTomlContent: string): {
     }
   }
 
-  return { frameworks, workspaceMembers };
+  return { frameworks, workspaceMembers, workspaceExclude };
+}
+
+function isLibraryBuildOnlyScript(scriptCmd: string): boolean {
+  const trimmed = scriptCmd.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  // Pure bundler/typechecker watch commands that do not serve HTTP/TCP traffic.
+  return /^(?:(?:pnpm|npm|yarn|bun)\s+(?:exec\s+)?)?(?:npx\s+)?(?:vite\s+build\b|tsc\b|tsup\b|rollup\b|esbuild\b|swc\b|unbuild\b|microbundle\b|pkgroll\b|babel\b|tailwindcss\b)/i.test(
+    trimmed,
+  );
 }
 
 function extractTurboPersistentTasks(turboRaw: string): string[] {
@@ -411,6 +545,9 @@ interface RawServiceCandidate {
 }
 
 function listSubdirsBoundedSync(rootDir: string, relDir: string): string[] {
+  if (relDir && !isDirectoryInsideRootSync(rootDir, relDir)) {
+    return [];
+  }
   const absDir = relDir ? path.join(rootDir, relDir) : rootDir;
   let entries: Dirent[];
   try {
@@ -426,9 +563,13 @@ function listSubdirsBoundedSync(rootDir: string, relDir: string): string[] {
     if (entry.name.startsWith(".")) {
       continue;
     }
-    dirs.push(relDir ? `${relDir}/${entry.name}` : entry.name);
+    const nextRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+    if (!isDirectoryInsideRootSync(rootDir, nextRel)) {
+      continue;
+    }
+    dirs.push(nextRel);
   }
-  return dirs.sort((a, b) => a.localeCompare(b));
+  return dirs.sort(compareCodePoint);
 }
 
 /**
@@ -556,21 +697,22 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
   }
   const runnableScriptSet = new Set<string>([...RUNNABLE_SCRIPT_NAMES, ...persistentTasks]);
 
-  // Stage 1e: Go (`go.mod`) & Rust (`Cargo.toml`) at root and top-level service dirs
+  // Stage 1e: Go (`go.mod`) & Rust (`Cargo.toml`) at root and APP_DIR_PREFIXES service dirs
+  // (explicitly excludes examples/, fixtures/, tests/ to avoid false positives).
   const goFrameworksSet = new Set<string>();
   const rustFrameworksSet = new Set<string>();
   const nativeScanDirs = new Set<string>(["."]);
 
   for (const dir of topLevelDirs) {
-    nativeScanDirs.add(dir);
     if (APP_DIR_PREFIXES.has(dir.toLowerCase())) {
+      nativeScanDirs.add(dir);
       for (const nested of listSubdirsBoundedSync(realRoot, dir)) {
         nativeScanDirs.add(nested);
       }
     }
   }
 
-  // Check root Cargo.toml workspace members too
+  // Check root Cargo.toml workspace members too (respecting [workspace].exclude)
   if (rootCargoRaw !== null) {
     const rootCargo = detectRustFrameworks(rootCargoRaw);
     for (const fw of rootCargo.frameworks) {
@@ -580,7 +722,11 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
       if (kind === "none") {
         kind = "cargo";
       }
-      const cargoDirs = expandWorkspacePatternsSync(realRoot, rootCargo.workspaceMembers);
+      const cargoPatterns = [
+        ...rootCargo.workspaceMembers,
+        ...rootCargo.workspaceExclude.map((excl) => (excl.startsWith("!") ? excl : `!${excl}`)),
+      ];
+      const cargoDirs = expandWorkspacePatternsSync(realRoot, cargoPatterns);
       for (const d of cargoDirs) {
         workspaceDirSet.add(d);
         nativeScanDirs.add(d);
@@ -588,7 +734,7 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
     }
   }
 
-  const allWorkspaceDirs = Array.from(workspaceDirSet).sort((a, b) => a.localeCompare(b));
+  const allWorkspaceDirs = Array.from(workspaceDirSet).sort(compareCodePoint);
   const rawCandidates: RawServiceCandidate[] = [];
   const seenCandidateDirs = new Set<string>();
 
@@ -622,9 +768,13 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
       }
     }
 
-    const runnableScripts = Object.keys(scriptsObj).filter(
-      (name) => typeof scriptsObj[name] === "string" && runnableScriptSet.has(name),
-    );
+    const runnableScripts = Object.keys(scriptsObj).filter((name) => {
+      const cmd = scriptsObj[name];
+      if (typeof cmd !== "string" || !runnableScriptSet.has(name)) {
+        return false;
+      }
+      return !isLibraryBuildOnlyScript(cmd);
+    });
 
     let hasNxRunnableTarget = false;
     if (nxProjRaw !== null) {
@@ -654,7 +804,7 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
 
     // Strict library filter:
     // - Under apps/* or services/*: runnable script OR known framework qualifies
-    // - Under packages/* or other dirs: MUST have BOTH runnable script AND known web/server framework
+    // - Under packages/* or other dirs: MUST have BOTH runnable server script AND known web/server framework
     const qualifies = isAppDir
       ? hasRunnableScript || hasKnownFramework
       : hasRunnableScript && hasKnownFramework;
@@ -676,7 +826,8 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
   }
 
   // Stage 2b: Inspect Go (`go.mod`) and Rust (`Cargo.toml`) candidates
-  const sortedNativeDirs = Array.from(nativeScanDirs).sort((a, b) => a.localeCompare(b));
+  const sortedNativeDirs = Array.from(nativeScanDirs).sort(compareCodePoint);
+  let detectedNativeSubdirServiceCount = 0;
   for (const relPath of sortedNativeDirs) {
     const goModRel = relPath === "." ? "go.mod" : `${relPath}/go.mod`;
     const cargoRel = relPath === "." ? "Cargo.toml" : `${relPath}/Cargo.toml`;
@@ -693,6 +844,7 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
     }
     if (goFws.length > 0 && relPath !== "." && !seenCandidateDirs.has(relPath)) {
       seenCandidateDirs.add(relPath);
+      detectedNativeSubdirServiceCount += 1;
       rawCandidates.push({
         relPath,
         baseName: sanitizeServiceKey(path.posix.basename(relPath)),
@@ -704,6 +856,7 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
       });
     } else if (rustFws.length > 0 && relPath !== "." && !seenCandidateDirs.has(relPath)) {
       seenCandidateDirs.add(relPath);
+      detectedNativeSubdirServiceCount += 1;
       rawCandidates.push({
         relPath,
         baseName: sanitizeServiceKey(path.posix.basename(relPath)),
@@ -716,12 +869,80 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
     }
   }
 
-  // Deterministic sort by relPath
-  rawCandidates.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  // Stage 2c: Hybrid repo with runnable root frontend package.json (no JS workspaces)
+  // alongside native Go/Rust subdir service(s) — preserve root `web` so it is never dropped!
+  if (
+    allWorkspaceDirs.length === 0 &&
+    detectedNativeSubdirServiceCount > 0 &&
+    rootPkgRaw !== null &&
+    !seenCandidateDirs.has(".")
+  ) {
+    try {
+      const parsedRoot = JSON.parse(rootPkgRaw) as Record<string, unknown>;
+      const rootScripts = isPlainObject(parsedRoot.scripts) ? parsedRoot.scripts : {};
+      const rootDeps = {
+        ...(isPlainObject(parsedRoot.dependencies) ? parsedRoot.dependencies : {}),
+        ...(isPlainObject(parsedRoot.devDependencies) ? parsedRoot.devDependencies : {}),
+      };
+      const rootRunnable = Object.keys(rootScripts).filter((name) => {
+        const cmd = rootScripts[name];
+        return (
+          typeof cmd === "string" && runnableScriptSet.has(name) && !isLibraryBuildOnlyScript(cmd)
+        );
+      });
+      const rootDepKeys = Object.keys(rootDeps);
+      const rootFrontend = rootDepKeys.find((d) => FRONTEND_FRAMEWORKS.has(d)) ?? null;
+      const rootBackend = rootDepKeys.find((d) => BACKEND_JS_FRAMEWORKS.has(d)) ?? null;
+      if (rootRunnable.length > 0 || rootFrontend !== null || rootBackend !== null) {
+        seenCandidateDirs.add(".");
+        rawCandidates.push({
+          relPath: ".",
+          baseName: "web",
+          packageJsonRelPath: "package.json",
+          language: "js",
+          framework: rootFrontend ?? rootBackend,
+          isFrontend: true,
+          runnableScripts: rootRunnable,
+        });
+      }
+    } catch {
+      // Ignore malformed root package.json
+    }
+  }
 
-  const totalRunnableCount = rawCandidates.length;
+  // Deterministic code-point sort with priority preservation before 6-service cap:
+  // primary web/frontend and api + APP_DIR_PREFIXES are retained before lower-priority dirs.
+  const candidatePriorityRank = (c: RawServiceCandidate): number => {
+    if (c.baseName === "web" || c.baseName === "frontend") {
+      return 0;
+    }
+    if (c.isFrontend) {
+      return 1;
+    }
+    if (c.baseName === "api" || c.baseName === "backend") {
+      return 2;
+    }
+    const topSeg = c.relPath.split("/")[0]?.toLowerCase() ?? "";
+    if (c.relPath === "." || APP_DIR_PREFIXES.has(topSeg)) {
+      return 3;
+    }
+    return 4;
+  };
+
+  const prioritized = [...rawCandidates].sort((a, b) => {
+    const rankDiff = candidatePriorityRank(a) - candidatePriorityRank(b);
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    return compareCodePoint(a.relPath, b.relPath);
+  });
+
+  const totalRunnableCount = prioritized.length;
   const capped = totalRunnableCount > MAX_MONOREPO_SERVICES;
-  const selectedRaw = capped ? rawCandidates.slice(0, MAX_MONOREPO_SERVICES) : rawCandidates;
+  const selectedRaw = (capped ? prioritized.slice(0, MAX_MONOREPO_SERVICES) : prioritized).sort(
+    (a, b) => compareCodePoint(a.relPath, b.relPath),
+  );
+  const skippedRaw = capped ? prioritized.slice(MAX_MONOREPO_SERVICES) : [];
 
   // Deduplicate service names deterministically
   const usedNames = new Set<string>();
@@ -764,7 +985,7 @@ export async function detectMonorepo(rootDir: string): Promise<MonorepoDetection
   });
 
   if (capped) {
-    const skipped = rawCandidates.slice(MAX_MONOREPO_SERVICES).map((c) => c.relPath);
+    const skipped = skippedRaw.map((c) => c.relPath).sort(compareCodePoint);
     warnings.push(
       `Detected ${totalRunnableCount} runnable monorepo services; capped at ${MAX_MONOREPO_SERVICES} (${services.map((s) => s.name).join(", ")}). Skipped: ${skipped.join(", ")}.`,
     );

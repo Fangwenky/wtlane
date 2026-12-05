@@ -1,5 +1,6 @@
 import path from "node:path";
 import { CliError } from "../cli/output.js";
+import { resolvePathInsideRootOrFuture } from "../config/env-renderer.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import type { StatePathOptions } from "../utils/xdg.js";
 import { createConfigBackup } from "./backup.js";
@@ -887,7 +888,19 @@ export async function mergeClaudeLocalWorktreeHooks(
   options: ClaudeLocalWorktreeHooksOptions,
 ): Promise<ClaudeLocalWorktreeHooksResult> {
   const projectRoot = path.resolve(options.projectRoot);
-  const filePath = path.join(projectRoot, ".claude", "settings.local.json");
+  let filePath: string;
+  try {
+    filePath = await resolvePathInsideRootOrFuture(
+      projectRoot,
+      path.join(".claude", "settings.local.json"),
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to write Claude local worktree hooks outside project root "${projectRoot}": ${msg}`,
+    );
+  }
   const dryRun = Boolean(options.dryRun);
 
   const existing = await readJsonObjectFile(filePath);

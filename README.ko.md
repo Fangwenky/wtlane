@@ -59,7 +59,7 @@ _병렬 에이전트. 충돌 제로. 좀비 프로세스 제로._<br />
 
 **Zero-Config(무설정)**으로 바로 동작합니다. `git status`를 건드리지 않고 Postgres/SQLite/Redis/Docker Compose를 격리하려면 **`wtlane init --global --auto-isolate`**를, 프로젝트 단위 네이티브 브리지에는 **`wtlane init --with-claude`** / **`wtlane init --with-cursor`**를 사용하세요.
 
-## 핵심 기능 (v0.4.0)
+## 핵심 기능
 
 1. **콜드스타트 Bootstrap & 저장소 스크립트 신뢰 게이트 (`[bootstrap]`, `wtlane trust`, `wtlane bootstrap`)**
    `.worktreeinclude` 복사(`.env*`, `.wtlane/`, Python `.venv` 엄격 차단) 및 lockfile SHA-256 일치 시 안전한 CoW 복제(`deps = "cow"` 기본: macOS 동일 볼륨 `cp -cRP`, Linux `--reflink=always` 사전 점검, `.venv` 절대 복사 금지). 저장소 내 훅 스크립트는 `wtlane trust` 해시 승인이 필요해 비대화형 에이전트에서 무단 실행되지 않습니다.
@@ -113,7 +113,7 @@ wtlane top
 | `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | 포트 할당, bootstrap, 격리 상태 드라이버, 프록시 라우트 및 환경 프로비저닝                                     |
 | `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID 프로세스 그룹 안전 종료, 격리 상태/볼륨/라우트 정리 및 포트 해제                                          |
 | `wtlane exec [--daemon \| -i] [--worktree <path>] -- <cmd...>`                                                          | 격리 환경으로 명령 실행(PGID 관리 / `--daemon` 백그라운드 / `-i` 네이티브 TTY)                                 |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--lines <n>]`                                     | 관리 프로세스 목록 조회 및 마스킹 로테이션 로그 실시간 스트리밍                                                |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 관리 프로세스 목록 조회 및 마스킹 로테이션 로그 실시간 스트리밍                                                |
 | `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | 저장소 훅 지문 승인/철회 및 worktree bootstrap 실행                                                            |
 | `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | 내장 Web 컨트롤 타워 또는 대화형 터미널 대시보드 실행                                                          |
 | `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | `portless`(Chain Mode 릴레이) 또는 내장 `:1355` HTTP/HTTPS 리버스 프록시 관리                                  |

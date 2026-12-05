@@ -1,5 +1,6 @@
 import path from "node:path";
 import { CliError } from "../cli/output.js";
+import { resolvePathInsideRootOrFuture } from "../config/env-renderer.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { type JsonRecord, readJsonObjectFile } from "./json-merge.js";
 
@@ -27,7 +28,19 @@ export async function mergeCursorWorktreesConfig(
   options: CursorWorktreesMergeOptions,
 ): Promise<CursorWorktreesMergeResult> {
   const projectRoot = path.resolve(options.projectRoot);
-  const filePath = path.join(projectRoot, ".cursor", "worktrees.json");
+  let filePath: string;
+  try {
+    filePath = await resolvePathInsideRootOrFuture(
+      projectRoot,
+      path.join(".cursor", "worktrees.json"),
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new CliError(
+      "INVALID_CONFIG",
+      `Refusing to write Cursor worktrees config outside project root "${projectRoot}": ${msg}`,
+    );
+  }
   const dryRun = Boolean(options.dryRun);
 
   const existing = await readJsonObjectFile(filePath);

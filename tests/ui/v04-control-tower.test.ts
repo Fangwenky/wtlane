@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type net from "node:net";
 import os from "node:os";
@@ -1016,5 +1016,62 @@ setInterval(() => {}, 1000);
     await new Promise((r) => setTimeout(r, 20));
     expect(modalTitle.textContent).toBe("Stop feat-billing?");
     expect(collectText(modalBody)).not.toContain("stale-orphan");
+  });
+
+  it("P1-3: returns 403 JSON on /logs and /logs/stream when workspace logs/ is tampered with a symlink, without crashing the server", async () => {
+    const fx = await setupFixture();
+    const wsId = fx.linkedUp.worktree.workspaceId;
+
+    // Replace workspace logs/ dir with a symlink pointing outside stateDir
+    const outsideDir = path.join(fx.rootDir, "outside-logs-target");
+    await mkdir(outsideDir, { recursive: true });
+    const wsDir = path.join(fx.stateDir, "workspaces", wsId);
+    await mkdir(wsDir, { recursive: true });
+    const logsDir = path.join(wsDir, "logs");
+    await rm(logsDir, { recursive: true, force: true });
+    await symlink(outsideDir, logsDir, "dir");
+
+    let serverPort = 0;
+    const handler = createControlTowerHandler({
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cwd: fx.primaryDir,
+      getAllowedPorts: () => new Set([serverPort]),
+    });
+    cleanupHandlers.push(handler);
+
+    const server = http.createServer((req, res) => {
+      void handler.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    cleanupServers.push(server);
+    serverPort = (server.address() as net.AddressInfo).port;
+
+    const logsResp = await rawHttpRequest({
+      port: serverPort,
+      method: "GET",
+      path: `/api/lanes/${wsId}/logs`,
+      headers: { Host: `127.0.0.1:${serverPort}` },
+    });
+    expect(logsResp.status).toBe(403);
+    expect(JSON.parse(logsResp.body).error).toBe("path_security_violation");
+
+    const streamResp = await rawHttpRequest({
+      port: serverPort,
+      method: "GET",
+      path: `/api/lanes/${wsId}/logs/stream`,
+      headers: { Host: `127.0.0.1:${serverPort}` },
+    });
+    expect(streamResp.status).toBe(403);
+    expect(JSON.parse(streamResp.body).error).toBe("path_security_violation");
+
+    // Server MUST stay alive and serve normal requests cleanly afterwards
+    const snapResp = await rawHttpRequest({
+      port: serverPort,
+      method: "GET",
+      path: "/api/snapshot",
+      headers: { Host: `127.0.0.1:${serverPort}` },
+    });
+    expect(snapResp.status).toBe(200);
   });
 });

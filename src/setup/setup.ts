@@ -135,6 +135,23 @@ export function validateSetupOptions(options: SetupOptions): readonly AgentId[] 
   return parseAgentFilter(options.agents);
 }
 
+function inferManifestAntigravityBaseDir(manifest: SetupManifest): string | undefined {
+  const entry = manifest.agents.antigravity;
+  if (!entry) {
+    return undefined;
+  }
+  if (entry.hooks?.path) {
+    return path.dirname(entry.hooks.path);
+  }
+  if (entry.mcp?.target) {
+    return path.dirname(entry.mcp.target);
+  }
+  if (entry.skill?.path) {
+    return path.dirname(path.dirname(entry.skill.path));
+  }
+  return undefined;
+}
+
 async function persistGlobalHookMode(options: {
   readonly hookMode: HookMode;
   readonly env: NodeJS.ProcessEnv;
@@ -152,6 +169,15 @@ async function persistGlobalHookMode(options: {
     ...(options.configDir ? { configDir: options.configDir } : {}),
   });
   const existing = await readFileIfExists(configPath);
+  let preservedMode = 0o600;
+  if (existing !== null) {
+    try {
+      const info = await lstat(configPath);
+      preservedMode = info.mode & 0o777;
+    } catch {
+      preservedMode = 0o600;
+    }
+  }
   let parsed: Record<string, unknown> = { version: WTLANE_CONFIG_VERSION };
   if (existing !== null && existing.trim().length > 0) {
     try {
@@ -171,6 +197,19 @@ async function persistGlobalHookMode(options: {
         },
       };
     }
+  }
+
+  if (parsed.hooks !== undefined && !isPlainObject(parsed.hooks)) {
+    return {
+      action: {
+        agent: "canonical",
+        component: "hooks",
+        status: "skipped",
+        target: configPath,
+        method: "file",
+        message: `Skipped updating [hooks].mode in ${configPath}: existing "hooks" key is not a TOML table.`,
+      },
+    };
   }
 
   const existingHooks = isPlainObject(parsed.hooks) ? { ...parsed.hooks } : {};
@@ -211,7 +250,9 @@ async function persistGlobalHookMode(options: {
   existingHooks.mode = options.hookMode;
   parsed.hooks = existingHooks;
 
-  await writeFileAtomic(configPath, `${stringifyToml(parsed).trimEnd()}\n`, { mode: 0o644 });
+  await writeFileAtomic(configPath, `${stringifyToml(parsed).trimEnd()}\n`, {
+    mode: preservedMode,
+  });
   return {
     action: {
       agent: "canonical",
@@ -751,7 +792,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
   const cliRunner = options.cliRunner ?? createDefaultSetupCliRunner();
   const symlinkFn = options.symlinkFn ?? defaultSymlinkCreator;
 
-  const allSpecs = buildAgentSpecs(homeDir);
+  const { manifest: loadedManifest, path: manifestPath } = await readSetupManifest(stateOpts);
+  const allSpecs = buildAgentSpecs(homeDir, {
+    preferredAntigravityBaseDir: inferManifestAntigravityBaseDir(loadedManifest),
+  });
   const candidateSpecs = agentFilter
     ? allSpecs.filter((spec) => agentFilter.includes(spec.id))
     : allSpecs;
@@ -759,7 +803,6 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
   const canonicalSkillDir = resolveCanonicalSkillDir(homeDir);
   const canonicalSkillFile = resolveCanonicalSkillFile(homeDir);
 
-  const { manifest: loadedManifest, path: manifestPath } = await readSetupManifest(stateOpts);
   const nextAgents: Partial<Record<AgentId, ManifestAgentEntry>> = { ...loadedManifest.agents };
   let nextCanonicalSkill = loadedManifest.canonicalSkill;
 
@@ -1192,16 +1235,17 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
   };
   const cliRunner = options.cliRunner ?? createDefaultSetupCliRunner();
 
-  const allSpecs = buildAgentSpecs(homeDir);
-  const specById = new Map<AgentId, AgentSpec>(allSpecs.map((s) => [s.id, s]));
-  const expectedCanonicalSkillDir = path.resolve(resolveCanonicalSkillDir(homeDir));
-  const canonicalSkillFile = resolveCanonicalSkillFile(homeDir);
-
   const {
     manifest,
     exists: manifestExists,
     path: manifestPath,
   } = await readSetupManifest(stateOpts);
+  const allSpecs = buildAgentSpecs(homeDir, {
+    preferredAntigravityBaseDir: inferManifestAntigravityBaseDir(manifest),
+  });
+  const specById = new Map<AgentId, AgentSpec>(allSpecs.map((s) => [s.id, s]));
+  const expectedCanonicalSkillDir = path.resolve(resolveCanonicalSkillDir(homeDir));
+  const canonicalSkillFile = resolveCanonicalSkillFile(homeDir);
 
   const actions: SetupActionItem[] = [];
   const backups: string[] = [];
@@ -1670,7 +1714,9 @@ export async function runSetupStatus(options: SetupOptions = {}): Promise<SetupS
     path: manifestPath,
   } = await readSetupManifest(stateOpts);
 
-  const allSpecs = buildAgentSpecs(homeDir);
+  const allSpecs = buildAgentSpecs(homeDir, {
+    preferredAntigravityBaseDir: inferManifestAntigravityBaseDir(manifest),
+  });
   const specs = agentFilter ? allSpecs.filter((spec) => agentFilter.includes(spec.id)) : allSpecs;
 
   const agents: AgentStatusEntry[] = [];

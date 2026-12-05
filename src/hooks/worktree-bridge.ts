@@ -60,6 +60,7 @@ async function readBridgeStdin(timeoutMs = 2000): Promise<string> {
       process.stdin.removeListener("data", onData);
       process.stdin.removeListener("end", onEnd);
       process.stdin.removeListener("error", onError);
+      process.stdin.pause();
       resolve(value);
     };
     const onData = (chunk: Buffer | string): void => {
@@ -89,6 +90,12 @@ export function validateSafeWorktreeName(name: string): {
   }
   if (trimmed.startsWith("-") || trimmed.startsWith("/") || trimmed.endsWith("/")) {
     return { valid: false, reason: `Unsafe worktree name "${trimmed}"` };
+  }
+  if (trimmed.toUpperCase() === "HEAD") {
+    return {
+      valid: false,
+      reason: `Reserved git ref "${trimmed}" is not allowed as a worktree name`,
+    };
   }
   if (
     trimmed.includes("..") ||
@@ -213,7 +220,10 @@ export async function runClaudeWorktreeCreate(
     }
 
     const worktreeInfo = await detectWorktree(resolvedCwd);
-    const worktreesParent = path.join(worktreeInfo.primaryWorktreePath, ".claude", "worktrees");
+    const worktreesParent = await resolvePathInsideRootOrFuture(
+      worktreeInfo.primaryWorktreePath,
+      path.join(".claude", "worktrees"),
+    );
     await mkdir(worktreesParent, { recursive: true });
 
     const targetPath = await resolvePathInsideRootOrFuture(worktreesParent, nameCheck.dirLeaf);
@@ -241,14 +251,58 @@ export async function runClaudeWorktreeCreate(
     }
 
     const canonicalTarget = await canonicalizePath(targetPath);
+    const createdBranchName = branchExists ? null : nameCheck.branchName;
 
-    const upResult = await runUp({
-      worktreePath: canonicalTarget,
-      env,
-      registry: options.registry,
-      configDir: options.configDir,
-      homeDir: options.homeDir,
-    });
+    const rollbackCreatedWorktree = async (): Promise<void> => {
+      await execFileAsync("git", ["worktree", "remove", "--force", "--", canonicalTarget], {
+        cwd: worktreeInfo.primaryWorktreePath,
+        env,
+        encoding: "utf8",
+        maxBuffer: 10 * 1024 * 1024,
+      })
+        .then(() => {
+          logErr(`[wtlane] Rolled back worktree ${canonicalTarget} after provisioning failure`);
+        })
+        .catch((rbErr) => {
+          const msg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+          logErr(`[wtlane] Rollback worktree remove note: ${msg}`);
+        });
+      if (createdBranchName) {
+        await execFileAsync("git", ["branch", "-D", "--", createdBranchName], {
+          cwd: worktreeInfo.primaryWorktreePath,
+          env,
+          encoding: "utf8",
+        })
+          .then(() => {
+            logErr(`[wtlane] Rolled back newly created branch "${createdBranchName}"`);
+          })
+          .catch((rbErr) => {
+            const msg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+            logErr(`[wtlane] Rollback branch delete note: ${msg}`);
+          });
+      }
+    };
+
+    if (CONTROL_CHAR_PATTERN.test(canonicalTarget)) {
+      await rollbackCreatedWorktree();
+      return fail("Resolved worktree path contains forbidden control characters");
+    }
+
+    let upResult: Awaited<ReturnType<typeof runUp>>;
+    try {
+      upResult = await runUp({
+        worktreePath: canonicalTarget,
+        env,
+        registry: options.registry,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+        nonInteractive: true,
+      });
+    } catch (upError) {
+      await rollbackCreatedWorktree();
+      throw upError;
+    }
+
     for (const warning of upResult.warnings) {
       logErr(`[wtlane] ${warning}`);
     }
@@ -318,8 +372,15 @@ export async function runClaudeWorktreeRemove(
       return fail("Stdin payload must be a JSON object");
     }
 
-    let targetPath: string | null = null;
-    let repoCwd: string | null = null;
+    if (parsed.cwd !== undefined) {
+      if (typeof parsed.cwd !== "string") {
+        return fail("Invalid cwd: expected a string");
+      }
+      const cwdCheck = validateSafeCwd(parsed.cwd);
+      if (!cwdCheck.valid) {
+        return fail(cwdCheck.reason ?? "Invalid cwd");
+      }
+    }
 
     const explicitPath =
       typeof parsed.worktree_path === "string"
@@ -333,37 +394,72 @@ export async function runClaudeWorktreeRemove(
       if (!pathCheck.valid) {
         return fail(pathCheck.reason ?? "Invalid worktree_path");
       }
-      targetPath = path.resolve(explicitPath);
-      repoCwd =
-        typeof parsed.cwd === "string" && parsed.cwd.trim() ? path.resolve(parsed.cwd) : targetPath;
-    } else if (typeof parsed.cwd === "string" && typeof parsed.name === "string") {
-      const cwdCheck = validateSafeCwd(parsed.cwd);
-      if (!cwdCheck.valid) {
-        return fail(cwdCheck.reason ?? "Invalid cwd");
+    }
+
+    let repoCwd: string;
+    if (typeof parsed.cwd === "string") {
+      repoCwd = path.resolve(parsed.cwd);
+    } else if (options.cwd !== undefined) {
+      const optCwdCheck = validateSafeCwd(options.cwd);
+      if (!optCwdCheck.valid) {
+        return fail(optCwdCheck.reason ?? "Invalid cwd");
       }
+      repoCwd = path.resolve(options.cwd);
+    } else if (explicitPath !== null) {
+      repoCwd = path.resolve(explicitPath);
+    } else {
+      return fail("Expected worktree_path (or cwd + name) in stdin JSON payload");
+    }
+
+    // Fail-closed repository discovery: never skip primary worktree & repo ownership checks.
+    const repoWt = await detectWorktree(repoCwd);
+    const canonicalPrimary = await canonicalizePath(repoWt.primaryWorktreePath);
+
+    let targetPath: string;
+    if (explicitPath !== null) {
+      targetPath = path.resolve(explicitPath);
+    } else if (typeof parsed.name === "string") {
       const nameCheck = validateSafeWorktreeName(parsed.name);
       if (!nameCheck.valid || !nameCheck.dirLeaf) {
         return fail(nameCheck.reason ?? "Invalid worktree name");
       }
-      const wt = await detectWorktree(path.resolve(parsed.cwd));
-      const worktreesParent = path.join(wt.primaryWorktreePath, ".claude", "worktrees");
+      const worktreesParent = await resolvePathInsideRootOrFuture(
+        repoWt.primaryWorktreePath,
+        path.join(".claude", "worktrees"),
+      );
       targetPath = await resolvePathInsideRootOrFuture(worktreesParent, nameCheck.dirLeaf);
-      repoCwd = wt.primaryWorktreePath;
     } else {
       return fail("Expected worktree_path (or cwd + name) in stdin JSON payload");
     }
 
     const canonicalTarget = await canonicalizePath(targetPath);
 
-    // Refuse to remove the primary worktree
-    try {
-      const wt = await detectWorktree(canonicalTarget);
-      if (wt.isPrimary) {
-        return fail(`Refusing to remove primary worktree "${canonicalTarget}"`);
+    // Strictly refuse to remove the primary worktree.
+    if (canonicalTarget === canonicalPrimary) {
+      return fail(`Refusing to remove primary worktree "${canonicalTarget}"`);
+    }
+
+    // Require canonicalTarget to EXACTLY match a registered non-primary linked worktree root
+    // belonging to this repository (rejects subdirectories, other repos, and unregistered paths).
+    let matchedLinkedWorktreeRoot = false;
+    for (const entry of repoWt.worktrees) {
+      if (entry.bare) {
+        continue;
       }
-      repoCwd = wt.primaryWorktreePath;
-    } catch {
-      // Directory may already be partially removed; proceed with best-effort cleanup.
+      const canonicalEntry = await canonicalizePath(entry.path);
+      if (canonicalEntry === canonicalPrimary) {
+        continue;
+      }
+      if (canonicalEntry === canonicalTarget) {
+        matchedLinkedWorktreeRoot = true;
+        break;
+      }
+    }
+
+    if (!matchedLinkedWorktreeRoot) {
+      return fail(
+        `Refusing to remove "${canonicalTarget}": path is not a registered linked worktree root of repository "${canonicalPrimary}"`,
+      );
     }
 
     try {
@@ -383,36 +479,30 @@ export async function runClaudeWorktreeRemove(
       logErr(`[wtlane] wtlane down note (continuing removal): ${msg}`);
     }
 
-    if (repoCwd) {
-      try {
-        const gitOut = await execFileAsync(
-          "git",
-          ["worktree", "remove", "--force", "--", canonicalTarget],
-          {
-            cwd: repoCwd,
-            env,
-            encoding: "utf8",
-            maxBuffer: 10 * 1024 * 1024,
-          },
-        );
-        if (gitOut.stdout) {
-          logErr(gitOut.stdout);
-        }
-        if (gitOut.stderr) {
-          logErr(gitOut.stderr);
-        }
-      } catch (error) {
-        const err = error as { stderr?: unknown; message?: string };
-        const detail =
-          typeof err?.stderr === "string" && err.stderr.trim()
-            ? err.stderr.trim()
-            : (err?.message ?? String(error));
-        // If git already removed the worktree, treat as clean completion.
-        if (!/is not a working tree/i.test(detail)) {
-          return fail(`git worktree remove failed: ${detail}`);
-        }
-        logErr(`[wtlane] git worktree already absent: ${detail}`);
+    try {
+      const gitOut = await execFileAsync(
+        "git",
+        ["worktree", "remove", "--force", "--", canonicalTarget],
+        {
+          cwd: canonicalPrimary,
+          env,
+          encoding: "utf8",
+          maxBuffer: 10 * 1024 * 1024,
+        },
+      );
+      if (gitOut.stdout) {
+        logErr(gitOut.stdout);
       }
+      if (gitOut.stderr) {
+        logErr(gitOut.stderr);
+      }
+    } catch (error) {
+      const err = error as { stderr?: unknown; message?: string };
+      const detail =
+        typeof err?.stderr === "string" && err.stderr.trim()
+          ? err.stderr.trim()
+          : (err?.message ?? String(error));
+      return fail(`git worktree remove failed: ${detail}`);
     }
 
     return {

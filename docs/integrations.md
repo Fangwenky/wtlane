@@ -242,7 +242,7 @@ wtlane proxy stop
 
 `wtlane` never modifies your repository's `docker-compose.yml`. Instead, it:
 
-1. Runs a static safety scan (reused by `wtlane doctor`) blocking hardcoded `container_name` and warning on unmanaged host ports or external/fixed-name volumes.
+1. Runs a static safety scan (reused by `wtlane doctor`) detecting hardcoded `container_name` (automatically cleared via `!reset null` on Docker Compose `>= 2.24.4`, or blocked with a clear upgrade/fix hint on older Compose versions) and warning on unmanaged host ports or external/fixed-name volumes.
 2. Generates a `docker-compose.override.yml` (under `.wtlane/` in `repo` mode or `$WTLANE_STATE_DIR/workspaces/<workspaceId>/` in `sidecar`/`zero-config` mode) using Compose Spec v2.20+ `!override` to replace hardcoded host ports (such as `"6379:6379"`) with per-worktree allocated ports on `127.0.0.1`.
 3. Injects `com.wtlane.managed=true`, `com.wtlane.project=<project_name>`, and `com.wtlane.workspace_id=<id>` labels onto every service so `wtlane down` and `wtlane gc` enforce triple guardrails before tearing down containers or volumes.
 

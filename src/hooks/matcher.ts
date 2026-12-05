@@ -13,82 +13,210 @@ export interface HookCommandMatch {
 const ENV_ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 /**
- * Splits a shell command line into top-level command segments separated by
- * unquoted `&&`, `||`, `;`, `|`, or newlines.
+ * Strips one balanced pair of outer shell grouping delimiters (`(...)` or `{ ... }`)
+ * when they wrap the entire segment, so subshells like `(prisma migrate reset)` or
+ * `{ cd app && prisma migrate reset; }` are inspected identically to top-level commands.
  */
-export function splitShellSegments(command: string): string[] {
-  const segments: string[] = [];
-  let current = "";
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (ch === undefined) {
+function stripOuterShellGrouping(raw: string): string {
+  let current = raw.trim();
+  while (current.length >= 2) {
+    const first = current[0];
+    const last = current[current.length - 1];
+    const isParen = first === "(" && last === ")";
+    const isBrace = first === "{" && last === "}";
+    if (!isParen && !isBrace) {
       break;
     }
+    const openCh = first;
+    const closeCh = last;
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    let wrapsWhole = true;
 
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-
-    if (ch === "\\" && !inSingle) {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      current += ch;
-      continue;
-    }
-
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      current += ch;
-      continue;
-    }
-
-    if (!inSingle && !inDouble) {
-      if (ch === ";" || ch === "\n") {
-        const trimmed = current.trim();
-        if (trimmed.length > 0) {
-          segments.push(trimmed);
-        }
-        current = "";
+    for (let i = 0; i < current.length; i += 1) {
+      const ch = current[i];
+      if (escaped) {
+        escaped = false;
         continue;
       }
-      if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
-        const trimmed = current.trim();
-        if (trimmed.length > 0) {
-          segments.push(trimmed);
-        }
-        current = "";
-        i += 1;
+      if (ch === "\\" && !inSingle) {
+        escaped = true;
         continue;
       }
-      if (ch === "|") {
-        const trimmed = current.trim();
-        if (trimmed.length > 0) {
-          segments.push(trimmed);
-        }
-        current = "";
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
         continue;
+      }
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        continue;
+      }
+      if (!inSingle && !inDouble) {
+        if (ch === openCh) {
+          depth += 1;
+        } else if (ch === closeCh) {
+          depth -= 1;
+          if (depth === 0 && i < current.length - 1) {
+            wrapsWhole = false;
+            break;
+          }
+        }
       }
     }
 
-    current += ch;
+    if (!wrapsWhole || depth !== 0) {
+      break;
+    }
+    current = current.slice(1, -1).trim();
   }
+  return current;
+}
 
-  const tail = current.trim();
-  if (tail.length > 0) {
-    segments.push(tail);
+/**
+ * Splits a shell command line into top-level command segments separated by
+ * unquoted `&&`, `||`, `;`, `|`, `|&`, standalone `&`, or newlines, and unwraps
+ * outer subshell `(...)` / brace `{ ...; }` groupings.
+ */
+export function splitShellSegments(command: string): string[] {
+  const splitOnce = (input: string): string[] => {
+    const segments: string[] = [];
+    let current = "";
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    let parenDepth = 0;
+    let braceDepth = 0;
+
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input[i];
+      if (ch === undefined) {
+        break;
+      }
+
+      if (escaped) {
+        current += ch;
+        escaped = false;
+        continue;
+      }
+
+      if (ch === "\\" && !inSingle) {
+        current += ch;
+        escaped = true;
+        continue;
+      }
+
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle;
+        current += ch;
+        continue;
+      }
+
+      if (ch === '"' && !inSingle) {
+        inDouble = !inDouble;
+        current += ch;
+        continue;
+      }
+
+      if (!inSingle && !inDouble) {
+        if (ch === "(") {
+          parenDepth += 1;
+          current += ch;
+          continue;
+        }
+        if (ch === ")" && parenDepth > 0) {
+          parenDepth -= 1;
+          current += ch;
+          continue;
+        }
+        if (ch === "{" && (i === 0 || /\s|[;&|(]/.test(input[i - 1] ?? ""))) {
+          braceDepth += 1;
+          current += ch;
+          continue;
+        }
+        if (ch === "}" && braceDepth > 0) {
+          braceDepth -= 1;
+          current += ch;
+          continue;
+        }
+
+        if (parenDepth === 0 && braceDepth === 0) {
+          if (ch === ";" || ch === "\n") {
+            const trimmed = current.trim();
+            if (trimmed.length > 0) {
+              segments.push(trimmed);
+            }
+            current = "";
+            continue;
+          }
+          if (
+            (ch === "&" && input[i + 1] === "&") ||
+            (ch === "|" && (input[i + 1] === "|" || input[i + 1] === "&"))
+          ) {
+            const trimmed = current.trim();
+            if (trimmed.length > 0) {
+              segments.push(trimmed);
+            }
+            current = "";
+            i += 1;
+            continue;
+          }
+          if (ch === "|") {
+            const trimmed = current.trim();
+            if (trimmed.length > 0) {
+              segments.push(trimmed);
+            }
+            current = "";
+            continue;
+          }
+          if (ch === "&") {
+            // Standalone background operator `&` splits commands, EXCEPT fd redirects (`>&`, `<&`, `&>`).
+            const prevCh = i > 0 ? input[i - 1] : "";
+            const nextCh = input[i + 1] ?? "";
+            const isRedirect = prevCh === ">" || prevCh === "<" || nextCh === ">";
+            if (!isRedirect) {
+              const trimmed = current.trim();
+              if (trimmed.length > 0) {
+                segments.push(trimmed);
+              }
+              current = "";
+              continue;
+            }
+          }
+        }
+      }
+
+      current += ch;
+    }
+
+    const tail = current.trim();
+    if (tail.length > 0) {
+      segments.push(tail);
+    }
+    return segments;
+  };
+
+  const results: string[] = [];
+  const queue = splitOnce(command);
+  let safety = 0;
+  while (queue.length > 0 && safety < 256) {
+    safety += 1;
+    const item = queue.shift();
+    if (!item) {
+      continue;
+    }
+    const unwrapped = stripOuterShellGrouping(item);
+    if (unwrapped !== item && unwrapped.length > 0) {
+      const inner = splitOnce(unwrapped);
+      queue.unshift(...inner);
+      continue;
+    }
+    if (unwrapped.length > 0) {
+      results.push(unwrapped);
+    }
   }
-  return segments;
+  return results;
 }
 
 /**
@@ -156,6 +284,8 @@ function baseCommandName(token: string): string {
   return (slashIdx >= 0 ? token.slice(slashIdx + 1) : token).toLowerCase();
 }
 
+const ENV_VALUE_FLAGS = new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]);
+
 /**
  * Strips leading `VAR=val` assignments and benign shell prefixes (`env`,
  * `nohup`, `time`, `command`, `exec`) to locate the real executable + args.
@@ -173,6 +303,14 @@ function stripCommandPrefixes(tokens: readonly string[]): string[] {
       idx += 1;
       while (idx < tokens.length) {
         const next = tokens[idx] ?? "";
+        if (next === "--") {
+          idx += 1;
+          break;
+        }
+        if (ENV_VALUE_FLAGS.has(next)) {
+          idx += 2;
+          continue;
+        }
         if (next.startsWith("-") || ENV_ASSIGNMENT_PATTERN.test(next)) {
           idx += 1;
         } else {
@@ -181,8 +319,60 @@ function stripCommandPrefixes(tokens: readonly string[]): string[] {
       }
       continue;
     }
-    if (base === "nohup" || base === "time" || base === "command" || base === "exec") {
+    if (base === "command") {
       idx += 1;
+      while (idx < tokens.length) {
+        const next = tokens[idx] ?? "";
+        if (next === "-v" || next === "-V") {
+          // `command -v <bin>` only queries PATH lookup, never executes `<bin>`.
+          return [];
+        }
+        if (next === "--") {
+          idx += 1;
+          break;
+        }
+        if (next === "-p") {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === "exec") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const next = tokens[idx] ?? "";
+        if (next === "--") {
+          idx += 1;
+          break;
+        }
+        if (next === "-a") {
+          idx += 2;
+          continue;
+        }
+        if (next === "-c" || next === "-l") {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === "nohup" || base === "time") {
+      idx += 1;
+      while (idx < tokens.length) {
+        const next = tokens[idx] ?? "";
+        if (next === "--") {
+          idx += 1;
+          break;
+        }
+        if (base === "time" && next === "-p") {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
       continue;
     }
     break;
@@ -259,8 +449,32 @@ const DESTRUCTIVE_ARTISAN_SUBCOMMANDS = new Set([
   "migrate:reset",
   "db:wipe",
 ]);
-const DESTRUCTIVE_GOOSE_SUBCOMMANDS = new Set(["reset", "down"]);
+const DESTRUCTIVE_GOOSE_SUBCOMMANDS = new Set(["reset", "down", "down-to"]);
 const ALEMBIC_VALUE_FLAGS = new Set(["-c", "--config", "-n", "--name", "-x"]);
+const PRISMA_VALUE_FLAGS = new Set(["--schema", "--config", "--telemetry-information", "--url"]);
+const SQLX_VALUE_FLAGS = new Set(["-D", "--database-url", "--source"]);
+const REDIS_CLI_VALUE_FLAGS = new Set([
+  "-h",
+  "-p",
+  "-s",
+  "-a",
+  "-u",
+  "-n",
+  "-r",
+  "-i",
+  "-d",
+  "-D",
+  "--user",
+  "--pass",
+  "--cacert",
+  "--cacertdir",
+  "--cert",
+  "--key",
+  "--sni",
+  "--pattern",
+]);
+const PSQL_DESTRUCTIVE_SQL_PATTERN =
+  /\b(?:drop\s+(?:database|schema|table)|truncate\s+(?:table\s+)?)/i;
 
 const HELP_OR_VERSION_FLAGS = new Set(["-h", "--help", "-v", "-V", "--version", "-?"]);
 
@@ -273,7 +487,8 @@ function hasComposeVolumesFlag(args: readonly string[]): boolean {
     if (tok === "--") {
       break;
     }
-    if (tok === "-v" || tok === "--volumes") {
+    const lower = tok.toLowerCase();
+    if (tok === "-v" || lower === "--volumes" || lower === "--volumes=true") {
       return true;
     }
     if (tok.startsWith("-") && !tok.startsWith("--") && tok.includes("v")) {
@@ -363,7 +578,10 @@ function classifyDockerComposeArgs(rest: readonly string[]): ClassifiedTokens | 
       tok === "--project-name" ||
       tok === "--env-file" ||
       tok === "--profile" ||
-      tok === "--project-directory"
+      tok === "--project-directory" ||
+      tok === "--ansi" ||
+      tok === "--progress" ||
+      tok === "--parallel"
     ) {
       i += 1;
       continue;
@@ -426,34 +644,41 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
   // 2. Package manager dev / migration scripts (`pnpm`, `npm`, `yarn`, `bun`)
   if (firstBase === "pnpm" || firstBase === "npm" || firstBase === "yarn" || firstBase === "bun") {
     // Skip flags like `--filter <pkg>`, `-C <dir>`, `--prefix <dir>`, `--cwd <dir>`, `-w`
-    let i = 1;
-    while (i < rawTokens.length) {
-      const tok = rawTokens[i] ?? "";
-      if (tok === "--") {
+    const skipPmFlags = (startIdx: number): number => {
+      let j = startIdx;
+      while (j < rawTokens.length) {
+        const tok = rawTokens[j] ?? "";
+        if (tok === "--") {
+          break;
+        }
+        if (
+          tok === "--filter" ||
+          tok === "-F" ||
+          tok === "-C" ||
+          tok === "--dir" ||
+          tok === "--prefix" ||
+          tok === "--cwd" ||
+          tok === "--workspace" ||
+          tok === "--config"
+        ) {
+          j += 2;
+          continue;
+        }
+        if (tok === "-w" && firstBase === "npm") {
+          j += 2;
+          continue;
+        }
+        if (tok.startsWith("-")) {
+          j += 1;
+          continue;
+        }
         break;
       }
-      if (
-        tok === "--filter" ||
-        tok === "-F" ||
-        tok === "-C" ||
-        tok === "--dir" ||
-        tok === "--prefix" ||
-        tok === "--cwd" ||
-        tok === "--workspace" ||
-        tok === "-w"
-      ) {
-        i += tok === "-w" ? 1 : 2;
-        continue;
-      }
-      if (tok.startsWith("-")) {
-        i += 1;
-        continue;
-      }
-      break;
-    }
+      return j;
+    };
 
+    const i = skipPmFlags(1);
     const cmd = (rawTokens[i] ?? "").toLowerCase();
-    const next = (rawTokens[i + 1] ?? "").toLowerCase();
 
     if (cmd === "wtlane") {
       return null;
@@ -464,19 +689,23 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
       return classifyExecutableTokens(rawTokens.slice(i));
     }
 
-    const scriptName = cmd === "run" ? next : cmd;
+    let scriptName = cmd;
+    if (cmd === "run") {
+      const scriptIdx = skipPmFlags(i + 1);
+      scriptName = (rawTokens[scriptIdx] ?? "").toLowerCase();
+    }
     if (DEV_SCRIPT_NAMES.has(scriptName)) {
       return {
         category: "dev-server",
         severity: "standard",
-        reason: `Unwrapped local dev server command ("${firstBase} ${cmd === "run" ? `run ${next}` : cmd}") in linked worktree`,
+        reason: `Unwrapped local dev server command ("${firstBase} ${cmd === "run" ? `run ${scriptName}` : cmd}") in linked worktree`,
       };
     }
     if (MIGRATION_SCRIPT_NAMES.has(scriptName)) {
       return {
         category: "db-migration",
         severity: DESTRUCTIVE_MIGRATION_SCRIPT_NAMES.has(scriptName) ? "destructive" : "standard",
-        reason: `Unwrapped database migration script ("${firstBase} ${cmd === "run" ? `run ${next}` : cmd}") in linked worktree`,
+        reason: `Unwrapped database migration script ("${firstBase} ${cmd === "run" ? `run ${scriptName}` : cmd}") in linked worktree`,
       };
     }
     return null;
@@ -542,16 +771,34 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
     };
   }
   if (firstBase === "python" || firstBase === "python3") {
-    if (rawTokens[1] === "-m") {
-      return classifyExecutableTokens(rawTokens.slice(2));
+    let idx = 1;
+    while (idx < rawTokens.length && (rawTokens[idx] ?? "").startsWith("-")) {
+      const flag = rawTokens[idx] ?? "";
+      if (flag === "-m") {
+        return classifyExecutableTokens(rawTokens.slice(idx + 1));
+      }
+      if (flag === "-c") {
+        return null;
+      }
+      idx += 1;
+      if ((flag === "-W" || flag === "-X") && idx < rawTokens.length) {
+        idx += 1;
+      }
     }
-    const script = baseCommandName(rawTokens[1] ?? "");
-    const action = (rawTokens[2] ?? "").toLowerCase();
+    const script = baseCommandName(rawTokens[idx] ?? "");
+    const action = (rawTokens[idx + 1] ?? "").toLowerCase();
     if (script === "manage.py" && action === "runserver") {
       return {
         category: "dev-server",
         severity: "standard",
         reason: 'Unwrapped "manage.py runserver" in linked worktree',
+      };
+    }
+    if (script === "manage.py" && action === "flush") {
+      return {
+        category: "db-migration",
+        severity: "destructive",
+        reason: 'Destructive "manage.py flush" in linked worktree',
       };
     }
     if (script === "manage.py" && action === "migrate") {
@@ -564,26 +811,39 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
     return null;
   }
   if (firstBase === "rails") {
-    const sub = (rawTokens[1] ?? "").toLowerCase();
-    if (sub === "server" || sub === "s") {
+    const tasks: string[] = [];
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (tok === "-e" || tok === "--environment") {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      tasks.push(tok.toLowerCase());
+    }
+    const destructiveTask = tasks.find((t) => DESTRUCTIVE_RAILS_SUBCOMMANDS.has(t));
+    if (destructiveTask) {
+      return {
+        category: "db-migration",
+        severity: "destructive",
+        reason: `Destructive "rails ${destructiveTask}" in linked worktree`,
+      };
+    }
+    if (tasks.includes("server") || tasks.includes("s")) {
       return {
         category: "dev-server",
         severity: "standard",
         reason: 'Unwrapped "rails server" in linked worktree',
       };
     }
-    if (DESTRUCTIVE_RAILS_SUBCOMMANDS.has(sub)) {
-      return {
-        category: "db-migration",
-        severity: "destructive",
-        reason: `Destructive "rails ${sub}" in linked worktree`,
-      };
-    }
-    if (sub === "db:migrate" || sub === "db:seed") {
+    const migrationTask = tasks.find((t) => t === "db:migrate" || t === "db:seed");
+    if (migrationTask) {
       return {
         category: "db-migration",
         severity: "standard",
-        reason: `Unwrapped "rails ${sub}" in linked worktree`,
+        reason: `Unwrapped "rails ${migrationTask}" in linked worktree`,
       };
     }
     return null;
@@ -600,9 +860,77 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
       reason: 'Destructive "dropdb" command in linked worktree',
     };
   }
+  if (firstBase === "redis-cli") {
+    let idx = 1;
+    while (idx < rawTokens.length) {
+      const tok = rawTokens[idx] ?? "";
+      if (tok === "--help" || tok === "--version" || tok === "-v" || tok === "-V") {
+        return null;
+      }
+      if (tok === "--") {
+        idx += 1;
+        break;
+      }
+      if (REDIS_CLI_VALUE_FLAGS.has(tok)) {
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const redisCmd = (rawTokens[idx] ?? "").toLowerCase();
+    if (redisCmd === "flushall" || redisCmd === "flushdb") {
+      return {
+        category: "db-migration",
+        severity: "destructive",
+        reason: `Destructive "redis-cli ${redisCmd}" command in linked worktree`,
+      };
+    }
+    return null;
+  }
+  if (firstBase === "psql") {
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      let sql: string | null = null;
+      if ((tok === "-c" || tok === "--command") && i + 1 < rawTokens.length) {
+        sql = rawTokens[i + 1] ?? "";
+        i += 1;
+      } else if (tok.startsWith("--command=")) {
+        sql = tok.slice("--command=".length);
+      } else if (tok.startsWith("-c") && tok.length > 2) {
+        sql = tok.slice(2);
+      }
+      if (sql !== null && PSQL_DESTRUCTIVE_SQL_PATTERN.test(sql)) {
+        return {
+          category: "db-migration",
+          severity: "destructive",
+          reason: 'Destructive "psql" SQL statement in linked worktree',
+        };
+      }
+    }
+    return null;
+  }
   if (firstBase === "prisma") {
-    const sub = (rawTokens[1] ?? "").toLowerCase();
-    const sub2 = (rawTokens[2] ?? "").toLowerCase();
+    const positionals: string[] = [];
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
+      if (HELP_OR_VERSION_FLAGS.has(tok)) {
+        return null;
+      }
+      if (PRISMA_VALUE_FLAGS.has(tok)) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        continue;
+      }
+      positionals.push(tok.toLowerCase());
+    }
+    const sub = positionals[0] ?? "";
+    const sub2 = positionals[1] ?? "";
     if (sub === "migrate") {
       const isReset = sub2 === "reset";
       return {
@@ -615,7 +943,11 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
     }
     if (sub === "db" && (sub2 === "push" || sub2 === "seed" || sub2 === "execute")) {
       const isForceReset =
-        sub2 === "push" && rawTokens.slice(3).some((tok) => tok === "--force-reset");
+        sub2 === "push" &&
+        rawTokens.slice(1).some((tok) => {
+          const lower = tok.toLowerCase();
+          return lower === "--force-reset" || lower === "--force-reset=true";
+        });
       return {
         category: "db-migration",
         severity: isForceReset ? "destructive" : "standard",
@@ -773,24 +1105,23 @@ function classifyExecutableTokens(rawTokens: readonly string[]): ClassifiedToken
     return null;
   }
   if (firstBase === "sqlx") {
-    let idx = 1;
-    while (idx < rawTokens.length) {
-      const tok = rawTokens[idx] ?? "";
+    const positionals: string[] = [];
+    for (let i = 1; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i] ?? "";
       if (HELP_OR_VERSION_FLAGS.has(tok)) {
         return null;
       }
-      if (tok === "-D" || tok === "--database-url") {
-        idx += 2;
+      if (SQLX_VALUE_FLAGS.has(tok)) {
+        i += 1;
         continue;
       }
       if (tok.startsWith("-")) {
-        idx += 1;
         continue;
       }
-      break;
+      positionals.push(tok.toLowerCase());
     }
-    const sub = (rawTokens[idx] ?? "").toLowerCase();
-    const sub2 = (rawTokens[idx + 1] ?? "").toLowerCase();
+    const sub = positionals[0] ?? "";
+    const sub2 = positionals[1] ?? "";
     if ((sub === "migrate" && sub2 !== "add") || sub === "database") {
       const isDestructive = sub === "database" && (sub2 === "drop" || sub2 === "reset");
       return {

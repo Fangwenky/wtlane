@@ -50,7 +50,7 @@ wtlane exec -- pnpm dev                        # PGID-managed foreground (zero-z
 wtlane exec --daemon -- pnpm dev               # Detached background daemon with redacted rotating logs
 wtlane exec -i -- psql "$DATABASE_URL"         # Native TTY passthrough for interactive CLIs
 wtlane ps --all                                # List managed processes across lanes (or --json)
-wtlane logs --follow --lines 100               # Stream redacted rotating logs (2MB x 2, secrets masked)
+wtlane logs --follow --tail 100                # Stream redacted rotating logs (2MB x 2, secrets masked)
 ```
 
 - **Hardcoded ports**: check `wtlane doctor --json` first; when scripts hardcode ports, forward `$PORT` explicitly via `wtlane exec -- sh -c 'pnpm dev -- --port "$PORT"'`.

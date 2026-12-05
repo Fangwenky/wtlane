@@ -197,6 +197,7 @@ export interface UpOptions extends CommonWorkflowOptions {
   readonly unsafeAllowPrimaryState?: boolean;
   readonly noProxy?: boolean;
   readonly skipBootstrap?: boolean;
+  readonly nonInteractive?: boolean;
 }
 
 export interface UpResult {
@@ -314,7 +315,10 @@ function buildProxyRouteTargets(
 
 export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const worktree = await detectWorktree(options.worktreePath);
-  const hostEnv = options.env ?? process.env;
+  const rawHostEnv = options.env ?? process.env;
+  const hostEnv: NodeJS.ProcessEnv = options.nonInteractive
+    ? { ...rawHostEnv, WTLANE_NON_INTERACTIVE: "1" }
+    : rawHostEnv;
   const resolved = await resolveEffectiveConfig(worktree, {
     configPath: options.configPath,
     configDir: options.configDir,
@@ -856,11 +860,12 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       registryOptions,
     );
 
-    // Notify built-in proxy immediately after Phase 2 commit whenever using
-    // builtin mode OR transitioning away from an entry that previously had routes
-    // (e.g. switching from builtin to `--no-proxy`, `off`, or `portless`).
+    // Notify built-in proxy (or portless Chain Mode relay) immediately after Phase 2 commit
+    // whenever using builtin mode, active Chain Mode relay, OR transitioning away from an
+    // entry that previously had routes (e.g. switching from builtin to `--no-proxy`, `off`, or `portless`).
     if (
       proxyResolution.kind === "builtin" ||
+      proxyResolution.chainRelayPort !== undefined ||
       (originalEntry && Object.keys(originalEntry.routes).length > 0)
     ) {
       await reloadBuiltinProxyIfRunning(proxyCtx);
@@ -1811,6 +1816,7 @@ export interface InitResult {
   readonly configSource: "repo" | "sidecar";
   readonly artifactStorage: ArtifactStorage;
   readonly repoKey: string | null;
+  readonly configAction: "created" | "overwritten" | "unchanged";
   readonly overwritten: boolean;
   readonly autoIsolated: boolean;
   readonly isolatedStates: readonly AutoIsolatedStateSummary[];
@@ -1883,6 +1889,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
       configSource: "sidecar",
       artifactStorage: "state-dir",
       repoKey,
+      configAction: !shouldWriteConfig ? "unchanged" : alreadyExists ? "overwritten" : "created",
       overwritten: alreadyExists && shouldWriteConfig,
       autoIsolated: autoIsolate,
       isolatedStates,
@@ -1952,6 +1959,7 @@ export async function runInit(options: InitOptions = {}): Promise<InitResult> {
     configSource: "repo",
     artifactStorage: "worktree",
     repoKey: null,
+    configAction: !shouldWriteConfig ? "unchanged" : alreadyExists ? "overwritten" : "created",
     overwritten: alreadyExists && shouldWriteConfig,
     autoIsolated: autoIsolate,
     isolatedStates,

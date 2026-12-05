@@ -264,9 +264,9 @@ export interface FollowRotatingLogHandle {
   isClosed(): boolean;
 }
 
-async function readSliceUtf8(filePath: string, start: number, end: number): Promise<string> {
+async function readSliceBuffer(filePath: string, start: number, end: number): Promise<Buffer> {
   if (end <= start) {
-    return "";
+    return Buffer.alloc(0);
   }
   const length = end - start;
   const handle = await open(filePath, "r");
@@ -285,7 +285,7 @@ async function readSliceUtf8(filePath: string, start: number, end: number): Prom
       }
       totalRead += bytesRead;
     }
-    return buf.subarray(0, totalRead).toString("utf8");
+    return buf.subarray(0, totalRead);
   } finally {
     await handle.close().catch(() => {});
   }
@@ -329,7 +329,7 @@ export async function followRotatingLog(
 
   let lineSplitter = createLineSplitter();
 
-  const emitTextDelta = (delta: string): void => {
+  const emitBufferDelta = (delta: Buffer): void => {
     if (closed || delta.length === 0) {
       return;
     }
@@ -426,9 +426,9 @@ export async function followRotatingLog(
         currentIno = activeStat.ino;
         currentOffset = 0;
         if (activeStat.size > 0) {
-          const delta = await readSliceUtf8(resolved, 0, activeStat.size);
+          const delta = await readSliceBuffer(resolved, 0, activeStat.size);
           currentOffset = activeStat.size;
-          emitTextDelta(delta);
+          emitBufferDelta(delta);
         }
         return;
       }
@@ -443,8 +443,8 @@ export async function followRotatingLog(
             rotStat.ino === currentIno &&
             rotStat.size > currentOffset
           ) {
-            const remainder = await readSliceUtf8(rotatedPath, currentOffset, rotStat.size);
-            emitTextDelta(remainder);
+            const remainder = await readSliceBuffer(rotatedPath, currentOffset, rotStat.size);
+            emitBufferDelta(remainder);
           }
         } catch {
           // Rotated file may not exist or may already have been replaced.
@@ -459,17 +459,17 @@ export async function followRotatingLog(
         currentIno = activeStat.ino;
         currentOffset = 0;
         if (activeStat.size > 0) {
-          const delta = await readSliceUtf8(resolved, 0, activeStat.size);
+          const delta = await readSliceBuffer(resolved, 0, activeStat.size);
           currentOffset = activeStat.size;
-          emitTextDelta(delta);
+          emitBufferDelta(delta);
         }
         return;
       }
 
       if (activeStat.size > currentOffset) {
-        const delta = await readSliceUtf8(resolved, currentOffset, activeStat.size);
+        const delta = await readSliceBuffer(resolved, currentOffset, activeStat.size);
         currentOffset = activeStat.size;
-        emitTextDelta(delta);
+        emitBufferDelta(delta);
       }
     } catch (error) {
       if (!closed) {

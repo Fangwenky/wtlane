@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -426,5 +426,157 @@ describe("v0.4.0 M3: Hook guard mode & multi-agent adapters", () => {
     expect(geminiAfter.selectedAuthType).toBe("oauth");
     expect(geminiAfter.hooks.BeforeTool).toBeUndefined();
     expect(geminiAfter.mcpServers.wtlane).toBeUndefined();
+  });
+
+  it("P1-4: blocks shell grouping, background &, flag-order, =true, Redis/psql/Django/Goose bypasses and does not disable Cursor guard on CLAUDECODE env", async () => {
+    const bypassVariants = [
+      "echo hi & prisma migrate reset",
+      "(prisma migrate reset)",
+      "{ cd apps/api && prisma migrate reset; }",
+      "env -u DATABASE_URL prisma migrate reset",
+      "command -- prisma migrate reset",
+      "prisma --schema ./prisma/schema.prisma migrate reset",
+      "prisma migrate --schema ./prisma/schema.prisma reset",
+      "prisma db push --force-reset=true",
+      "docker compose --ansi never down -v",
+      "docker compose down --volumes=true",
+      "npm run --silent db:reset",
+      "pnpm run --filter app db:reset",
+      "sqlx database -D postgres://localhost/app drop",
+      "rails db:migrate db:reset",
+      "redis-cli -h 127.0.0.1 -p 6379 FLUSHALL",
+      "redis-cli -n 2 flushdb",
+      'psql "$DATABASE_URL" -c "DROP DATABASE prod;"',
+      'psql --command="TRUNCATE TABLE users"',
+      "python manage.py flush",
+      "uv run python3 manage.py flush --noinput",
+      "poetry run python manage.py flush",
+      "goose down-to 0",
+    ];
+    for (const cmd of bypassVariants) {
+      const m = matchRiskyUnwrappedCommand(cmd);
+      expect(m.matched, `expected match for: ${cmd}`).toBe(true);
+      expect(m.severity, `expected destructive severity for: ${cmd}`).toBe("destructive");
+    }
+
+    // Safe non-destructive commands must NOT be classified as destructive (or matched)
+    const safeVariants = [
+      'psql -c "SELECT 1"',
+      "redis-cli PING",
+      "command -v dropdb",
+      "echo ok 2>&1",
+      "docker compose down --volumes=false",
+    ];
+    for (const cmd of safeVariants) {
+      const m = matchRiskyUnwrappedCommand(cmd);
+      expect(m.severity, `expected non-destructive for: ${cmd}`).not.toBe("destructive");
+    }
+    expect(matchRiskyUnwrappedCommand("prisma db push --force-reset=false").severity).toBe(
+      "standard",
+    );
+
+    // Cursor dedup must NOT disable guard when generic CLAUDECODE / CLAUDE_CODE env is set
+    expect(isCursorClaudeDedupContext({ command: "dropdb foo" }, { CLAUDECODE: "1" })).toBe(false);
+    expect(isCursorClaudeDedupContext({ command: "dropdb foo" }, { CLAUDE_CODE: "true" })).toBe(
+      false,
+    );
+
+    const fx = await createLinkedWorktreeFixture();
+    const cursorRes = await runHook({
+      event: "cursor-before-shell",
+      cwd: fx.linkedDir,
+      env: { ...fx.env, CLAUDECODE: "1" },
+      stdin: JSON.stringify({ command: "dropdb myapp" }),
+    });
+    expect(cursorRes.exitCode).toBe(0);
+    expect(JSON.parse(cursorRes.stdout).permission).toBe("deny");
+  });
+
+  it("P1-6: prevents Antigravity split-brain via manifest, ignores non-dir config file, and preserves config.toml permissions & non-table hooks", async () => {
+    const fx = await createLinkedWorktreeFixture();
+
+    // Regular file at ~/.gemini/config must NOT be treated as Antigravity directory
+    await mkdir(path.join(fx.homeDir, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(path.join(fx.homeDir, ".gemini", "config"), "not a directory\n", "utf8");
+    expect(resolveAntigravityBaseDir(fx.homeDir)).toBe(
+      path.join(fx.homeDir, ".gemini", "antigravity-cli"),
+    );
+
+    // Remove regular file, install while only antigravity-cli exists
+    await rm(path.join(fx.homeDir, ".gemini", "config"));
+    const runner: SetupCliRunner = {
+      findBinary: async (bin) => (bin === "wtlane" ? "/usr/local/bin/wtlane" : null),
+      exec: async () => ({ exitCode: 1, stdout: "", stderr: "" }),
+    };
+    await runSetup({
+      agents: ["antigravity"],
+      homeDir: fx.homeDir,
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cliRunner: runner,
+    });
+
+    // Later ~/.gemini/config directory appears — status & uninstall must still respect manifest path!
+    await mkdir(path.join(fx.homeDir, ".gemini", "config"), { recursive: true });
+    const status = await runSetupStatus({
+      agents: ["antigravity"],
+      homeDir: fx.homeDir,
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cliRunner: runner,
+    });
+    const agyStatus = status.agents.find((a) => a.id === "antigravity");
+    expect(agyStatus?.hooks.status).toBe("installed");
+
+    await runSetupUninstall({
+      agents: ["antigravity"],
+      homeDir: fx.homeDir,
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cliRunner: runner,
+    });
+    const hooksAfter = JSON.parse(
+      await readFile(path.join(fx.homeDir, ".gemini", "antigravity-cli", "hooks.json"), "utf8"),
+    );
+    expect(hooksAfter.hooks?.PreToolUse).toBeUndefined();
+
+    // persistGlobalHookMode preserves 0o600 permissions on existing config.toml
+    await mkdir(fx.configDir, { recursive: true });
+    const cfgPath = path.join(fx.configDir, "config.toml");
+    await writeFile(cfgPath, 'version = 1\n\n[hooks]\nmode = "advise"\n', {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await chmod(cfgPath, 0o600);
+    await runSetup({
+      agents: ["antigravity"],
+      hookMode: "enforce",
+      homeDir: fx.homeDir,
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cliRunner: runner,
+    });
+    expect((await stat(cfgPath)).mode & 0o777).toBe(0o600);
+    expect(await readFile(cfgPath, "utf8")).toContain('mode = "enforce"');
+
+    // Non-table `hooks = "invalid"` must be safely skipped without clobbering
+    await writeFile(cfgPath, 'version = 1\nhooks = "custom-string"\n', {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    const skipRes = await runSetup({
+      agents: ["antigravity"],
+      hookMode: "guard",
+      homeDir: fx.homeDir,
+      stateDir: fx.stateDir,
+      env: fx.env,
+      cliRunner: runner,
+    });
+    expect(
+      skipRes.actions.some(
+        (a) => a.agent === "canonical" && a.component === "hooks" && a.status === "skipped",
+      ),
+    ).toBe(true);
+    expect(await readFile(cfgPath, "utf8")).toContain('hooks = "custom-string"');
   });
 });

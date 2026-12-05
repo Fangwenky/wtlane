@@ -914,7 +914,11 @@ export async function ensureControlTowerRunning(
   const warnings: string[] = [];
 
   if (prepared.kind === "builtin") {
-    const url = formatControlTowerUrl("http", RESERVED_CONTROL_TOWER_HOSTNAME, prepared.port);
+    const url = formatControlTowerUrl(
+      prepared.protocol,
+      RESERVED_CONTROL_TOWER_HOSTNAME,
+      prepared.port,
+    );
     return {
       url,
       host: RESERVED_CONTROL_TOWER_HOSTNAME,

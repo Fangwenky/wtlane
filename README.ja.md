@@ -59,7 +59,7 @@ _並列エージェント。衝突ゼロ。ゾンビプロセスゼロ。_<br />
 
 **Zero-Config（ゼロ設定）**でそのまま使えます。`git status` を汚さずに Postgres/SQLite/Redis/Docker Compose を隔離したい場合は **`wtlane init --global --auto-isolate`** を、プロジェクト単位のネイティブ worktree 連携には **`wtlane init --with-claude`** / **`wtlane init --with-cursor`** を使用してください。
 
-## 主な機能（v0.4.0）
+## 主な機能
 
 1. **コールドスタート Bootstrap ＆ リポジトリ信頼ゲート（`[bootstrap]`、`wtlane trust`、`wtlane bootstrap`）**
    `.worktreeinclude` コピー（`.env*`・`.wtlane/`・Python `.venv` を厳格除外）と lockfile SHA-256 一致時の安全な CoW クローン（`deps = "cow"`：macOS 同一ボリューム `cp -cRP`、Linux `--reflink=always` 事前プローブ、`.venv` 絶対非コピー）。リポジトリ定義フックは `wtlane trust` のハッシュ承認を必須とし、非 TTY エージェントでの無断実行を防止します。
@@ -113,7 +113,7 @@ wtlane top
 | `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | ポート確保・bootstrap・隔離状態ドライバー・プロキシルート・環境変数をプロビジョニング                             |
 | `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID プロセス群を安全停止し、隔離状態・ボリューム・ルート・ポートを解放                                           |
 | `wtlane exec [--daemon \| -i] [--worktree <path>] -- <cmd...>`                                                          | 隔離環境でプロセスを実行（PGID 管理 / `--daemon` バックグラウンド / `-i` TTY 直結）                               |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--lines <n>]`                                     | 管理プロセス一覧とマスク済みローテーションログの追跡                                                              |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 管理プロセス一覧とマスク済みローテーションログの追跡                                                              |
 | `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | リポジトリフックスクリプトの承認・取消と worktree bootstrap の実行                                                |
 | `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | ローカル Web コントロールタワーまたは対話型端末ダッシュボードを起動                                               |
 | `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | `portless`（Chain Mode リレー）または内蔵 `:1355` HTTP/HTTPS リバースプロキシを管理                               |

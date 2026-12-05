@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -294,5 +294,150 @@ describe("v0.4.0 M3: Two-stage Monorepo & multi-language static detection", () =
         (c) => c.message.includes("apps/api/package.json") && c.message.includes("--port 4000"),
       ),
     ).toBe(true);
+  });
+
+  it("P0-3: blocks intermediate symlink directory escapes and completes pathological ReDoS glob patterns in milliseconds", async () => {
+    const root = await makeTempDir("wtlane-mono-sec-");
+    const outside = await makeTempDir("wtlane-mono-outside-");
+    await mkdir(path.join(outside, "stolen-app"), { recursive: true });
+    await writeFile(
+      path.join(outside, "stolen-app", "package.json"),
+      JSON.stringify({
+        name: "stolen",
+        scripts: { dev: "next dev" },
+        dependencies: { next: "^15.0.0" },
+      }),
+      "utf8",
+    );
+
+    // Symlink `apps -> outside` MUST be refused completely
+    await symlink(outside, path.join(root, "apps"), "dir");
+    await mkdir(path.join(root, "services", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(root, "services", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "package.json"),
+      JSON.stringify({
+        name: "real-svc",
+        scripts: { dev: "tsx watch src/index.ts" },
+        dependencies: { fastify: "^5.0.0" },
+      }),
+      "utf8",
+    );
+
+    // Pathological ReDoS pattern (*a*a...*b) + repeated **/**/**/**
+    const evilNeg = `!services/${"*a".repeat(22)}*b`;
+    await writeFile(
+      path.join(root, "pnpm-workspace.yaml"),
+      `packages:\n  - "apps/*"\n  - "services/**/**/**/**"\n  - "${evilNeg}"\n`,
+      "utf8",
+    );
+
+    const t0 = performance.now();
+    const res = await detectMonorepo(root);
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(res.services.some((s) => s.name === "stolen-app")).toBe(false);
+    expect(
+      res.services.some((s) => s.relPath === "services/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ).toBe(true);
+  });
+
+  it("P1-5 & P2-5: retains root web with native subdir backend, ignores examples/indirect/Cargo exclude/vite-build libraries, and prioritizes web before 6-service cap", async () => {
+    // 1. Mixed root frontend + Go subdir backend + ignored examples/ + indirect go.mod
+    const hybrid = await makeTempDir("wtlane-mono-hybrid-");
+    await writeFile(
+      path.join(hybrid, "package.json"),
+      JSON.stringify({
+        name: "hybrid-web",
+        scripts: { dev: "vite" },
+        dependencies: { vite: "^6.0.0" },
+      }),
+      "utf8",
+    );
+    await mkdir(path.join(hybrid, "services", "api"), { recursive: true });
+    await writeFile(
+      path.join(hybrid, "services", "api", "go.mod"),
+      "module acme/api\n\ngo 1.23\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n\tgithub.com/labstack/echo v4.0.0 // indirect\n)\n",
+      "utf8",
+    );
+    await mkdir(path.join(hybrid, "examples", "demo-go"), { recursive: true });
+    await writeFile(
+      path.join(hybrid, "examples", "demo-go", "go.mod"),
+      "module acme/demo\n\ngo 1.23\n\nrequire github.com/gofiber/fiber/v2 v2.52.0\n",
+      "utf8",
+    );
+
+    const hybridRes = await detectMonorepo(hybrid);
+    expect(hybridRes.services.map((s) => s.name)).toEqual(["web", "api"]);
+    expect(hybridRes.services.find((s) => s.name === "web")?.subdomainTemplate).toBe(
+      "{{worktree.slug}}",
+    );
+    expect(hybridRes.services.find((s) => s.name === "api")?.subdomainTemplate).toBe(
+      "api-{{worktree.slug}}",
+    );
+    expect(hybridRes.goFrameworks).toEqual(["gin"]); // indirect echo & examples/ fiber ignored!
+
+    // 2. Cargo [workspace].exclude respected
+    const cargoRoot = await makeTempDir("wtlane-mono-cargo-");
+    await writeFile(
+      path.join(cargoRoot, "Cargo.toml"),
+      '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/ignored-crate"]\n',
+      "utf8",
+    );
+    await mkdir(path.join(cargoRoot, "crates", "core-api"), { recursive: true });
+    await writeFile(
+      path.join(cargoRoot, "crates", "core-api", "Cargo.toml"),
+      '[package]\nname = "core-api"\nversion = "0.1.0"\n\n[dependencies]\naxum = "0.8"\n',
+      "utf8",
+    );
+    await mkdir(path.join(cargoRoot, "crates", "ignored-crate"), { recursive: true });
+    await writeFile(
+      path.join(cargoRoot, "crates", "ignored-crate", "Cargo.toml"),
+      '[package]\nname = "ignored"\nversion = "0.1.0"\n\n[dependencies]\nactix-web = "4"\n',
+      "utf8",
+    );
+    const cargoRes = await detectMonorepo(cargoRoot);
+    expect(cargoRes.services.map((s) => s.name)).toEqual(["core-api"]);
+
+    // 3. Priority retention before 6-service cap preserves `web` even when alphabetically last,
+    //    and filters out `packages/ui` whose `dev` script is `vite build --watch`.
+    const prioRoot = await makeTempDir("wtlane-mono-prio-");
+    await writeFile(
+      path.join(prioRoot, "pnpm-workspace.yaml"),
+      'packages:\n  - "apps/*"\n  - "packages/*"\n',
+      "utf8",
+    );
+    await mkdir(path.join(prioRoot, "packages", "ui-lib"), { recursive: true });
+    await writeFile(
+      path.join(prioRoot, "packages", "ui-lib", "package.json"),
+      JSON.stringify({
+        name: "@acme/ui-lib",
+        scripts: { dev: "vite build --watch" },
+        devDependencies: { vite: "^6.0.0" },
+      }),
+      "utf8",
+    );
+    for (const app of ["aaa", "bbb", "ccc", "ddd", "eee", "fff", "web"]) {
+      await mkdir(path.join(prioRoot, "apps", app), { recursive: true });
+      await writeFile(
+        path.join(prioRoot, "apps", app, "package.json"),
+        JSON.stringify({
+          name: `@acme/${app}`,
+          scripts: { dev: app === "web" ? "next dev" : "tsx watch src/index.ts" },
+          dependencies: app === "web" ? { next: "^15.0.0" } : { fastify: "^5.0.0" },
+        }),
+        "utf8",
+      );
+    }
+    const prioRes = await detectMonorepo(prioRoot);
+    expect(prioRes.capped).toBe(true);
+    expect(prioRes.services).toHaveLength(6);
+    expect(prioRes.services.map((s) => s.name)).toContain("web");
+    expect(prioRes.services.map((s) => s.name)).not.toContain("ui-lib");
+    expect(prioRes.services.find((s) => s.name === "web")?.subdomainTemplate).toBe(
+      "{{worktree.slug}}",
+    );
   });
 });

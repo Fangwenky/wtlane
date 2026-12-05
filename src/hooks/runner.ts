@@ -62,6 +62,7 @@ async function readProcessStdinSafe(timeoutMs = 1500): Promise<string> {
       process.stdin.removeListener("data", onData);
       process.stdin.removeListener("end", onEnd);
       process.stdin.removeListener("error", onError);
+      process.stdin.pause();
       resolve(value);
     };
 
@@ -147,9 +148,7 @@ export function isCursorClaudeDedupContext(
     isTruthyEnvFlag(env.WTLANE_CLAUDE_HOOK_HANDLED) ||
     isTruthyEnvFlag(env.WTLANE_CLAUDE_HOOK_ACTIVE) ||
     isTruthyEnvFlag(env.CURSOR_CLAUDE_HOOKS_IMPORTED) ||
-    isTruthyEnvFlag(env.CURSOR_THIRD_PARTY_HOOKS) ||
-    isTruthyEnvFlag(env.CLAUDECODE) ||
-    isTruthyEnvFlag(env.CLAUDE_CODE)
+    isTruthyEnvFlag(env.CURSOR_THIRD_PARTY_HOOKS)
   ) {
     return true;
   }

@@ -404,6 +404,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 config_source: result.configSource,
                 artifact_storage: result.artifactStorage,
                 ...(result.repoKey ? { repo_key: result.repoKey } : {}),
+                config_action: result.configAction,
                 overwritten: result.overwritten,
                 auto_isolated: result.autoIsolated,
                 isolated_states: result.isolatedStates.map((s) => ({
@@ -431,21 +432,38 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             );
             writeStdout(formatJsonEnvelope(envelope));
           } else {
-            const verb = result.overwritten ? "Overwrote" : "Created";
+            const verb =
+              result.configAction === "unchanged"
+                ? "Kept existing"
+                : result.overwritten
+                  ? "Overwrote"
+                  : "Created";
+            const wroteRepoBridge = Boolean(
+              (result.claudeWorktreeHooks && result.claudeWorktreeHooks.status !== "unchanged") ||
+                (result.cursorWorktrees && result.cursorWorktrees.status !== "unchanged"),
+            );
             if (result.configSource === "sidecar") {
               writeStdout(
                 `${verb} sidecar config ${result.configPath} (repo_key: ${result.repoKey}, project: ${result.detected.projectName})\n`,
               );
-              writeStdout(
-                'Zero-pollution mode: no files were written to the repository worktree (artifact_storage="state-dir", env.output_mode="none").\n',
-              );
+              if (wroteRepoBridge) {
+                writeStdout(
+                  'Sidecar config mode (artifact_storage="state-dir", env.output_mode="none"); opt-in worktree bridge file(s) were written to the repository.\n',
+                );
+              } else {
+                writeStdout(
+                  'Zero-pollution mode: no files were written to the repository worktree (artifact_storage="state-dir", env.output_mode="none").\n',
+                );
+              }
             } else {
               writeStdout(
                 `${verb} ${result.configPath} (project: ${result.detected.projectName})\n`,
               );
-              writeStdout(
-                `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
-              );
+              if (result.configAction !== "unchanged") {
+                writeStdout(
+                  `Recommended .gitignore entries: ${result.gitignoreSuggestions.join(", ")}\n`,
+                );
+              }
             }
             if (result.autoIsolated) {
               if (result.isolatedStates.length > 0) {
@@ -515,6 +533,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         forceTerminate?: boolean;
         unsafeAllowPrimaryState?: boolean;
         skipBootstrap?: boolean;
+        nonInteractive?: boolean;
         json?: boolean;
       }) => {
         const asJson = Boolean(cmdOpts.json);
@@ -529,6 +548,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             forceTerminate: Boolean(cmdOpts.forceTerminate),
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
             skipBootstrap: Boolean(cmdOpts.skipBootstrap),
+            nonInteractive: Boolean(cmdOpts.nonInteractive),
           });
 
           emitWarnings(result.warnings);

@@ -628,15 +628,7 @@ export class BuiltinProxyBackend implements ProxyBackend {
     assertValidUnixSocketPath(sockPath);
 
     const tlsMode = resolveProxyTlsMode(config);
-    const tlsCredentials =
-      tlsMode !== "off"
-        ? await resolveProxyTlsCredentials(config, {
-            stateDir,
-            env,
-            cwd: ctx.cwd,
-          })
-        : null;
-    const expectedProtocol: ProxyProtocol = tlsCredentials ? "https" : "http";
+    const expectedProtocol: ProxyProtocol = tlsMode !== "off" ? "https" : "http";
 
     return withFileLock(
       lockPath,
@@ -727,6 +719,16 @@ export class BuiltinProxyBackend implements ProxyBackend {
             { backend: "builtin", details: { port: config.port } },
           );
         }
+
+        // 3b. Resolve/generate TLS credentials inside lock (prevents concurrent mkcert race and skips I/O on reuse).
+        const tlsCredentials =
+          tlsMode !== "off"
+            ? await resolveProxyTlsCredentials(config, {
+                stateDir,
+                env,
+                cwd: ctx.cwd,
+              })
+            : null;
 
         // 4. Spawn detached singleton daemon with stdout/stderr directed to proxy.log.
         const token = randomUUID();
