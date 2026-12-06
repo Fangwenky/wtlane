@@ -1,4 +1,3 @@
-import net from "node:net";
 import { describe, expect, it } from "vitest";
 import { parseWtlaneConfig } from "../../src/config/index.js";
 import {
@@ -12,28 +11,7 @@ import {
   resolveUniqueSlug,
   toDnsSafeSlug,
 } from "../../src/core/index.js";
-
-function listenOnEphemeralPort(): Promise<{ server: net.Server; port: number }> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once("error", reject);
-    server.listen({ port: 0, host: "127.0.0.1", exclusive: true }, () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close();
-        reject(new Error("Expected numeric TCP address"));
-        return;
-      }
-      resolve({ server, port: addr.port });
-    });
-  });
-}
-
-function closeServer(server: net.Server): Promise<void> {
-  return new Promise((resolve) => {
-    server.close(() => resolve());
-  });
-}
+import { closeTcpServer, listenInFreePortBlock } from "../helpers/free-port-pool.js";
 
 describe("DNS-safe slug generation and collision resolution", () => {
   it("normalizes branches into lowercase DNS-safe slugs <= 40 chars without leading/trailing hyphens", () => {
@@ -207,13 +185,17 @@ worker = 5
   });
 
   it("linearly probes past registry collisions and real live TCP listeners on 127.0.0.1", async () => {
-    // Bind a real TCP socket on an ephemeral port and build a 3-slot pool containing it.
-    const { server, port: busyPort } = await listenOnEphemeralPort();
+    // Probe a 3-slot (30-port) contiguous free block in a safe non-ephemeral band
+    // (outside Linux ip_local_port_range 32768-60999 and macOS 49152-65535) and
+    // bind a real TCP listener on 127.0.0.1 at slot 0 (`poolStart`).
+    const { server, poolStart, poolEnd } = await listenInFreePortBlock(30, {
+      rangeStart: 22000,
+      rangeEnd: 23999,
+      step: 30,
+    });
     try {
-      expect(await isPortAvailable(busyPort)).toBe(false);
+      expect(await isPortAvailable(poolStart)).toBe(false);
 
-      const poolStart = busyPort;
-      const poolEnd = busyPort + 29; // 3 slots of size 10
       const dynamicConfig = parseWtlaneConfig(`
 version = 1
 
@@ -229,7 +211,7 @@ web = 0
 api = 1
 `);
 
-      // Find a workspaceId whose preferredSlot is 0 (which hits busyPort directly).
+      // Find a workspaceId whose preferredSlot is 0 (which hits `poolStart` directly).
       let targetWsId = "";
       for (let i = 0; i < 200; i += 1) {
         const candidate = computeWorkspaceId("/repo/.git", `/repo/wt-${i}`);
@@ -265,7 +247,7 @@ api = 1
         workspaceId: targetWsId,
         portsConfig: dynamicConfig.ports,
         registry,
-        // Use real `isPortAvailable` (default) to detect `busyPort` on slot 0,
+        // Use real `isPortAvailable` (default) to detect the live listener on slot 0,
         // and mark `otherRepoWs` active so slot 1 is skipped -> must land on slot 2!
         isWorktreeActive: async () => true,
       });
@@ -274,7 +256,7 @@ api = 1
       expect(allocated.ports.web).toBe(poolStart + 20);
       expect(allocated.ports.api).toBe(poolStart + 21);
     } finally {
-      await closeServer(server);
+      await closeTcpServer(server);
     }
   });
 
