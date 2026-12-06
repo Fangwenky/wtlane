@@ -144,6 +144,7 @@ export const postgresStateSchema = z
     url_schema_style: z.enum(PG_URL_SCHEMA_STYLES).optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
     seed_cmd: z.string().trim().min(1).optional(),
+    auto_snapshot_before_migrate: z.boolean().optional(),
     host: z.string().trim().min(1).optional(),
     port: portSchema.optional(),
   })
@@ -158,6 +159,7 @@ export const sqliteStateSchema = z
     target: z.string().trim().min(1).optional(),
     url_env: z.string().trim().min(1).optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
+    auto_snapshot_before_migrate: z.boolean().optional(),
   })
   .strict();
 
@@ -291,6 +293,14 @@ function normalizeComposeEffectivePrefixKey(prefix: string, projectName: string)
   return includeProj ? `${basePrefix}${projPart}_` : basePrefix;
 }
 
+export const snapshotsConfigSchema = z
+  .object({
+    auto_snapshot_before_migrate: z.boolean().default(true),
+    snapshot_max_mb: z.number().int().min(1).max(100_000).default(500),
+    max_auto_snapshots: z.number().int().min(1).max(50).default(3),
+  })
+  .strict();
+
 export const wtlaneConfigSchema = z
   .object({
     version: z.literal(WTLANE_CONFIG_VERSION, {
@@ -303,6 +313,7 @@ export const wtlaneConfigSchema = z
     proxy: proxyConfigSchema.prefault({}),
     routes: z.record(identifierSchema, routeConfigSchema).default({}),
     bootstrap: bootstrapConfigSchema.prefault({}),
+    snapshots: snapshotsConfigSchema.optional(),
   })
   .strict()
   .superRefine((config, ctx) => {
@@ -446,5 +457,6 @@ export type DockerComposeStateConfig = z.infer<typeof dockerComposeStateSchema>;
 export type StateDriverConfig = z.infer<typeof stateDriverSchema>;
 export type ProxyConfig = z.infer<typeof proxyConfigSchema>;
 export type RouteConfig = z.infer<typeof routeConfigSchema>;
+export type SnapshotsConfig = z.infer<typeof snapshotsConfigSchema>;
 export type WtlaneConfig = z.infer<typeof wtlaneConfigSchema>;
 export type WtlaneConfigInput = z.input<typeof wtlaneConfigSchema>;

@@ -56,7 +56,7 @@ export async function cloneSqliteFileFiclone(
  * Removes SQLite sidecar files (`-wal`, `-shm`, `-journal`) for an isolated
  * target or temp destination path. Never called on a primary/source database.
  */
-async function removeSqliteSidecars(dbPath: string): Promise<void> {
+export async function removeSqliteSidecars(dbPath: string): Promise<void> {
   await Promise.all([
     rm(`${dbPath}-wal`, { force: true }).catch(() => {}),
     rm(`${dbPath}-shm`, { force: true }).catch(() => {}),
@@ -168,6 +168,88 @@ async function tryLockedFicloneBackup(
       }
     }
   }
+}
+
+/**
+ * Transaction-safe SQLite snapshot backup reusing the exact M1 P0-1 read-locked
+ * Tier 0 (`COPYFILE_FICLONE_FORCE` with `BEGIN DEFERRED` + `SELECT 1` +
+ * `PRAGMA wal_checkpoint(PASSIVE)` tuple check) -> Tier 1 (`VACUUM INTO`) ->
+ * Tier 2 (`sqlite3 .backup`) -> clean-WAL static copy fallback chain.
+ */
+export async function backupSqliteDatabaseSafe(
+  sourcePath: string,
+  tempDestPath: string,
+  options: {
+    readonly stateName?: string;
+    readonly ficloneBackup?: SqliteBackupFn | null;
+    readonly nodeSqliteBackup?: SqliteBackupFn | null;
+    readonly cliBackup?: SqliteBackupFn | null;
+  } = {},
+): Promise<{
+  readonly method: "ficlone" | "vacuum-into" | "sqlite3-cli" | "static-copy";
+  readonly warnings: readonly string[];
+}> {
+  const stateName = options.stateName ?? "sqlite";
+  const ficloneFn =
+    options.ficloneBackup === undefined ? cloneSqliteFileFiclone : options.ficloneBackup;
+  const nodeFn =
+    options.nodeSqliteBackup === undefined ? backupWithNodeSqlite : options.nodeSqliteBackup;
+  const cliFn = options.cliBackup === undefined ? backupWithSqliteCli : options.cliBackup;
+  const warnings: string[] = [];
+  const errors: string[] = [];
+
+  if (ficloneFn !== null && nodeFn === backupWithNodeSqlite) {
+    const cloned = await tryLockedFicloneBackup(sourcePath, tempDestPath, ficloneFn);
+    if (cloned) {
+      return { method: "ficlone", warnings };
+    }
+    await rm(tempDestPath, { force: true }).catch(() => {});
+    await removeSqliteSidecars(tempDestPath);
+  }
+
+  if (nodeFn !== null) {
+    try {
+      await nodeFn(sourcePath, tempDestPath);
+      return { method: "vacuum-into", warnings };
+    } catch (error) {
+      errors.push(`node:sqlite VACUUM INTO failed: ${formatSanitizedError(error)}`);
+      await rm(tempDestPath, { force: true }).catch(() => {});
+      await removeSqliteSidecars(tempDestPath);
+    }
+  }
+
+  if (cliFn !== null) {
+    try {
+      await cliFn(sourcePath, tempDestPath);
+      return { method: "sqlite3-cli", warnings };
+    } catch (error) {
+      errors.push(`sqlite3 CLI .backup failed: ${formatSanitizedError(error)}`);
+      await rm(tempDestPath, { force: true }).catch(() => {});
+      await removeSqliteSidecars(tempDestPath);
+    }
+  }
+
+  if (
+    (await hasNonEmptyWalFile(sourcePath)) ||
+    (await pathExists(`${sourcePath}-shm`)) ||
+    (await pathExists(`${sourcePath}-journal`))
+  ) {
+    throw new DriverError(
+      "SQLITE_WAL_UNSAFE_COPY",
+      "sqlite",
+      `Cannot safely snapshot SQLite database "${sourcePath}" for state "${stateName}": ` +
+        `an active WAL/journal sidecar exists and no online SQLite backup backend succeeded` +
+        (errors.length > 0 ? ` (${errors.join("; ")})` : "") +
+        ". Refusing raw file copy to prevent database corruption.",
+      { stateName },
+    );
+  }
+
+  await copyFile(sourcePath, tempDestPath);
+  warnings.push(
+    `SQLite state "${stateName}" fell back to static file copy (no active WAL/journal detected; online backup backends unavailable).`,
+  );
+  return { method: "static-copy", warnings };
 }
 
 export interface SqliteDriverOptions {
@@ -889,7 +971,11 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
 
     // Tier 3: Static copy fallback — ONLY allowed when there is NO non-empty `-wal`
     // and NO active rollback `-journal` file.
-    if ((await hasNonEmptyWalFile(sourcePath)) || (await pathExists(`${sourcePath}-journal`))) {
+    if (
+      (await hasNonEmptyWalFile(sourcePath)) ||
+      (await pathExists(`${sourcePath}-shm`)) ||
+      (await pathExists(`${sourcePath}-journal`))
+    ) {
       throw new DriverError(
         "SQLITE_WAL_UNSAFE_COPY",
         "sqlite",

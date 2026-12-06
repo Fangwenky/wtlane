@@ -29,6 +29,10 @@ export const UI_LOCK_FILENAME = "ui.lock" as const;
 export const UI_LOG_FILENAME = "ui.log" as const;
 export const WORKSPACE_PROCS_DIRNAME = "procs" as const;
 export const WORKSPACE_LOGS_DIRNAME = "logs" as const;
+export const WORKSPACE_SNAPSHOTS_DIRNAME = "snapshots" as const;
+export const SNAPSHOT_INDEX_FILENAME = "index.json" as const;
+export const STATS_FILENAME = "stats.json" as const;
+export const STATS_LOCK_FILENAME = "stats.lock" as const;
 export const CERTS_DIRNAME = "certs" as const;
 export const BIN_DIRNAME = "bin" as const;
 export const HOOK_FAST_SH_FILENAME = "wtlane-hook-fast.sh" as const;
@@ -40,6 +44,8 @@ export const LAST_LANE_LOCK_FILENAME = "last-lane.lock" as const;
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
 export const PROC_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+export const SNAPSHOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const SNAPSHOT_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export class XdgPathSecurityError extends Error {
   readonly target: string;
@@ -253,6 +259,43 @@ export function assertValidProcId(procId: string): string {
   return procId;
 }
 
+export function assertValidSnapshotId(snapshotId: string): string {
+  if (
+    !snapshotId ||
+    snapshotId.includes("/") ||
+    snapshotId.includes("\\") ||
+    snapshotId.includes("..") ||
+    snapshotId.includes("\0") ||
+    !SNAPSHOT_ID_PATTERN.test(snapshotId)
+  ) {
+    throw new XdgPathSecurityError(
+      snapshotId,
+      `Invalid snapshotId ${JSON.stringify(snapshotId)}: must match ${SNAPSHOT_ID_PATTERN.toString()} without path traversal`,
+    );
+  }
+  return snapshotId;
+}
+
+export function assertValidSnapshotName(name: string): string {
+  if (
+    !name ||
+    name === "." ||
+    name === ".." ||
+    name.toLowerCase() === "latest" ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("..") ||
+    name.includes("\0") ||
+    !SNAPSHOT_NAME_PATTERN.test(name)
+  ) {
+    throw new XdgPathSecurityError(
+      name,
+      `Invalid snapshot name ${JSON.stringify(name)}: must match ${SNAPSHOT_NAME_PATTERN.toString()} and must not be "latest" or contain path traversal`,
+    );
+  }
+  return name;
+}
+
 export function resolveRepoSidecarConfigPath(
   repoKey: string,
   options: ConfigPathOptions = {},
@@ -314,6 +357,21 @@ export function resolveWorkspaceLogsDir(
     throw new XdgPathSecurityError(
       workspaceId,
       `Workspace logs directory for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceSnapshotsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_SNAPSHOTS_DIRNAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace snapshots directory for "${workspaceId}" escapes "${wsDir}"`,
     );
   }
   return target;
@@ -420,6 +478,14 @@ export function resolveLastLanePath(options: StatePathOptions = {}): string {
 
 export function resolveLastLaneLockPath(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), LAST_LANE_LOCK_FILENAME);
+}
+
+export function resolveStatsPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), STATS_FILENAME);
+}
+
+export function resolveStatsLockPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), STATS_LOCK_FILENAME);
 }
 
 export function resolveWorkspaceOpsLockPath(
@@ -690,6 +756,18 @@ export async function ensureWorkspaceLogsDir(
 }
 
 /**
+ * Safely creates/verifies `<stateDir>/workspaces/<workspaceId>/snapshots` (`0o700`),
+ * enforcing `lstat` non-symlink and `realpath` ownership checks on every segment.
+ */
+export async function ensureWorkspaceSnapshotsDir(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<string> {
+  const realWsDir = await ensureWorkspaceArtifactDir(workspaceId, options);
+  return ensureSecureNonSymlinkSubdir(realWsDir, WORKSPACE_SNAPSHOTS_DIRNAME, 0o700);
+}
+
+/**
  * Read-only verification of `<stateDir>/workspaces/<workspaceId>/<subdir>` that
  * returns the canonical directory path if it exists and is non-symlink + owned
  * strictly under `<stateDir>/workspaces/<workspaceId>`, or `null` if missing.
@@ -697,7 +775,10 @@ export async function ensureWorkspaceLogsDir(
  */
 export async function verifyExistingWorkspaceSubdir(
   workspaceId: string,
-  subdir: typeof WORKSPACE_PROCS_DIRNAME | typeof WORKSPACE_LOGS_DIRNAME,
+  subdir:
+    | typeof WORKSPACE_PROCS_DIRNAME
+    | typeof WORKSPACE_LOGS_DIRNAME
+    | typeof WORKSPACE_SNAPSHOTS_DIRNAME,
   options: StatePathOptions = {},
 ): Promise<string | null> {
   const validId = assertValidWorkspaceId(workspaceId);

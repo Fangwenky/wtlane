@@ -125,10 +125,15 @@ describe("bundled agentskills.io SKILL.md", () => {
     const program = createProgram();
     const nestedSubcommands = new Map<string, Set<string>>();
     for (const cmd of program.commands) {
+      definedCliSubcommands.add(cmd.name());
+      for (const alias of cmd.aliases()) {
+        definedCliSubcommands.add(alias);
+      }
       if (cmd.commands.length > 0) {
         nestedSubcommands.set(cmd.name(), new Set(cmd.commands.map((sub) => sub.name())));
       }
     }
+    expect(raw.trimEnd().split("\n").length).toBeLessThanOrEqual(140);
 
     // Extract CLI invocations inside inline code spans and fenced code blocks.
     const codeSnippets: string[] = [];

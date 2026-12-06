@@ -1,4 +1,5 @@
 import vm from "node:vm";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { generateCspNonce, generateCsrfToken, renderControlTowerPage } from "../../src/ui/index.js";
 
@@ -6,13 +7,14 @@ describe("Control Tower SPA page renderer", () => {
   const sampleCsrf = "a".repeat(64);
   const sampleNonce = "dGVzdG5vbmNlMTIzNDU2Nw==";
 
-  it("renders a self-contained HTML page strictly under 35 KB UTF-8 (within 34 KB target)", () => {
+  it("renders a self-contained HTML page <= 45 KiB UTF-8 and <= 16 KiB gzip", () => {
     const html = renderControlTowerPage(sampleCsrf, sampleNonce);
     const bytes = Buffer.byteLength(html, "utf8");
+    const gzBytes = gzipSync(Buffer.from(html, "utf8")).length;
 
     expect(bytes).toBeGreaterThan(2_048);
-    expect(bytes).toBeLessThan(35 * 1024);
-    expect(bytes).toBeLessThanOrEqual(34 * 1024);
+    expect(bytes).toBeLessThanOrEqual(45 * 1024);
+    expect(gzBytes).toBeLessThanOrEqual(16 * 1024);
   });
 
   it("contains zero external CDN or font URLs (only standard SVG xmlns)", () => {
@@ -62,19 +64,23 @@ describe("Control Tower SPA page renderer", () => {
     expect(html).toContain('cx="21.5" cy="66"');
     expect(html).toContain('cx="106.5" cy="18"');
 
-    // Key UI landmarks, endpoints, and safe link/CSRF wiring.
+    // Key War Room UI landmarks, endpoints, and safe link/CSRF wiring.
     expect(html).toContain("Control Tower");
-    expect(html).toContain("Active Lanes");
-    expect(html).toContain("Managed Processes");
+    expect(html).toContain("Lanes");
+    expect(html).toContain("Processes");
+    expect(html).toContain("Memory");
     expect(html).toContain("Requests · 60s");
     expect(html).toContain("Live Traffic");
     expect(html).toContain("GC Cleanup");
+    expect(html).toContain("Copy Error Pack");
     expect(html).toContain("/api/events");
     expect(html).toContain("/api/snapshot");
     expect(html).toContain("/api/gc/preview");
     expect(html).toContain("/api/gc");
     expect(html).toContain("/logs/stream");
     expect(html).toContain("/env-snippet");
+    expect(html).toContain("/error-pack");
+    expect(html).toContain("/snapshots");
     expect(html).toContain("/reset");
     expect(html).toContain("/down");
     expect(html).toContain("/doctor");
@@ -103,11 +109,10 @@ describe("Control Tower SPA page renderer", () => {
     expect(html).not.toMatch(/font-weight\s*:\s*700/);
     expect(html).toContain("prefers-reduced-motion:reduce");
 
-    // 680px shared drawer, KV cards, Primary Reset DB aria-disabled lock, and Cancel-focused dual modals
+    // 680px shared drawer, KV cards, Primary-DB Fuse, Snap popover, and Cancel-focused dual modals
     expect(html).toContain("min(680px,100vw)");
     expect(html).toContain('role="tablist"');
     expect(html).toContain('role="log"');
-    expect(html).toContain('"aria-disabled":"true"');
     expect(html).toContain("Primary-DB Fuse");
     expect(html).toContain("SIGTERM ▸ 5s ▸ ");
     expect(html).toContain("SIGKILL");

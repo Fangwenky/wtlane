@@ -76,15 +76,22 @@ By default, `wtlane mcp` is **strictly read-only** (never runs `up`, never start
 
 ### Exposed Tools
 
-| Tool            | Arguments                              | Default Mode          | Purpose                                                                                                                            |
-| --------------- | -------------------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `wtlane_status` | `{ cwd?: string, all?: boolean }`      | Read-only             | Worktree ports, `config_source`, `artifact_storage`, sanitized state metadata, routes, and health.                                 |
-| `wtlane_env`    | `{ cwd?: string }`                     | Read-only             | Deterministic ports, route URLs, and rendered isolated env with all secrets, tokens, and credential URIs redacted.                 |
-| `wtlane_routes` | `{ cwd?: string, all?: boolean }`      | Read-only             | Active `.localhost` route mappings and reverse proxy status (never starts a daemon).                                               |
-| `wtlane_doctor` | `{ cwd?: string }`                     | Read-only             | Read-only 6-category diagnostics (always runs with `fix: false`).                                                                  |
-| `wtlane_ensure` | `{ cwd?: string, no_proxy?: boolean }` | Opt-in (`--allow-up`) | Idempotently provisions a lane (`wtlane up`). **Primary-State Fuse remains strictly enforced** (no bypass flag is exposed to MCP). |
+| Tool                   | Arguments                                                                                 | Default Mode                        | Purpose                                                                                                                                                                                                |
+| ---------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `wtlane_status`        | `{ cwd?: string, all?: boolean }`                                                         | Read-only (default)                 | Worktree ports, `config_source`, `artifact_storage`, sanitized state metadata, routes, and health.                                                                                                     |
+| `wtlane_env`           | `{ cwd?: string }`                                                                        | Read-only (default)                 | Deterministic ports, route URLs, and rendered isolated env with all secrets, tokens, and credential URIs redacted.                                                                                     |
+| `wtlane_routes`        | `{ cwd?: string, all?: boolean }`                                                         | Read-only (default)                 | Active `.localhost` route mappings and reverse proxy status (never starts a daemon).                                                                                                                   |
+| `wtlane_doctor`        | `{ cwd?: string }`                                                                        | Read-only (default)                 | Read-only 6-category diagnostics (always runs with `fix: false`).                                                                                                                                      |
+| `wtlane_ps`            | `{ cwd?: string, all?: boolean }`                                                         | Read-only (default)                 | Managed lane processes (PID/PGID/RSS/uptime), listening ports, and unmanaged external ports.                                                                                                           |
+| `wtlane_logs`          | `{ cwd?: string, proc_id?: string, tail?: number, errors_only?: boolean, grep?: string }` | Read-only (default)                 | Redacted rotating stdout/stderr log tail for the lane.                                                                                                                                                 |
+| `wtlane_traffic`       | `{ cwd?: string, status_gte?: number, limit?: number }`                                   | Read-only (default)                 | Recent proxy HTTP/WS status & latency telemetry (query strings and headers stripped).                                                                                                                  |
+| `wtlane_recent_errors` | `{ cwd?: string, window_sec?: number, limit?: number }`                                   | Read-only (default)                 | Correlated proxy 5xx + process stderr stack traces within ±2000ms.                                                                                                                                     |
+| `wtlane_ensure`        | `{ cwd?: string, no_proxy?: boolean }`                                                    | Opt-in (`--allow-up`/`--allow-ops`) | Idempotently provisions a lane (`wtlane up`). **Primary-State Fuse remains strictly enforced** (no bypass flag is exposed to MCP).                                                                     |
+| `wtlane_restart`       | `{ cwd?: string, proc_id?: string }`                                                      | Opt-in (`--allow-ops`)              | Safely restarts a managed lane process strictly from stored `restart_spec` (`proc_id` optional when a single managed process exists; non-primary only; refuses arbitrary commands and inline secrets). |
+| `wtlane_snapshot`      | `{ cwd?: string, name?: string, force?: boolean }`                                        | Opt-in (`--allow-ops`)              | Saves a SQLite or PostgreSQL snapshot for the linked worktree (non-primary only; `ops.lock` + redacted `audit.jsonl`).                                                                                 |
+| `wtlane_restore`       | `{ cwd?: string, snapshot?: string }`                                                     | Opt-in (`--allow-ops`)              | Restores a lane snapshot (auto-saves a pre-restore safety snapshot first; non-primary only; `ops.lock` + redacted `audit.jsonl`).                                                                      |
 
-To expose `wtlane_ensure`, launch the MCP server with `wtlane mcp --allow-up`.
+Default `wtlane mcp` exposes strictly the 8 read-only tools. Launch with `wtlane mcp --allow-up` to add `wtlane_ensure`, or `wtlane mcp --allow-ops` to enable the full 12-tool operational loop (all write tools enforce `additionalProperties: false`, refuse primary lanes, serialize via `ops.lock`, and fail closed if `audit.jsonl` is a symlink).
 
 ### Redaction Guarantees for `wtlane_env`
 
@@ -167,6 +174,23 @@ Installed by default via `wtlane setup` (pass `--no-hooks` to skip), `wtlane` re
 - **Claude Code (`wtlane init --with-claude`)**: Non-destructively merges project-local `.claude/settings.local.json` (never global `~/.claude/settings.json`) with `WorktreeCreate` (`wtlane hook claude-worktree-create`) and `WorktreeRemove` (`wtlane hook claude-worktree-remove`). `claude-worktree-create` redirects all `git worktree add` and `wtlane up` diagnostics to `stderr`, emitting strictly a single normalized absolute path line on `stdout` on success (and empty `stdout` + non-zero exit on error).
 - **Cursor (`wtlane init --with-cursor`)**: Non-destructively merges project-local `.cursor/worktrees.json`, idempotently appending `"wtlane up --worktree . --non-interactive"` to `setup-worktree-unix` while preserving all existing commands and keys (refuses to overwrite malformed JSON).
 
+## Zero-`eval` Shell Integration (`wtlane shell-init`)
+
+To allow `wtlane go <branch>` (and `wtlane go -`, `wtlane pr <num>`, and the bare `wtlane` interactive picker) to switch your terminal's working directory cleanly without `eval`-ing CLI stdout, add the static directive-file shell wrapper once:
+
+```sh
+# zsh (~/.zshrc)
+source <(wtlane shell-init zsh)
+
+# bash (~/.bashrc)
+source <(wtlane shell-init bash)
+
+# fish (~/.config/fish/config.fish)
+wtlane shell-init fish | source
+```
+
+The wrapper creates a `0600` temp file under `$WTLANE_DIRECTIVE_FILE`, lets `wtlane go` write a strict `cd -- <path>` directive, reads and removes the file, and never passes `WTLANE_DIRECTIVE_FILE` to child processes (`wtlane exec` / `wtlane run` / `pg_dump` / `pg_restore` strip it).
+
 ## Lightweight `wtlane wt` Wrapper
 
 If you use plain `git worktree` without Worktrunk, `wtlane wt` wraps creation and removal with automatic lane lifecycle management (without ever modifying `git config --global core.hooksPath`):
@@ -222,7 +246,11 @@ wtlane proxy stop
 
 `wtlane` ships two zero-dependency observability surfaces for managing parallel lanes across repositories:
 
-- **`wtlane ui`** — local single-page Web Control Tower (`< 35 KB`, zero `innerHTML`, zero external CDNs) with live SSE port probes, managed process pills, clickable `.localhost` routes, sanitized proxy traffic stream, **Redacted SSE Log Drawer**, **Reset DB** (hard `403` on primary lanes), **Copy Non-Secret Env Snippet**, **Stop Lane** (zero-zombie PGID teardown), read-only Doctor drawer, and GC preview/reclaim.
+- **`wtlane ui`** — local single-page War Room Web Control Tower (`<= 45 KiB` raw / `<= 16 KiB` gzip with `Content-Encoding: gzip` + `Vary: Accept-Encoding`, zero `innerHTML`, zero external CDNs):
+  - **Error Spotlight**: Absent from DOM when healthy; surfaces sticky error rows with dynamic red-dot favicon/title and one-click redacted **`Copy Error Pack`** (`GET /api/lanes/:id/error-pack`, `<= 6 KB` Markdown ready to paste into an agent).
+  - **4 KPIs & Memory/Idle Radar**: `Lanes`, `Processes`, `Memory` (PGID RSS aggregation), `Requests · 60s`, plus per-lane RSS & idle-time radar (amber highlight at `>= 2 GB` or `>= 48h`).
+  - **Snap Popover**: Save (`POST /api/lanes/:id/snapshots`), inline-confirm Restore (`POST /api/lanes/:id/snapshots/:snapId/restore`), Delete (`DELETE /api/lanes/:id/snapshots/:snapId`), `> 500 MB` PG notice, and `Reset to fresh…` (which auto-saves a safety snapshot first; hard `403` on primary).
+  - **One-Click Editor Launch & Observability**: `Open in Cursor` / `Open in VS Code` (`cursor://file/...` / `vscode://file/...` strict whitelist), **Redacted SSE Log Drawer**, **Copy Non-Secret Env Snippet**, **Stop Lane** (zero-zombie PGID teardown), read-only Doctor drawer, GC preview/reclaim, and monthly protection footer powered by privacy-free local `$WTLANE_STATE_DIR/stats.json`.
 - **`wtlane top`** — live interactive zero-dependency terminal dashboard (`↑/↓/j/k` navigate, `l`/`Enter` view logs, `d` stop lane, `g` trigger GC).
 
 ### `wtlane ui` Hosting Modes

@@ -72,9 +72,11 @@ export {
 } from "./server.js";
 export {
   buildSanitizedStateSummary,
+  type ControlTowerEditorTargets,
   type ControlTowerLane,
   type ControlTowerLaneStatus,
   type ControlTowerPortInfo,
+  type ControlTowerPrInfo,
   type ControlTowerProcessInfo,
   type ControlTowerProxyInfo,
   type ControlTowerRepoGroup,

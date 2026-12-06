@@ -22,13 +22,7 @@ import {
   renderPickerLines,
   runInteractiveLanePicker,
 } from "../../src/cli/picker.js";
-import {
-  CLI_SUBCOMMANDS,
-  createProgram,
-  EXIT_NOT_IMPLEMENTED,
-  EXIT_OK,
-  runCli,
-} from "../../src/cli/program.js";
+import { CLI_SUBCOMMANDS, createProgram, EXIT_OK, runCli } from "../../src/cli/program.js";
 import { WTLANE_DIRECTIVE_FILE_ENV } from "../../src/cli/shell-init.js";
 import { redactEnvValue, redactTextLine, sanitizeDiagnosticText } from "../../src/utils/redact.js";
 
@@ -193,38 +187,12 @@ describe("v0.5.0 M2 — 6-verb slim --help, bare picker, and redact fast-pruning
       expect(execCmd?.options.some((o) => o.long === "--no-port-inject")).toBe(true);
     });
 
-    it("provides a friendly non-crashing M3 notice for wtlane snap (plain text and --json)", async () => {
-      let stderr = "";
-      let exitCode = -1;
-      await runCli(["node", "wtlane", "snap", "save"], {
-        stderr: (msg) => {
-          stderr += msg;
-        },
-        onExitCode: (code) => {
-          exitCode = code;
-        },
-      });
-      expect(exitCode).toBe(EXIT_NOT_IMPLEMENTED);
-      expect(stderr).toContain("v0.5.0 M3");
-
-      let jsonOut = "";
-      let jsonExit = -1;
-      await runCli(["node", "wtlane", "snap", "--json"], {
-        stdout: (msg) => {
-          jsonOut += msg;
-        },
-        onExitCode: (code) => {
-          jsonExit = code;
-        },
-      });
-      expect(jsonExit).toBe(EXIT_NOT_IMPLEMENTED);
-      const parsed = JSON.parse(jsonOut) as {
-        ok: boolean;
-        error: { code: string; message: string };
-      };
-      expect(parsed.ok).toBe(false);
-      expect(parsed.error.code).toBe("NOT_IMPLEMENTED");
-      expect(parsed.error.message).toContain("v0.5.0 M3");
+    it("exposes full M3 wtlane snap subcommands (save, restore, list, delete)", async () => {
+      const program = createProgram();
+      const snapCmd = program.commands.find((c) => c.name() === "snap");
+      expect(snapCmd).toBeDefined();
+      const subNames = (snapCmd?.commands ?? []).map((c) => c.name());
+      expect(subNames).toEqual(expect.arrayContaining(["save", "restore", "list", "delete"]));
     });
 
     it("degrades bare wtlane gracefully to slim --help in non-TTY / CI without blocking stdin", async () => {

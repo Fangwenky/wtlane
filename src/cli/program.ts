@@ -138,7 +138,7 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
   },
   {
     name: "snap",
-    description: "Snapshot or roll back the lane's isolated database (scheduled for v0.5.0 M3)",
+    description: "Snapshot or roll back the lane's isolated database (SQLite and PostgreSQL)",
   },
   {
     name: "shell-init",
@@ -939,6 +939,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("--worktree <path>", "Target git worktree directory")
     .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--no-auto-up", "Fail if the worktree has not been initialized with wtlane up")
+    .option("--no-auto-snap", "Skip automatic pre-migration database snapshot")
     .option("--no-port-inject", "Disable automatic framework port argument/env passthrough")
     .option("--service <name>", "Target port service name for framework port passthrough")
     .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
@@ -971,6 +972,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           worktree?: string;
           config?: string;
           autoUp?: boolean;
+          autoSnap?: boolean;
           portInject?: boolean;
           service?: string;
           nonInteractive?: boolean;
@@ -1048,6 +1050,78 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           });
 
           emitWarnings(prepared.warnings);
+
+          // Automatic rolling pre-migration snapshot on linked worktrees when running
+          // a recognized database migration/seed command (configurable via `[snapshots]`).
+          if (!prepared.worktree.isPrimary && cmdOpts.autoSnap !== false) {
+            try {
+              const [
+                { matchRiskyUnwrappedCommand },
+                { readRegistry },
+                { resolveSnapshotSettings, saveLaneSnapshot },
+              ] = await Promise.all([
+                import("../hooks/matcher.js"),
+                import("../core/registry.js"),
+                import("../core/snapshot.js"),
+              ]);
+              const migrationMatch = matchRiskyUnwrappedCommand([command, ...args].join(" "));
+              if (migrationMatch.matched && migrationMatch.category === "db-migration") {
+                const reg = await readRegistry(registryOpts);
+                const wsEntry = reg.workspaces[prepared.worktree.workspaceId];
+                const hasDbState =
+                  wsEntry !== undefined &&
+                  Object.values(wsEntry.resources).some(
+                    (r) => (r.kind ?? r.driver) === "sqlite" || (r.kind ?? r.driver) === "postgres",
+                  );
+                if (
+                  hasDbState &&
+                  resolveSnapshotSettings(prepared.config).autoSnapshotBeforeMigrate
+                ) {
+                  const snapRes = await saveLaneSnapshot({
+                    worktreePath: prepared.worktree.path,
+                    configPath: cmdOpts.config,
+                    homeDir: options.homeDir,
+                    registry: registryOpts,
+                    env: baseEnv,
+                    kind: "auto",
+                    trigger: "pre_migrate",
+                    force: false,
+                  });
+                  if (!cmdOpts.json) {
+                    const [{ formatSnapMicroReceipt }, { isColorEnabled }] = await Promise.all([
+                      import("./receipts.js"),
+                      import("./self-heal.js"),
+                    ]);
+                    const color = isColorEnabled({
+                      isTTY: options.isTTY ?? Boolean(process.stderr.isTTY),
+                      env: baseEnv,
+                    });
+                    if (snapRes.pgOver500MbSkip && snapRes.skipped) {
+                      writeStderr(
+                        formatSnapMicroReceipt({
+                          skippedOver500Mb: true,
+                          dbName: snapRes.skippedDbName,
+                          sizeMb: snapRes.skippedSizeMb,
+                          limitMb: snapRes.limitMb,
+                          color,
+                        }),
+                      );
+                    } else if (snapRes.snapshot) {
+                      writeStderr(
+                        formatSnapMicroReceipt({
+                          name: snapRes.snapshot.name,
+                          durationMs: snapRes.durationMs,
+                          color,
+                        }),
+                      );
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Best-effort auto-snapshot: never block user migration command execution.
+            }
+          }
 
           const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
           const autoInjectEnabled = await resolveAutoInjectPortEnabled(cmdOpts.portInject);
@@ -1457,6 +1531,27 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                 writeStdout(`      removed routes:  ${cleaned.removed_routes.join(", ")}\n`);
               }
             }
+            if (result.cleanedWorkspaces.length > 0) {
+              const [{ formatGcMicroReceipt }, { isColorEnabled }] = await Promise.all([
+                import("./receipts.js"),
+                import("./self-heal.js"),
+              ]);
+              const portsCount = result.cleanedWorkspaces.reduce(
+                (acc, w) => acc + Object.keys(w.released_ports).length,
+                0,
+              );
+              const color = isColorEnabled({
+                isTTY: options.isTTY ?? Boolean(process.stderr.isTTY),
+                env: baseEnv,
+              });
+              writeStderr(
+                formatGcMicroReceipt({
+                  lanes: result.cleanedWorkspaces.length,
+                  ports: portsCount,
+                  color,
+                }),
+              );
+            }
           }
           setExitCode(EXIT_OK);
         } catch (error) {
@@ -1571,7 +1666,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     )
     .option(
       "--allow-ops",
-      "Expose controlled operational write tools (wtlane_ensure, wtlane_restart; strictly forbids Primary lane and arbitrary commands)",
+      "Expose controlled operational write tools (wtlane_ensure, wtlane_restart, wtlane_snapshot, wtlane_restore; strictly forbids Primary lane and arbitrary commands)",
     )
     .action(async (cmdOpts: { worktree?: string; allowUp?: boolean; allowOps?: boolean }) => {
       try {
@@ -3157,29 +3252,234 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 23. snap (M2 friendly roadmap notice; full DB time-machine lands in v0.5.0 M3)
-  program
-    .command("snap")
-    .description(getSubcommandDescription("snap"))
-    .argument("[action]", "Snapshot subcommand: save, restore, list, delete")
-    .argument("[name]", "Optional snapshot name")
+  // 23. snap (database time-machine for SQLite & PostgreSQL)
+  const snapCmd = program.command("snap").description(getSubcommandDescription("snap"));
+
+  snapCmd
+    .command("save")
+    .description("Save a point-in-time snapshot of this lane's isolated SQLite/PostgreSQL database")
+    .argument("[name]", "Optional snapshot name (alphanumeric, '.', '_', '-')")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--force", "Allow manual snapshot even if PostgreSQL database exceeds 500 MB")
     .option("--json", "Output machine-readable JSON envelope")
     .action(
-      (action: string | undefined, _name: string | undefined, cmdOpts: { json?: boolean }) => {
+      async (
+        name: string | undefined,
+        cmdOpts: { worktree?: string; config?: string; force?: boolean; json?: boolean },
+      ) => {
         const asJson = Boolean(cmdOpts.json);
-        const subLabel = action ? ` ${action}` : "";
-        const message = `wtlane snap${subLabel} (database snapshots & time-machine rollback for SQLite and PostgreSQL) is scheduled to land in v0.5.0 M3.`;
+        try {
+          const [{ saveLaneSnapshot }, { formatSnapMicroReceipt }, { isColorEnabled }] =
+            await Promise.all([
+              import("../core/snapshot.js"),
+              import("./receipts.js"),
+              import("./self-heal.js"),
+            ]);
+          const res = await saveLaneSnapshot({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            registry: registryOpts,
+            env: baseEnv,
+            homeDir: options.homeDir,
+            name,
+            kind: "manual",
+            trigger: "manual",
+            force: Boolean(cmdOpts.force),
+          });
+          emitWarnings(res.warnings);
+          const workspace = toWorkspaceInfo(res.worktree, res.slug);
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "snap save",
+              workspace,
+              {
+                snapshot: res.snapshot,
+                skipped: res.skipped,
+                pg_over_500mb_skip: res.pgOver500MbSkip,
+                pruned_snapshot_ids: res.prunedSnapshotIds,
+                duration_ms: res.durationMs,
+              },
+              res.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const color = isColorEnabled({
+              isTTY: options.isTTY ?? Boolean(process.stderr.isTTY),
+              env: baseEnv,
+            });
+            if (res.snapshot) {
+              writeStderr(
+                formatSnapMicroReceipt({
+                  name: res.snapshot.name,
+                  durationMs: res.durationMs,
+                  color,
+                }),
+              );
+              writeStdout(
+                `Saved snapshot "${res.snapshot.name}" (${res.snapshot.id}) for "${res.slug}" in ${res.durationMs}ms\n`,
+              );
+            } else {
+              writeStderr(
+                formatSnapMicroReceipt({
+                  skippedOver500Mb: true,
+                  dbName: res.skippedDbName,
+                  sizeMb: res.skippedSizeMb,
+                  limitMb: res.limitMb,
+                  color,
+                }),
+              );
+            }
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("snap save", asJson, error);
+        }
+      },
+    );
+
+  snapCmd
+    .command("restore")
+    .description("Restore this lane's isolated SQLite/PostgreSQL database from a snapshot")
+    .argument("[name]", 'Snapshot name, ID, or "latest"', "latest")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--no-safety-snap", "Skip taking an automatic safety snapshot before restoring")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (
+        name: string | undefined,
+        cmdOpts: { worktree?: string; config?: string; safetySnap?: boolean; json?: boolean },
+      ) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const { restoreLaneSnapshot } = await import("../core/snapshot.js");
+          const res = await restoreLaneSnapshot({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            registry: registryOpts,
+            env: baseEnv,
+            homeDir: options.homeDir,
+            target: name ?? "latest",
+            skipSafetySnapshot: cmdOpts.safetySnap === false,
+          });
+          emitWarnings(res.warnings);
+          const workspace = toWorkspaceInfo(res.worktree, res.slug);
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "snap restore",
+              workspace,
+              {
+                restored: res.restored,
+                safety_snapshot: res.safetySnapshot,
+                safety_skipped_over_500mb: res.safetySkippedOver500Mb,
+                duration_ms: res.durationMs,
+              },
+              res.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            const safetyNote = res.safetySnapshot
+              ? ` (safety snapshot "${res.safetySnapshot.name}" saved first)`
+              : "";
+            writeStdout(
+              `Restored "${res.slug}" to snapshot "${res.restored.name}" in ${res.durationMs}ms${safetyNote}\n`,
+            );
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("snap restore", asJson, error);
+        }
+      },
+    );
+
+  snapCmd
+    .command("list")
+    .alias("ls")
+    .description("List saved database snapshots for this lane")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(async (cmdOpts: { worktree?: string; config?: string; json?: boolean }) => {
+      const asJson = Boolean(cmdOpts.json);
+      try {
+        const { listLaneSnapshots } = await import("../core/snapshot.js");
+        const res = await listLaneSnapshots({
+          worktreePath: cmdOpts.worktree ?? baseCwd,
+          configPath: cmdOpts.config,
+          registry: registryOpts,
+          env: baseEnv,
+          homeDir: options.homeDir,
+        });
+        const workspace = toWorkspaceInfo(res.worktree, res.slug);
         if (asJson) {
-          const envelope = createErrorEnvelope("snap", null, {
-            code: "NOT_IMPLEMENTED",
-            message,
-            details: { target_milestone: "v0.5.0 M3" },
+          const envelope = createSuccessEnvelope("snap list", workspace, {
+            snapshots: res.snapshots,
           });
           writeStdout(formatJsonEnvelope(envelope));
+        } else if (res.snapshots.length === 0) {
+          writeStdout(`No snapshots saved for lane "${res.slug}".\n`);
         } else {
-          writeStderr(`${message}\n`);
+          writeStdout("NAME                      KIND    SIZE      CREATED_AT                ID\n");
+          for (const snap of res.snapshots) {
+            const sizeKb =
+              snap.size_bytes >= 1024 * 1024
+                ? `${(snap.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+                : `${Math.max(1, Math.round(snap.size_bytes / 1024))} KB`;
+            writeStdout(
+              `${snap.name.slice(0, 24).padEnd(25)} ${snap.kind.padEnd(7)} ${sizeKb.padEnd(9)} ${snap.created_at.padEnd(25)} ${snap.id}\n`,
+            );
+          }
         }
-        setExitCode(EXIT_NOT_IMPLEMENTED);
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("snap list", asJson, error);
+      }
+    });
+
+  snapCmd
+    .command("delete")
+    .alias("rm")
+    .description("Delete a saved database snapshot by name or ID")
+    .argument("<name>", "Snapshot name or ID to delete")
+    .option("--worktree <path>", "Target git worktree directory")
+    .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (name: string, cmdOpts: { worktree?: string; config?: string; json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const { deleteLaneSnapshot } = await import("../core/snapshot.js");
+          const res = await deleteLaneSnapshot({
+            worktreePath: cmdOpts.worktree ?? baseCwd,
+            configPath: cmdOpts.config,
+            registry: registryOpts,
+            env: baseEnv,
+            homeDir: options.homeDir,
+            target: name,
+          });
+          emitWarnings(res.warnings);
+          const workspace = toWorkspaceInfo(res.worktree, res.slug);
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "snap delete",
+              workspace,
+              {
+                deleted: res.deleted,
+                remaining_count: res.remaining.length,
+              },
+              res.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            writeStdout(
+              `Deleted snapshot "${res.deleted.name}" (${res.deleted.id}) from "${res.slug}"\n`,
+            );
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("snap delete", asJson, error);
+        }
       },
     );
 

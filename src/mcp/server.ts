@@ -49,6 +49,7 @@ import {
 } from "../core/process-manager.js";
 import { type RegistryOptions, readRegistry } from "../core/registry.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
+import { restoreLaneSnapshot, saveLaneSnapshot } from "../core/snapshot.js";
 import { detectWorktree } from "../core/worktree.js";
 import {
   createDefaultProxyManager,
@@ -72,9 +73,11 @@ import {
   sanitizeDiagnosticText,
 } from "../utils/redact.js";
 import {
+  assertValidSnapshotName,
   PROC_ID_PATTERN,
   resolveGlobalConfigPath,
   resolveStateDir,
+  SNAPSHOT_ID_PATTERN,
   XdgPathSecurityError,
 } from "../utils/xdg.js";
 
@@ -100,7 +103,7 @@ export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
 
 export interface McpToolAnnotations {
   readonly readOnlyHint: boolean;
-  readonly destructiveHint: false;
+  readonly destructiveHint: boolean;
   readonly idempotentHint: boolean;
 }
 
@@ -114,14 +117,14 @@ export type McpReadOnlyToolName =
   | "wtlane_traffic"
   | "wtlane_recent_errors";
 
-export type McpOpsToolName = "wtlane_ensure" | "wtlane_restart";
+export type McpOpsToolName =
+  | "wtlane_ensure"
+  | "wtlane_restart"
+  | "wtlane_snapshot"
+  | "wtlane_restore";
 
 export type McpToolName = McpReadOnlyToolName | McpOpsToolName;
 
-/**
- * Reserved extension point for M3 (`wtlane snap` / `wtlane_snapshot` / `wtlane_restore`).
- * Not registered in M1; will plug into the `--allow-ops` toolset in M3.
- */
 export const MCP_M3_RESERVED_OPS_TOOLS = ["wtlane_snapshot", "wtlane_restore"] as const;
 
 export interface McpToolDefinition {
@@ -150,6 +153,12 @@ const ENSURE_ANNOTATIONS: McpToolAnnotations = {
 const RESTART_ANNOTATIONS: McpToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
+  idempotentHint: false,
+};
+
+const RESTORE_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
   idempotentHint: false,
 };
 
@@ -378,6 +387,52 @@ export const MCP_RESTART_TOOL_DEFINITION: McpToolDefinition = {
   annotations: RESTART_ANNOTATIONS,
 } as const;
 
+export const MCP_SNAPSHOT_TOOL_DEFINITION: McpToolDefinition = {
+  name: "wtlane_snapshot",
+  description:
+    "Create a point-in-time snapshot of isolated SQLite/PostgreSQL state in a linked git worktree (requires --allow-ops; strictly forbids primary worktrees and arbitrary commands; enforces 500 MB PostgreSQL guard and ops.lock).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      cwd: CWD_PROPERTY_SCHEMA,
+      name: {
+        type: "string",
+        description:
+          "Optional snapshot name (alphanumeric, '.', '_', '-'; cannot be 'latest' or contain path traversal).",
+      },
+      force: {
+        type: "boolean",
+        description:
+          "Optional override to allow a manual snapshot even when a PostgreSQL database exceeds 500 MB.",
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: RESTART_ANNOTATIONS,
+} as const;
+
+export const MCP_RESTORE_TOOL_DEFINITION: McpToolDefinition = {
+  name: "wtlane_restore",
+  description:
+    "Restore isolated SQLite/PostgreSQL state in a linked git worktree to a registered snapshot (defaults to 'latest'; automatically saves a pre-restore safety snapshot first; requires --allow-ops; strictly forbids primary worktrees).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      cwd: CWD_PROPERTY_SCHEMA,
+      name: {
+        type: "string",
+        description: 'Optional snapshot name, ID, or "latest" (default: "latest").',
+      },
+      snapshot: {
+        type: "string",
+        description: 'Alias for "name": snapshot name, ID, or "latest".',
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: RESTORE_ANNOTATIONS,
+} as const;
+
 export interface McpToolSetOptions {
   readonly allowUp?: boolean;
   readonly allowOps?: boolean;
@@ -394,7 +449,11 @@ export function getMcpToolDefinitions(
     tools.push(MCP_ENSURE_TOOL_DEFINITION);
   }
   if (allowOps) {
-    tools.push(MCP_RESTART_TOOL_DEFINITION);
+    tools.push(
+      MCP_RESTART_TOOL_DEFINITION,
+      MCP_SNAPSHOT_TOOL_DEFINITION,
+      MCP_RESTORE_TOOL_DEFINITION,
+    );
   }
   return tools;
 }
@@ -504,6 +563,8 @@ const ALLOWED_LOGS_ARG_KEYS = new Set([
 const ALLOWED_TRAFFIC_ARG_KEYS = new Set(["cwd", "status_gte", "limit", "service"]);
 const ALLOWED_RECENT_ERRORS_ARG_KEYS = new Set(["cwd", "window_sec", "limit"]);
 const ALLOWED_RESTART_ARG_KEYS = new Set(["cwd", "proc_id"]);
+const ALLOWED_SNAPSHOT_ARG_KEYS = new Set(["cwd", "name", "force"]);
+const ALLOWED_RESTORE_ARG_KEYS = new Set(["cwd", "name", "snapshot"]);
 
 const DEFAULT_LOGS_TAIL = 80;
 const MAX_LOGS_TAIL = 500;
@@ -931,6 +992,16 @@ export class WtlaneMcpServer {
           return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
         }
         return this.executeRestartTool(id, args);
+      case "wtlane_snapshot":
+        if (!this.allowOps) {
+          return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
+        }
+        return this.executeSnapshotTool(id, args);
+      case "wtlane_restore":
+        if (!this.allowOps) {
+          return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
+        }
+        return this.executeRestoreTool(id, args);
       default:
         return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
     }
@@ -2305,6 +2376,345 @@ export class WtlaneMcpServer {
               },
             }),
           );
+        },
+        this.registryOptions,
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeSnapshotTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_SNAPSHOT_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_snapshot: unsupported argument(s): ${unknownKeys.join(", ")} (arbitrary commands/args are forbidden)`,
+      );
+    }
+
+    let snapshotName: string | undefined;
+    if (args.name !== undefined) {
+      if (typeof args.name !== "string" || args.name.trim().length === 0) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_snapshot: "name" must be a non-empty string',
+        );
+      }
+      try {
+        snapshotName = assertValidSnapshotName(args.name.trim());
+      } catch (err) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Invalid params for wtlane_snapshot: ${err instanceof Error ? err.message : "invalid snapshot name"}`,
+        );
+      }
+    }
+
+    if (args.force !== undefined && typeof args.force !== "boolean") {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_snapshot: "force" must be a boolean',
+      );
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_snapshot");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const targetCwd = cwdCheck.cwd;
+      const worktree = await detectWorktree(targetCwd);
+      const workspaceId = worktree.workspaceId;
+
+      if (worktree.isPrimary) {
+        await this.appendAuditFailClosed(workspaceId, {
+          action: "wtlane_snapshot",
+          outcome: "denied",
+          actor: "mcp",
+          reason: "PRIMARY_LANE_FORBIDDEN",
+          details: {
+            ...(snapshotName ? { name: snapshotName } : {}),
+            worktree_path: worktree.path,
+          },
+        });
+        return makeSuccessResponse(
+          id,
+          makeToolResult(
+            {
+              ok: false,
+              error: {
+                code: "PRIMARY_LANE_FORBIDDEN",
+                status: 403,
+                message:
+                  "Refusing to create database snapshots in the primary git worktree. Switch to an isolated linked worktree.",
+              },
+            },
+            true,
+          ),
+        );
+      }
+
+      return await withWorkspaceOpsLock(
+        workspaceId,
+        async () => {
+          // Pre-flight audit target verification BEFORE creating any snapshot so a
+          // compromised (e.g. symlinked) audit.jsonl fails closed cleanly.
+          await assertSafeWorkspaceAuditTarget(workspaceId, this.registryOptions);
+
+          try {
+            const res = await saveLaneSnapshot({
+              worktreePath: targetCwd,
+              registry: this.registryOptions,
+              env: this.env,
+              name: snapshotName,
+              kind: "manual",
+              trigger: "manual",
+              force: Boolean(args.force),
+            });
+
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_snapshot",
+              outcome: "allowed",
+              actor: "mcp",
+              details: {
+                snapshot_id: res.snapshot?.id ?? null,
+                snapshot_name: res.snapshot?.name ?? null,
+                skipped: res.skipped,
+                pg_over_500mb_skip: res.pgOver500MbSkip,
+                duration_ms: res.durationMs,
+              },
+            });
+
+            return makeSuccessResponse(
+              id,
+              makeToolResult({
+                ok: true,
+                workspace_id: workspaceId,
+                slug: res.slug,
+                snapshot: res.snapshot,
+                skipped: res.skipped,
+                pg_over_500mb_skip: res.pgOver500MbSkip,
+                duration_ms: res.durationMs,
+                warnings: res.warnings.map(sanitizeDiagnosticText),
+                next_tool_hints: ["wtlane_restore", "wtlane_status"],
+              }),
+            );
+          } catch (snapError) {
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_snapshot",
+              outcome: "error",
+              actor: "mcp",
+              reason: classifyCliError(snapError).code,
+              details: {
+                ...(snapshotName ? { name: snapshotName } : {}),
+                message: snapError instanceof Error ? snapError.message : String(snapError),
+              },
+            });
+            return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(snapError), true));
+          }
+        },
+        this.registryOptions,
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeRestoreTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_RESTORE_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_restore: unsupported argument(s): ${unknownKeys.join(", ")} (arbitrary commands/args are forbidden)`,
+      );
+    }
+
+    const validateRestoreSelector = (
+      rawVal: unknown,
+      fieldName: "name" | "snapshot",
+    ):
+      | { readonly ok: true; readonly value: string }
+      | { readonly ok: false; readonly error: JsonRpcResponse } => {
+      if (typeof rawVal !== "string" || rawVal.trim().length === 0) {
+        return {
+          ok: false,
+          error: makeErrorResponse(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            `Invalid params for wtlane_restore: "${fieldName}" must be a non-empty string`,
+          ),
+        };
+      }
+      const trimmed = rawVal.trim();
+      if (trimmed.toLowerCase() !== "latest") {
+        const validAsId = SNAPSHOT_ID_PATTERN.test(trimmed);
+        let validAsName = false;
+        try {
+          assertValidSnapshotName(trimmed);
+          validAsName = true;
+        } catch {
+          validAsName = false;
+        }
+        if (
+          trimmed.includes("..") ||
+          trimmed.includes("/") ||
+          trimmed.includes("\\") ||
+          hasAsciiControlChar(trimmed) ||
+          (!validAsId && !validAsName)
+        ) {
+          return {
+            ok: false,
+            error: makeErrorResponse(
+              id,
+              JSONRPC_INVALID_PARAMS,
+              `Invalid params for wtlane_restore: invalid snapshot selector "${trimmed}"`,
+            ),
+          };
+        }
+      }
+      return { ok: true, value: trimmed };
+    };
+
+    let validatedName: string | undefined;
+    if (args.name !== undefined) {
+      const check = validateRestoreSelector(args.name, "name");
+      if (!check.ok) {
+        return check.error;
+      }
+      validatedName = check.value;
+    }
+
+    let validatedSnapshot: string | undefined;
+    if (args.snapshot !== undefined) {
+      const check = validateRestoreSelector(args.snapshot, "snapshot");
+      if (!check.ok) {
+        return check.error;
+      }
+      validatedSnapshot = check.value;
+    }
+
+    if (
+      validatedName !== undefined &&
+      validatedSnapshot !== undefined &&
+      validatedName !== validatedSnapshot
+    ) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_restore: conflicting "name" and "snapshot" arguments',
+      );
+    }
+
+    const targetSelector = validatedName ?? validatedSnapshot ?? "latest";
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_restore");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const targetCwd = cwdCheck.cwd;
+      const worktree = await detectWorktree(targetCwd);
+      const workspaceId = worktree.workspaceId;
+
+      if (worktree.isPrimary) {
+        await this.appendAuditFailClosed(workspaceId, {
+          action: "wtlane_restore",
+          outcome: "denied",
+          actor: "mcp",
+          reason: "PRIMARY_LANE_FORBIDDEN",
+          details: {
+            target: targetSelector,
+            worktree_path: worktree.path,
+          },
+        });
+        return makeSuccessResponse(
+          id,
+          makeToolResult(
+            {
+              ok: false,
+              error: {
+                code: "PRIMARY_LANE_FORBIDDEN",
+                status: 403,
+                message:
+                  "Refusing to restore database snapshots in the primary git worktree. Switch to an isolated linked worktree.",
+              },
+            },
+            true,
+          ),
+        );
+      }
+
+      return await withWorkspaceOpsLock(
+        workspaceId,
+        async () => {
+          // Pre-flight audit target verification BEFORE mutating the lane database.
+          await assertSafeWorkspaceAuditTarget(workspaceId, this.registryOptions);
+
+          try {
+            const res = await restoreLaneSnapshot({
+              worktreePath: targetCwd,
+              registry: this.registryOptions,
+              env: this.env,
+              target: targetSelector,
+            });
+
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_restore",
+              outcome: "allowed",
+              actor: "mcp",
+              details: {
+                restored_id: res.restored.id,
+                restored_name: res.restored.name,
+                safety_snapshot_id: res.safetySnapshot?.id ?? null,
+                duration_ms: res.durationMs,
+              },
+            });
+
+            return makeSuccessResponse(
+              id,
+              makeToolResult({
+                ok: true,
+                workspace_id: workspaceId,
+                slug: res.slug,
+                restored: res.restored,
+                safety_snapshot: res.safetySnapshot,
+                safety_skipped_over_500mb: res.safetySkippedOver500Mb,
+                duration_ms: res.durationMs,
+                warnings: res.warnings.map(sanitizeDiagnosticText),
+                next_tool_hints: ["wtlane_recent_errors", "wtlane_status"],
+              }),
+            );
+          } catch (restoreError) {
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_restore",
+              outcome: "error",
+              actor: "mcp",
+              reason: classifyCliError(restoreError).code,
+              details: {
+                target: targetSelector,
+                message:
+                  restoreError instanceof Error ? restoreError.message : String(restoreError),
+              },
+            });
+            return makeSuccessResponse(
+              id,
+              makeToolResult(buildToolErrorPayload(restoreError), true),
+            );
+          }
         },
         this.registryOptions,
       );

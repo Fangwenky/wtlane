@@ -595,6 +595,91 @@ export async function measurePgidRssBytes(
   return null;
 }
 
+/**
+ * Batch-measures total RSS in bytes for multiple process groups (`pgids`) using a
+ * single `/proc` scan (Linux) or single `ps -ax -o pgid=,rss=` invocation (macOS),
+ * preventing N-process spawn storms during Control Tower snapshot polling.
+ */
+export async function measurePgidRssBytesBatch(
+  pgids: readonly number[],
+  ops: Pick<PidGuardOps, "platform" | "readFileFn" | "readdirFn" | "execFileFn"> = {},
+): Promise<ReadonlyMap<number, number>> {
+  const targets = new Set<number>();
+  for (const pgid of pgids) {
+    if (Number.isSafeInteger(pgid) && pgid > 1) {
+      targets.add(pgid);
+    }
+  }
+  const totals = new Map<number, number>();
+  if (targets.size === 0) {
+    return totals;
+  }
+
+  const platform = ops.platform ?? process.platform;
+
+  if (platform === "linux") {
+    const readdirFn = ops.readdirFn ?? defaultReaddir;
+    const readFileFn = ops.readFileFn ?? defaultReadFile;
+    let entries: readonly string[];
+    try {
+      entries = await readdirFn("/proc");
+    } catch {
+      return totals;
+    }
+
+    const numericPids = entries.filter((name) => /^\d+$/.test(name));
+    await Promise.all(
+      numericPids.map(async (pidStr) => {
+        try {
+          const statRaw = await readFileFn(`/proc/${pidStr}/stat`);
+          const parsed = parseLinuxProcStat(statRaw);
+          if (!parsed || parsed.isDead || !targets.has(parsed.pgrp)) {
+            return;
+          }
+          const statmRaw = await readFileFn(`/proc/${pidStr}/statm`);
+          const rss = parseLinuxStatmRssBytes(statmRaw);
+          if (rss !== null) {
+            totals.set(parsed.pgrp, (totals.get(parsed.pgrp) ?? 0) + rss);
+          }
+        } catch {
+          // Process may have exited or belong to another user; ignore cleanly.
+        }
+      }),
+    );
+    return totals;
+  }
+
+  if (platform === "darwin") {
+    const execFileFn = ops.execFileFn ?? defaultExecFile;
+    try {
+      const { stdout } = await execFileFn("ps", ["-ax", "-o", "pgid=,rss="], {
+        env: buildMacOsPsEnv(),
+        encoding: "utf8",
+        timeout: 3_000,
+      });
+      for (const line of stdout.split(/\r?\n/)) {
+        const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+        if (!match?.[1] || !match[2]) {
+          continue;
+        }
+        const pgid = Number.parseInt(match[1], 10);
+        if (!targets.has(pgid)) {
+          continue;
+        }
+        const kib = Number.parseInt(match[2], 10);
+        if (Number.isFinite(kib) && kib >= 0) {
+          totals.set(pgid, (totals.get(pgid) ?? 0) + kib * 1024);
+        }
+      }
+    } catch {
+      return totals;
+    }
+    return totals;
+  }
+
+  return totals;
+}
+
 let cachedSelfPgid: number | null | undefined;
 
 /**

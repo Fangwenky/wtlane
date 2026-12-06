@@ -19,6 +19,7 @@ import {
   type DriverRegistry,
   sanitizeComposeHostEnv,
 } from "../drivers/index.js";
+import type { PostgresClientFactory } from "../drivers/postgres.js";
 import {
   createDefaultProxyManager,
   isValidSubdomain,
@@ -44,6 +45,8 @@ import type {
   RouteRegistryEntry,
   WorkspaceRegistryEntry,
 } from "./registry-schema.js";
+import { cleanupOrphanPgSnapshotDbs, cleanupWorkspaceSnapshots } from "./snapshot.js";
+import { recordWtlaneStatEvent } from "./stats.js";
 import {
   canonicalizePath,
   detectWorktree,
@@ -85,6 +88,8 @@ export interface GcOptions {
   readonly scanDockerLabels?: boolean;
   /** Graceful SIGTERM-to-SIGKILL timeout when stopping orphaned managed processes. */
   readonly stopTimeoutMs?: number;
+  /** Optional PostgreSQL client factory override for orphan snapshot DB GC testing. */
+  readonly pgClientFactory?: PostgresClientFactory;
 }
 
 export interface GcDockerLabelOrphan {
@@ -708,6 +713,110 @@ async function tryLoadPrimaryConfigAndBaseVars(
   return { config, baseVars, artifactStorage };
 }
 
+async function sweepOrphanPgSnapshotsForGc(params: {
+  readonly currentWorktree: WorktreeInfo | null;
+  readonly scope: "repo" | "all";
+  readonly activeRegistry: Registry;
+  readonly extraEntries?: readonly {
+    readonly repo_common_dir: string;
+    readonly primaryWorktreePath?: string;
+  }[];
+  readonly hostEnv: NodeJS.ProcessEnv;
+  readonly configDir?: string;
+  readonly homeDir?: string;
+  readonly pathChecker: PathAccessChecker;
+  readonly pgClientFactory?: PostgresClientFactory;
+  readonly warnings: string[];
+}): Promise<void> {
+  const {
+    currentWorktree,
+    scope,
+    activeRegistry,
+    extraEntries = [],
+    hostEnv,
+    configDir,
+    homeDir,
+    pathChecker,
+    pgClientFactory,
+    warnings,
+  } = params;
+  const activeWorkspaceIds = Object.keys(activeRegistry.workspaces);
+  const scannedRepos = new Set<string>();
+
+  if (currentWorktree) {
+    scannedRepos.add(currentWorktree.gitCommonDir);
+    try {
+      const resolvedCfg = await resolveEffectiveConfig(currentWorktree, {
+        env: hostEnv,
+        configDir,
+        homeDir,
+      });
+      const baseVars = await loadBaseEnvFiles(
+        currentWorktree.primaryWorktreePath,
+        resolvedCfg.config.env.base_files,
+      ).catch(() => ({}));
+      const snapSweep = await cleanupOrphanPgSnapshotDbs({
+        activeWorkspaceIds,
+        config: resolvedCfg.config,
+        baseVars,
+        hostEnv,
+        pgClientFactory,
+      });
+      warnings.push(...snapSweep.warnings);
+    } catch {
+      // Ignore unresolvable config during best-effort PG snapshot GC.
+    }
+  }
+
+  // When running `gc --all` (especially outside a git directory where `currentWorktree === null`),
+  // scan all known repositories referenced by active or just-cleaned workspaces.
+  if (scope === "all") {
+    const repoCandidates: Array<{
+      readonly repoCommonDir: string;
+      readonly primaryWorktreePath?: string;
+    }> = [
+      ...Object.values(activeRegistry.workspaces).map((entry) => ({
+        repoCommonDir: entry.repo_common_dir,
+      })),
+      ...extraEntries.map((item) => ({
+        repoCommonDir: item.repo_common_dir,
+        primaryWorktreePath: item.primaryWorktreePath,
+      })),
+    ];
+
+    for (const candidate of repoCandidates) {
+      if (!candidate.repoCommonDir || scannedRepos.has(candidate.repoCommonDir)) {
+        continue;
+      }
+      scannedRepos.add(candidate.repoCommonDir);
+      try {
+        const primaryWorktreePath =
+          candidate.primaryWorktreePath ??
+          (await canonicalizePath(path.dirname(candidate.repoCommonDir)));
+        const loaded = await tryLoadPrimaryConfigAndBaseVars(
+          primaryWorktreePath,
+          candidate.repoCommonDir,
+          hostEnv,
+          pathChecker,
+        );
+        if (!loaded.config) {
+          continue;
+        }
+        const snapSweep = await cleanupOrphanPgSnapshotDbs({
+          activeWorkspaceIds,
+          config: loaded.config,
+          baseVars: loaded.baseVars,
+          hostEnv,
+          pgClientFactory,
+        });
+        warnings.push(...snapSweep.warnings);
+      } catch {
+        // Best-effort sweep across registered repositories.
+      }
+    }
+  }
+}
+
 async function cleanupOrphanRepoHiddenTemplates(params: {
   readonly currentWorktree: WorktreeInfo | null;
   readonly registry: Registry;
@@ -1011,7 +1120,8 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       : { dockerOrphans: [], cleanedDockerOrphans: [] };
 
     // P1-5: Even when registry has 0 orphans, clean up orphan hidden PG template
-    // cache DBs (`wtlane_tpl_<repoHash8>_*`) when zero non-primary lanes remain.
+    // cache DBs (`wtlane_tpl_<repoHash8>_*`) and orphan PG snapshot DBs (`wtlane_snap_*`)
+    // when zero non-primary lanes remain.
     await cleanupOrphanRepoHiddenTemplates({
       currentWorktree,
       registry: registrySnapshot,
@@ -1019,6 +1129,17 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
       hostEnv,
       configDir: options.configDir,
       homeDir: options.homeDir,
+      warnings,
+    });
+    await sweepOrphanPgSnapshotsForGc({
+      currentWorktree,
+      scope,
+      activeRegistry: registrySnapshot,
+      hostEnv,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      pathChecker,
+      pgClientFactory: options.pgClientFactory,
       warnings,
     });
 
@@ -1112,6 +1233,29 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
             error instanceof Error ? error.message : String(error),
           )}`,
         );
+      }
+    }
+
+    // Clean up any database snapshots (`wtlane_snap_*` PG DBs + local `snapshots/` files)
+    // owned by this orphaned workspace before tearing down state resources.
+    if (!isPrimary && WORKSPACE_ID_PATTERN.test(entry.workspace_id)) {
+      const snapCleanup = await cleanupWorkspaceSnapshots({
+        workspaceId: entry.workspace_id,
+        entry,
+        config,
+        baseVars,
+        hostEnv,
+        registryOptions,
+      }).catch((err) => ({
+        droppedPgDbs: [] as readonly string[],
+        warnings: [
+          `Failed to clean up snapshots for orphan "${entry.slug}": ${sanitizeDiagnosticText(
+            err instanceof Error ? err.message : String(err),
+          )}`,
+        ],
+      }));
+      if (snapCleanup.warnings.length > 0) {
+        warnings.push(...snapCleanup.warnings);
       }
     }
 
@@ -1333,7 +1477,7 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     : { dockerOrphans: [], cleanedDockerOrphans: [] };
 
   // P1-5: Clean up orphan hidden PostgreSQL template cache DBs (`wtlane_tpl_<repoHash8>_*`)
-  // when the current repository has zero remaining non-primary lanes after GC.
+  // and detached orphan PG snapshot DBs (`wtlane_snap_*`) after GC.
   await cleanupOrphanRepoHiddenTemplates({
     currentWorktree,
     registry: latestRegistryAfterGc,
@@ -1343,6 +1487,37 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
     homeDir: options.homeDir,
     warnings,
   });
+  await sweepOrphanPgSnapshotsForGc({
+    currentWorktree,
+    scope,
+    activeRegistry: latestRegistryAfterGc,
+    extraEntries: detectedOrphans.map((o) => ({
+      repo_common_dir: o.entry.repo_common_dir,
+      primaryWorktreePath: o.primaryWorktreePath,
+    })),
+    hostEnv,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    pathChecker,
+    pgClientFactory: options.pgClientFactory,
+    warnings,
+  });
+
+  // Record local privacy-free GC reclamation stats.
+  if (finalCleanedWorkspaces.length > 0) {
+    const reclaimedPorts = finalCleanedWorkspaces.reduce(
+      (sum, ws) => sum + Object.keys(ws.released_ports).length,
+      0,
+    );
+    await recordWtlaneStatEvent(
+      {
+        gc_runs: 1,
+        orphans_reclaimed: finalCleanedWorkspaces.length,
+        ports_reclaimed: reclaimedPorts,
+      },
+      registryOptions,
+    ).catch(() => {});
+  }
 
   // Notify running built-in proxy so dropped orphan routes disappear immediately.
   let proxyReloaded = false;

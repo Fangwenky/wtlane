@@ -81,7 +81,7 @@ import {
 } from "./bootstrap.js";
 import { withWorkspaceOpsLock } from "./ops-lock.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
-import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
+import { assertPrimaryFuse, PrimaryFuseError, sanitizeDiagnosticText } from "./primary-fuse.js";
 import { type StoppedProcessSummary, stopWorkspaceProcesses } from "./process-manager.js";
 import {
   type RegistryOptions,
@@ -95,6 +95,13 @@ import {
   type ResourceMetadata,
   type WorkspaceRegistryEntry,
 } from "./registry-schema.js";
+import {
+  cleanupWorkspaceSnapshots,
+  deleteLaneSnapshot,
+  resolveSnapshotSettings,
+  saveLaneSnapshot,
+} from "./snapshot.js";
+import { recordWtlaneStatEvent } from "./stats.js";
 import { evaluateRepoTrust, TRUST_APPROVAL_HINT } from "./trust.js";
 import {
   detectWorktree,
@@ -195,6 +202,8 @@ function buildWorktreeTemplateContext(
 
 export interface UpOptions extends CommonWorkflowOptions {
   readonly resetState?: boolean;
+  /** Skip automatic pre-reset safety snapshot when caller already captured one. */
+  readonly skipPreResetSnapshot?: boolean;
   readonly forceTerminate?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
   readonly noProxy?: boolean;
@@ -503,6 +512,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     let envExistedBefore = false;
     let deliveredNewEnvFile = false;
     let skipLifecycleCommands = false;
+    let createdPreMigrateSnapshotId: string | null = null;
+    let preMigrateEntryForRollback: WorkspaceRegistryEntry | undefined;
 
     let registryView: Registry = phase1RegistrySnapshot;
 
@@ -522,6 +533,31 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       // 0b. Clean up newly created env file if `deliverEnvFile` wrote one before failure.
       if (deliveredNewEnvFile && !envExistedBefore) {
         await cleanupEnvFile(worktree.path, config).catch(() => {});
+      }
+
+      // 0c. Clean up any pre_migrate snapshot created during this `up` if lifecycle commands failed
+      //     (prevents leaked PG `wtlane_snap_*` databases when first-time `runUp` rolls back).
+      if (createdPreMigrateSnapshotId) {
+        if (!originalEntry) {
+          await cleanupWorkspaceSnapshots({
+            workspaceId: worktree.workspaceId,
+            entry: preMigrateEntryForRollback,
+            config,
+            baseVars,
+            hostEnv,
+            registryOptions,
+          }).catch(() => {});
+        } else {
+          await deleteLaneSnapshot({
+            worktreePath: worktree.path,
+            target: createdPreMigrateSnapshotId,
+            configPath: options.configPath,
+            configDir: options.configDir,
+            homeDir: options.homeDir,
+            registry: registryOptions,
+            env: hostEnv,
+          }).catch(() => {});
+        }
       }
 
       // 1. Best-effort external teardown ONLY for truly brand-new resources not
@@ -714,6 +750,42 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
           );
         }
 
+        // Before tearing down and re-provisioning isolated DBs under `--reset-state`,
+        // save an automatic pre-reset safety snapshot (SQLite & <500 MB PG) so the
+        // user can undo accidental resets.
+        if (
+          options.resetState &&
+          !options.skipPreResetSnapshot &&
+          originalEntry &&
+          Object.values(preExistingResources).some(
+            (r) => (r.kind ?? r.driver) === "sqlite" || (r.kind ?? r.driver) === "postgres",
+          )
+        ) {
+          try {
+            const safetySnap = await saveLaneSnapshot({
+              worktreePath: worktree.path,
+              configPath: options.configPath,
+              configDir: options.configDir,
+              homeDir: options.homeDir,
+              registry: registryOptions,
+              env: hostEnv,
+              kind: "auto",
+              trigger: "pre_reset",
+              force: false,
+              entryOverride: originalEntry,
+            });
+            if (safetySnap.warnings.length > 0) {
+              driverWarnings.push(...safetySnap.warnings);
+            }
+          } catch (snapErr) {
+            driverWarnings.push(
+              `Pre-reset safety snapshot skipped: ${sanitizeDiagnosticText(
+                snapErr instanceof Error ? snapErr.message : String(snapErr),
+              )}`,
+            );
+          }
+        }
+
         const driverSettled = await Promise.allSettled(
           stateEntries.map(async ([stateName, stateConfig]) => {
             const driver = driverRegistry.get(stateConfig.driver, stateName);
@@ -871,16 +943,24 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       });
 
       // Step 5: Primary database & Compose safety fuse.
-      const fuse = await assertPrimaryFuse({
-        config,
-        isPrimary: worktree.isPrimary,
-        primaryWorktreePath: worktree.primaryWorktreePath,
-        worktreePath: worktree.path,
-        primaryEnv: baseVars,
-        candidateEnv: rendered.mergedVars,
-        allowPrimaryState: options.unsafeAllowPrimaryState,
-        configSource,
-      });
+      let fuse: Awaited<ReturnType<typeof assertPrimaryFuse>>;
+      try {
+        fuse = await assertPrimaryFuse({
+          config,
+          isPrimary: worktree.isPrimary,
+          primaryWorktreePath: worktree.primaryWorktreePath,
+          worktreePath: worktree.path,
+          primaryEnv: baseVars,
+          candidateEnv: rendered.mergedVars,
+          allowPrimaryState: options.unsafeAllowPrimaryState,
+          configSource,
+        });
+      } catch (fuseErr) {
+        if (fuseErr instanceof PrimaryFuseError) {
+          await recordWtlaneStatEvent({ fuse_blocks: 1 }, registryOptions).catch(() => {});
+        }
+        throw fuseErr;
+      }
 
       const routeTargets = buildProxyRouteTargets(rendered.routes);
       const priorAliases = new Set(
@@ -929,6 +1009,50 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       // Step 6a: Execute deferred driver lifecycle commands (`migrate_cmd` / `seed_cmd`) now that
       // `.env` / `.env.local` has been atomically delivered and Primary-State Fuse passed.
       if (!worktree.isPrimary && !skipLifecycleCommands && deferredLifecycleTargets.length > 0) {
+        const snapSettings = resolveSnapshotSettings(config);
+        const shouldAutoSnapBeforeMigrate =
+          snapSettings.autoSnapshotBeforeMigrate &&
+          deferredLifecycleTargets.some((t) => {
+            if (t.config.driver !== "sqlite" && t.config.driver !== "postgres") {
+              return false;
+            }
+            if (t.config.auto_snapshot_before_migrate === false) {
+              return false;
+            }
+            return Boolean(
+              t.config.migrate_cmd || (t.config.driver === "postgres" && t.config.seed_cmd),
+            );
+          });
+        if (shouldAutoSnapBeforeMigrate) {
+          try {
+            const autoSnap = await saveLaneSnapshot({
+              worktreePath: worktree.path,
+              configPath: options.configPath,
+              configDir: options.configDir,
+              homeDir: options.homeDir,
+              registry: registryOptions,
+              env: hostEnv,
+              kind: "auto",
+              trigger: "pre_migrate",
+              force: false,
+              entryOverride: nextEntry,
+            });
+            if (autoSnap.snapshot) {
+              createdPreMigrateSnapshotId = autoSnap.snapshot.id;
+              preMigrateEntryForRollback = nextEntry;
+            }
+            if (autoSnap.warnings.length > 0) {
+              driverWarnings.push(...autoSnap.warnings);
+            }
+          } catch (snapErr) {
+            driverWarnings.push(
+              `Auto-snapshot before migrate skipped: ${sanitizeDiagnosticText(
+                snapErr instanceof Error ? snapErr.message : String(snapErr),
+              )}`,
+            );
+          }
+        }
+
         for (const target of deferredLifecycleTargets) {
           const driver = driverRegistry.get(target.config.driver, target.name);
           if (typeof driver.runLifecycleCommands !== "function") {
@@ -1322,6 +1446,29 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
       } else if (keepState) {
         Object.assign(keptResources, snapshotEntry.resources);
       } else {
+        // Clean up any database snapshots (PG `wtlane_snap_*` DBs + local `snapshots/` files)
+        // before tearing down isolated state resources so zero orphan snapshot DBs remain.
+        if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+          const snapCleanup = await cleanupWorkspaceSnapshots({
+            workspaceId: worktree.workspaceId,
+            entry: snapshotEntry,
+            config: resolved?.config,
+            baseVars,
+            hostEnv,
+            registryOptions,
+          }).catch((err) => ({
+            droppedPgDbs: [] as readonly string[],
+            warnings: [
+              `Failed to clean up snapshots for "${snapshotEntry.slug}": ${sanitizeDiagnosticText(
+                err instanceof Error ? err.message : String(err),
+              )}`,
+            ],
+          }));
+          if (snapCleanup.warnings.length > 0) {
+            teardownWarnings.push(...snapCleanup.warnings);
+          }
+        }
+
         for (const [resName, resMeta] of Object.entries(snapshotEntry.resources)) {
           const kind = resMeta.kind ?? resMeta.driver;
           if (!kind) {
@@ -1982,6 +2129,7 @@ export interface PrepareExecOptions extends CommonWorkflowOptions {
 
 export interface PreparedExecContext {
   readonly worktree: WorktreeInfo;
+  readonly config?: WtlaneConfig;
   readonly slug: string;
   readonly ports: Record<string, number>;
   readonly env: Record<string, string>;
@@ -2114,6 +2262,7 @@ export async function prepareExecContext(
 
   return {
     worktree,
+    config,
     slug,
     ports,
     env: renderedEnv,
