@@ -19,6 +19,16 @@ export {
   mergeCursorWorktreesConfig,
 } from "./cursor-worktrees.js";
 export {
+  buildHookFastPathCommand,
+  type InstallHookFastPathShResult,
+  installHookFastPathSh,
+  isManagedWtlaneHookCommand,
+  removeHookFastPathSh,
+  renderHookFastPathShScript,
+  resolveBundledHookFastJsPath,
+  shellQuotePosix,
+} from "./hook-fastpath-sh.js";
+export {
   ANTIGRAVITY_HOOKS_MANUAL_SNIPPET,
   ANTIGRAVITY_PRE_TOOL_CMD,
   CLAUDE_HOOKS_MANUAL_SNIPPET,

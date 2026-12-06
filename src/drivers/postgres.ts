@@ -9,6 +9,11 @@ import {
   WTLANE_DB_PREFIX,
 } from "../config/constants.js";
 import type { PostgresStateConfig } from "../config/schema.js";
+import {
+  buildHiddenTemplateDbName,
+  cleanupRepoHiddenTemplateDbs,
+  ensureHiddenTemplateDb,
+} from "../core/pg-template-cache.js";
 import { safeDecodeURIComponent } from "../core/primary-fuse.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { DriverError, formatSanitizedError } from "./errors.js";
@@ -24,6 +29,7 @@ import type {
   DriverTeardownResult,
   PostgresResourceMeta,
   StateDriver,
+  StateTemplateValue,
 } from "./types.js";
 
 export const PG_MAX_IDENTIFIER_BYTES = 63;
@@ -886,6 +892,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
       ...ctx.hostEnv,
       ...ctx.baseVars,
       ...(ctx.portEnvVars ?? {}),
+      ...(ctx.mergedEnv ?? {}),
       [config.url_env]: isolatedUrl,
       PGHOST: meta.host,
       PGPORT: String(meta.port),
@@ -980,6 +987,25 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     return result;
   }
 
+  async runLifecycleCommands(
+    name: string,
+    config: PostgresStateConfig,
+    meta: PostgresResourceMeta,
+    templateVars: Readonly<Record<string, StateTemplateValue>>,
+    ctx: DriverContext,
+  ): Promise<readonly LifecycleCommandExecution[]> {
+    if (ctx.isPrimary || ctx.skipLifecycleCommands || (!config.migrate_cmd && !config.seed_cmd)) {
+      return [];
+    }
+    return this.runPostCreateCommands(
+      name,
+      config,
+      meta,
+      templateVars as Record<string, string>,
+      ctx,
+    );
+  }
+
   private async provisionTemplateDatabase(
     name: string,
     config: PostgresStateConfig,
@@ -1020,7 +1046,36 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         return false;
       }
 
-      const createSql = `CREATE DATABASE ${quotePgIdentifier(targetDb, "database")} WITH TEMPLATE ${quotePgIdentifier(templateDb, "template database")}`;
+      // Optional zero-connection hidden template cache (`wtlane_tpl_*`, ALLOW_CONNECTIONS=false)
+      // avoids hitting `55006 object_in_use` on the user's active primary database.
+      let effectiveTemplateDb = templateDb;
+      if (
+        config.hidden_template === true &&
+        !PROTECTED_PG_DATABASES.has(templateDb.toLowerCase())
+      ) {
+        const hiddenName = buildHiddenTemplateDbName({
+          repoCommonDir: ctx.repoCommonDir,
+          templateDb,
+          host: conn.host,
+          port: conn.port,
+        });
+        try {
+          const ensured = await ensureHiddenTemplateDb(client, {
+            sourceTemplateDb: templateDb,
+            hiddenTemplateDb: hiddenName,
+            rebuild: Boolean(ctx.resetState),
+            stateName: name,
+          });
+          effectiveTemplateDb = ensured.hiddenTemplateDb;
+        } catch (hiddenError) {
+          // If initial cache seed hits 55006, fall through to normal `on_template_busy` handling.
+          if (getPgErrorCode(hiddenError) !== PG_ERROR_OBJECT_IN_USE) {
+            throw hiddenError;
+          }
+        }
+      }
+
+      const createSql = `CREATE DATABASE ${quotePgIdentifier(targetDb, "database")} WITH TEMPLATE ${quotePgIdentifier(effectiveTemplateDb, "template database")}`;
 
       try {
         await client.query(createSql);
@@ -1036,14 +1091,14 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
           throw new DriverError(
             "PG_TEMPLATE_IN_USE",
             "postgres",
-            `PostgreSQL template database "${templateDb}" has active connections (error 55006) while provisioning state "${name}". ` +
+            `PostgreSQL template database "${effectiveTemplateDb}" has active connections (error 55006) while provisioning state "${name}". ` +
               "wtlane will not terminate template connections by default. " +
               'Use a dedicated template database (`template = "..."`), close active sessions on the template DB, ' +
               'set `on_template_busy = "schema-dump"` (safe DDL clone without killing sessions), ' +
               'set `on_template_busy = "terminate"` / `terminate_template_connections = true` in wtlane.toml, or re-run with `--force-terminate`.',
             {
               stateName: name,
-              details: { pg_code: PG_ERROR_OBJECT_IN_USE, template_db: templateDb },
+              details: { pg_code: PG_ERROR_OBJECT_IN_USE, template_db: effectiveTemplateDb },
             },
           );
         }
@@ -1053,6 +1108,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
             !targetDb.startsWith(WTLANE_DB_PREFIX) ||
             !MANAGED_PG_IDENT_PATTERN.test(targetDb) ||
             PROTECTED_PG_DATABASES.has(targetDb.toLowerCase()) ||
+            targetDb === effectiveTemplateDb ||
             targetDb === templateDb
           ) {
             throw new DriverError(
@@ -1113,7 +1169,7 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
             });
 
             warnings.push(
-              `PostgreSQL template database "${templateDb}" was busy (55006); cloned schema into "${targetDb}" via pg_dump --schema-only fallback.`,
+              `PostgreSQL template database "${effectiveTemplateDb}" was busy (55006); cloned schema into "${targetDb}" via pg_dump --schema-only fallback.`,
             );
             return true;
           } catch (dumpError) {
@@ -1131,11 +1187,12 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         }
 
         // Explicitly authorized (`on_template_busy = "terminate"` / `--force-terminate`)
-        // to terminate connections on the template database and retry.
+        // to terminate connections STRICTLY on `effectiveTemplateDb` (never on the user's
+        // primary DB when cloning from a hidden `wtlane_tpl_*` cache).
         for (let attempt = 0; attempt <= PG_DROP_RETRY_BACKOFF_MS.length; attempt += 1) {
           await client.query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
-            [templateDb],
+            [effectiveTemplateDb],
           );
           try {
             await client.query(createSql);
@@ -1402,7 +1459,27 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
     return this.provision(name, config, {
       ...ctx,
       existingMeta: meta,
+      resetState: true,
     });
+  }
+
+  /**
+   * Drops all hidden template cache databases (`wtlane_tpl_<repoHash8>_*`) for
+   * `ctx.repoCommonDir` (called during `wtlane gc` or when the last non-primary
+   * lane of a repository is torn down).
+   */
+  async cleanupRepoHiddenTemplates(
+    name: string,
+    config: PostgresStateConfig,
+    ctx: DriverContext,
+  ): Promise<string[]> {
+    const conn = resolvePostgresConnectionInfo(name, config, ctx.existingMeta, ctx);
+    const templateDb = resolveTemplateDatabase(config, conn.appUrl);
+    const maintenanceDb = resolveMaintenanceDatabase(config, conn.adminUrl, templateDb, "");
+    const maintenanceUrl = withDatabasePathname(conn.connectBaseUrl, maintenanceDb);
+    return this.withClient(maintenanceUrl, name, async (client) =>
+      cleanupRepoHiddenTemplateDbs(client, ctx.repoCommonDir, name),
+    );
   }
 
   async healthcheck(

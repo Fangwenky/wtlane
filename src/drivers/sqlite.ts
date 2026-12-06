@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { access, copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -30,13 +31,148 @@ import type {
   DriverTeardownResult,
   SqliteResourceMeta,
   StateDriver,
+  StateTemplateValue,
 } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
 export type SqliteBackupFn = (sourcePath: string, tempDestPath: string) => Promise<void>;
 
+/**
+ * Copies a SQLite file using mandatory OS Copy-on-Write (`COPYFILE_FICLONE_FORCE`).
+ * Never silently degrades to an unlocked physical copy: fails with ENOTSUP/EXDEV
+ * on non-CoW filesystems so callers cleanly fall back to transactional `VACUUM INTO`.
+ */
+export async function cloneSqliteFileFiclone(
+  sourcePath: string,
+  tempDestPath: string,
+): Promise<void> {
+  assertSafeSqlitePathChars(sourcePath, "source path");
+  assertSafeSqlitePathChars(tempDestPath, "backup destination path");
+  await copyFile(sourcePath, tempDestPath, fsConstants.COPYFILE_FICLONE_FORCE);
+}
+
+/**
+ * Removes SQLite sidecar files (`-wal`, `-shm`, `-journal`) for an isolated
+ * target or temp destination path. Never called on a primary/source database.
+ */
+async function removeSqliteSidecars(dbPath: string): Promise<void> {
+  await Promise.all([
+    rm(`${dbPath}-wal`, { force: true }).catch(() => {}),
+    rm(`${dbPath}-shm`, { force: true }).catch(() => {}),
+    rm(`${dbPath}-journal`, { force: true }).catch(() => {}),
+  ]);
+}
+
+/**
+ * Attempts a read-locked Tier 0 CoW clone (`COPYFILE_FICLONE_FORCE`):
+ * 1. Refuses immediately if a rollback `-journal` exists.
+ * 2. If a non-empty `-wal` exists, runs `PRAGMA wal_checkpoint(PASSIVE)` and
+ *    verifies `(busy === 0 && log === checkpointed)` AND that `-wal` is now empty.
+ * 3. Refuses if an active `-shm` sidecar exists.
+ * 4. Opens `sourcePath` read-only, acquires a real SQLite SHARED read lock via
+ *    `BEGIN DEFERRED` + `SELECT 1 FROM sqlite_master LIMIT 1`, re-verifies no
+ *    `-journal`, non-empty `-wal`, or `-shm` appeared, and executes `ficloneFn`
+ *    while holding the read lock.
+ * Returns `false` on any precondition failure or unsupported filesystem so the
+ * caller falls back safely to Tier 1 `VACUUM INTO`.
+ */
+async function tryLockedFicloneBackup(
+  sourcePath: string,
+  tempDestPath: string,
+  ficloneFn: SqliteBackupFn,
+): Promise<boolean> {
+  if (await pathExists(`${sourcePath}-journal`)) {
+    return false;
+  }
+
+  let sqliteModule: typeof import("node:sqlite");
+  try {
+    sqliteModule = await import("node:sqlite");
+  } catch {
+    return false;
+  }
+
+  // If a non-empty WAL exists, attempt a passive checkpoint and strictly verify
+  // the returned (busy, log, checkpointed) tuple.
+  if (await hasNonEmptyWalFile(sourcePath)) {
+    let checkpointOk = false;
+    try {
+      const ckptDb = new sqliteModule.DatabaseSync(sourcePath);
+      try {
+        ckptDb.exec("PRAGMA busy_timeout = 250;");
+        const row = ckptDb.prepare("PRAGMA wal_checkpoint(PASSIVE)").get() as
+          | { busy?: number; log?: number; checkpointed?: number }
+          | undefined;
+        checkpointOk =
+          row !== undefined &&
+          typeof row.busy === "number" &&
+          typeof row.log === "number" &&
+          typeof row.checkpointed === "number" &&
+          row.busy === 0 &&
+          row.log === row.checkpointed;
+      } finally {
+        ckptDb.close();
+      }
+    } catch {
+      return false;
+    }
+
+    if (!checkpointOk || (await hasNonEmptyWalFile(sourcePath))) {
+      return false;
+    }
+  }
+
+  // Refuse Tier 0 if an active `-shm` shared-memory WAL map or `-journal` exists.
+  if ((await pathExists(`${sourcePath}-shm`)) || (await pathExists(`${sourcePath}-journal`))) {
+    return false;
+  }
+
+  // Hold a SQLite SHARED read lock across the mandatory CoW clone.
+  let db: InstanceType<typeof sqliteModule.DatabaseSync> | undefined;
+  let inTxn = false;
+  try {
+    db = new sqliteModule.DatabaseSync(sourcePath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 250;");
+    db.exec("BEGIN DEFERRED;");
+    inTxn = true;
+    // Executing a read query inside BEGIN DEFERRED acquires the SHARED lock.
+    db.prepare("SELECT 1 FROM sqlite_master LIMIT 1").get();
+
+    // Re-verify sidecars under the read lock.
+    if (
+      (await pathExists(`${sourcePath}-journal`)) ||
+      (await hasNonEmptyWalFile(sourcePath)) ||
+      (await pathExists(`${sourcePath}-shm`))
+    ) {
+      return false;
+    }
+
+    await ficloneFn(sourcePath, tempDestPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (db) {
+      if (inTxn) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // Ignore rollback errors on read-only transaction close.
+        }
+      }
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
 export interface SqliteDriverOptions {
+  /** Override Tier 0 (`COPYFILE_FICLONE_FORCE`) for testing CoW vs fallback behavior. */
+  readonly ficloneBackup?: SqliteBackupFn | null;
   /** Override Tier 1 (`node:sqlite` VACUUM INTO) for testing fallback behavior. */
   readonly nodeSqliteBackup?: SqliteBackupFn | null;
   /** Override Tier 2 (`sqlite3` CLI `.backup`) for testing fallback behavior. */
@@ -416,11 +552,14 @@ function buildPrimarySqliteTemplateVars(
 
 export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResourceMeta> {
   readonly kind = "sqlite" as const;
+  private readonly ficloneBackup: SqliteBackupFn | null;
   private readonly nodeSqliteBackup: SqliteBackupFn | null;
   private readonly cliBackup: SqliteBackupFn | null;
   private readonly commandRunner?: LifecycleCommandRunner;
 
   constructor(options: SqliteDriverOptions = {}) {
+    this.ficloneBackup =
+      options.ficloneBackup === undefined ? cloneSqliteFileFiclone : options.ficloneBackup;
     this.nodeSqliteBackup =
       options.nodeSqliteBackup === undefined ? backupWithNodeSqlite : options.nodeSqliteBackup;
     this.cliBackup = options.cliBackup === undefined ? backupWithSqliteCli : options.cliBackup;
@@ -573,6 +712,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     try {
       if (strategy === "empty") {
         await writeFile(tempDestPath, "", { mode: 0o600 });
+        await removeSqliteSidecars(verifiedTargetPath);
         await rename(tempDestPath, verifiedTargetPath);
       } else {
         if (!sourcePath) {
@@ -608,14 +748,14 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
         }
 
         await this.performSafeBackup(sourcePath, tempDestPath, name, warnings);
+        // Clean any stale sidecars at the isolated target path before atomic rename
+        // so orphan `-wal`/`-shm`/`-journal` files cannot corrupt the fresh clone.
+        await removeSqliteSidecars(verifiedTargetPath);
         await rename(tempDestPath, verifiedTargetPath);
       }
     } catch (error) {
-      await Promise.all([
-        rm(tempDestPath, { force: true }),
-        rm(`${tempDestPath}-wal`, { force: true }),
-        rm(`${tempDestPath}-shm`, { force: true }),
-      ]);
+      await rm(tempDestPath, { force: true }).catch(() => {});
+      await removeSqliteSidecars(tempDestPath);
       if (error instanceof DriverError) {
         throw error;
       }
@@ -636,36 +776,10 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     let lifecycleCommands: LifecycleCommandExecution[] | undefined;
 
     if (config.migrate_cmd && !ctx.skipLifecycleCommands) {
-      const isolatedEnv: NodeJS.ProcessEnv = {
-        ...ctx.hostEnv,
-        ...ctx.baseVars,
-        ...(ctx.portEnvVars ?? {}),
-        WTLANE_SQLITE_PATH: verifiedTargetPath,
-        WTLANE_SQLITE_URL: templateVars.url,
-      };
-      if (config.url_env) {
-        isolatedEnv[config.url_env] = templateVars.url;
-      } else if (
-        typeof isolatedEnv.DATABASE_URL === "string" &&
-        /^(?:file:|sqlite3?:\/\/)|(?:\.(?:db|sqlite|sqlite3)(?:\?.*)?$)/i.test(
-          isolatedEnv.DATABASE_URL.trim(),
-        )
-      ) {
-        isolatedEnv.DATABASE_URL = templateVars.url;
-      }
-
       try {
-        const execRecord = await executeDriverLifecycleCommand({
-          driver: "sqlite",
-          stateName: name,
-          step: "migrate_cmd",
-          command: config.migrate_cmd,
-          cwd: ctx.worktreePath,
-          env: isolatedEnv,
-          errorCode: "SQLITE_LIFECYCLE_CMD_FAILED",
-          runner: this.commandRunner,
-        });
-        lifecycleCommands = [execRecord];
+        lifecycleCommands = [
+          ...(await this.runLifecycleCommands(name, config, meta, templateVars, effectiveCtx)),
+        ];
       } catch (error) {
         // Best-effort rollback of the freshly created isolated SQLite file (+WAL/SHM)
         // through teardown guardrails so failed migrations never leak orphans or
@@ -687,6 +801,49 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
     };
   }
 
+  async runLifecycleCommands(
+    name: string,
+    config: SqliteStateConfig,
+    meta: SqliteResourceMeta,
+    templateVars: Readonly<Record<string, StateTemplateValue>>,
+    ctx: DriverContext,
+  ): Promise<readonly LifecycleCommandExecution[]> {
+    if (ctx.isPrimary || ctx.skipLifecycleCommands || !config.migrate_cmd) {
+      return [];
+    }
+    const urlStr = typeof templateVars.url === "string" ? templateVars.url : `file:${meta.path}`;
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...ctx.hostEnv,
+      ...ctx.baseVars,
+      ...(ctx.portEnvVars ?? {}),
+      ...(ctx.mergedEnv ?? {}),
+      WTLANE_SQLITE_PATH: meta.path,
+      WTLANE_SQLITE_URL: urlStr,
+    };
+    if (config.url_env) {
+      isolatedEnv[config.url_env] = urlStr;
+    } else if (
+      typeof isolatedEnv.DATABASE_URL === "string" &&
+      /^(?:file:|sqlite3?:\/\/)|(?:\.(?:db|sqlite|sqlite3)(?:\?.*)?$)/i.test(
+        isolatedEnv.DATABASE_URL.trim(),
+      )
+    ) {
+      isolatedEnv.DATABASE_URL = urlStr;
+    }
+
+    const execRecord = await executeDriverLifecycleCommand({
+      driver: "sqlite",
+      stateName: name,
+      step: "migrate_cmd",
+      command: config.migrate_cmd,
+      cwd: ctx.worktreePath,
+      env: isolatedEnv,
+      errorCode: "SQLITE_LIFECYCLE_CMD_FAILED",
+      runner: this.commandRunner,
+    });
+    return [execRecord];
+  }
+
   private async performSafeBackup(
     sourcePath: string,
     tempDestPath: string,
@@ -695,6 +852,17 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
   ): Promise<void> {
     const errors: string[] = [];
 
+    // Tier 0: Read-locked mandatory CoW (`COPYFILE_FICLONE_FORCE`) when default
+    // online backup is active, no `-journal`/`-shm` exists, and WAL is clean.
+    if (this.ficloneBackup !== null && this.nodeSqliteBackup === backupWithNodeSqlite) {
+      const cloned = await tryLockedFicloneBackup(sourcePath, tempDestPath, this.ficloneBackup);
+      if (cloned) {
+        return;
+      }
+      await rm(tempDestPath, { force: true }).catch(() => {});
+      await removeSqliteSidecars(tempDestPath);
+    }
+
     // Tier 1: Node 22 built-in `node:sqlite` (`VACUUM INTO`)
     if (this.nodeSqliteBackup !== null) {
       try {
@@ -702,7 +870,8 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
         return;
       } catch (error) {
         errors.push(`node:sqlite VACUUM INTO failed: ${formatSanitizedError(error)}`);
-        await rm(tempDestPath, { force: true });
+        await rm(tempDestPath, { force: true }).catch(() => {});
+        await removeSqliteSidecars(tempDestPath);
       }
     }
 
@@ -713,17 +882,19 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
         return;
       } catch (error) {
         errors.push(`sqlite3 CLI .backup failed: ${formatSanitizedError(error)}`);
-        await rm(tempDestPath, { force: true });
+        await rm(tempDestPath, { force: true }).catch(() => {});
+        await removeSqliteSidecars(tempDestPath);
       }
     }
 
-    // Tier 3: Static copy fallback — ONLY allowed when there is NO non-empty `-wal` file.
-    if (await hasNonEmptyWalFile(sourcePath)) {
+    // Tier 3: Static copy fallback — ONLY allowed when there is NO non-empty `-wal`
+    // and NO active rollback `-journal` file.
+    if ((await hasNonEmptyWalFile(sourcePath)) || (await pathExists(`${sourcePath}-journal`))) {
       throw new DriverError(
         "SQLITE_WAL_UNSAFE_COPY",
         "sqlite",
         `Cannot safely copy SQLite database "${sourcePath}" for state "${stateName}": ` +
-          `a non-empty WAL file ("${sourcePath}-wal") exists and no online SQLite backup backend succeeded` +
+          `an active WAL/journal sidecar exists and no online SQLite backup backend succeeded` +
           (errors.length > 0 ? ` (${errors.join("; ")})` : "") +
           ". Refusing raw file copy to prevent database corruption.",
         { stateName },
@@ -732,7 +903,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
 
     await copyFile(sourcePath, tempDestPath);
     warnings.push(
-      `SQLite state "${stateName}" fell back to static file copy (no non-empty WAL file detected; online backup backends unavailable).`,
+      `SQLite state "${stateName}" fell back to static file copy (no active WAL/journal detected; online backup backends unavailable).`,
     );
   }
 
@@ -761,12 +932,9 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
-    // Remove the database file and its WAL/SHM sidecar files (ignoring ENOENT).
-    await Promise.all([
-      rm(safeTarget, { force: true }),
-      rm(`${safeTarget}-wal`, { force: true }),
-      rm(`${safeTarget}-shm`, { force: true }),
-    ]);
+    // Remove the database file and its WAL/SHM/journal sidecar files (ignoring ENOENT).
+    await rm(safeTarget, { force: true });
+    await removeSqliteSidecars(safeTarget);
     return undefined;
   }
 

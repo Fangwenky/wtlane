@@ -139,6 +139,8 @@ export const postgresStateSchema = z
     maintenance_db: z.string().trim().min(1).optional(),
     terminate_template_connections: z.boolean().optional(),
     on_template_busy: z.enum(PG_ON_TEMPLATE_BUSY_MODES).optional(),
+    /** Opt-in zero-connection hidden template DB cache (`wtlane_tpl_*`, ALLOW_CONNECTIONS=false). */
+    hidden_template: z.boolean().optional(),
     url_schema_style: z.enum(PG_URL_SCHEMA_STYLES).optional(),
     migrate_cmd: z.string().trim().min(1).optional(),
     seed_cmd: z.string().trim().min(1).optional(),

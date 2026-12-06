@@ -4,6 +4,7 @@ import { resolvePathInsideRootOrFuture } from "../config/env-renderer.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import type { StatePathOptions } from "../utils/xdg.js";
 import { createConfigBackup } from "./backup.js";
+import { buildHookFastPathCommand, isManagedWtlaneHookCommand } from "./hook-fastpath-sh.js";
 import { isPlainObject, type JsonRecord, readJsonObjectFile } from "./json-merge.js";
 
 export const CLAUDE_SESSION_START_CMD = "wtlane hook claude-session-start" as const;
@@ -131,6 +132,14 @@ export interface HooksConfigMutationResult {
   readonly manualSnippet?: string;
 }
 
+function resolveHookCommandForEvent(
+  event: string,
+  fallbackCommand: string,
+  wrapperPath?: string,
+): string {
+  return wrapperPath ? buildHookFastPathCommand(wrapperPath, event) : fallbackCommand;
+}
+
 function hasClaudeCommandEntry(entries: unknown[], command: string, matcher?: string): boolean {
   for (const item of entries) {
     if (!isPlainObject(item)) {
@@ -152,9 +161,34 @@ function hasClaudeCommandEntry(entries: unknown[], command: string, matcher?: st
   return false;
 }
 
+function hasManagedClaudeEventEntry(entries: unknown[], event: string, matcher?: string): boolean {
+  for (const item of entries) {
+    if (!isPlainObject(item)) {
+      continue;
+    }
+    if (matcher !== undefined && item.matcher !== matcher) {
+      continue;
+    }
+    const innerHooks = item.hooks;
+    if (!Array.isArray(innerHooks)) {
+      continue;
+    }
+    for (const h of innerHooks) {
+      if (
+        isPlainObject(h) &&
+        h.type === "command" &&
+        isManagedWtlaneHookCommand(h.command, event)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function removeClaudeCommandFromEventArray(
   entries: unknown[],
-  command: string,
+  matchFn: (command: unknown) => boolean,
 ): { next: unknown[]; removed: boolean } {
   let removed = false;
   const next: unknown[] = [];
@@ -166,7 +200,7 @@ function removeClaudeCommandFromEventArray(
     }
 
     const filteredInner = item.hooks.filter((h) => {
-      if (isPlainObject(h) && h.type === "command" && h.command === command) {
+      if (isPlainObject(h) && h.type === "command" && matchFn(h.command)) {
         removed = true;
         return false;
       }
@@ -185,6 +219,46 @@ function removeClaudeCommandFromEventArray(
   return { next, removed };
 }
 
+function upgradeManagedClaudeEventEntries(
+  entries: unknown[],
+  event: string,
+  targetCommand: string,
+  matcher?: string,
+): { next: unknown[]; replaced: boolean } {
+  let replaced = false;
+  const next: unknown[] = [];
+
+  for (const item of entries) {
+    if (
+      !isPlainObject(item) ||
+      !Array.isArray(item.hooks) ||
+      (matcher !== undefined && item.matcher !== matcher)
+    ) {
+      next.push(item);
+      continue;
+    }
+
+    let itemChanged = false;
+    const nextInner = item.hooks.map((h) => {
+      if (
+        isPlainObject(h) &&
+        h.type === "command" &&
+        isManagedWtlaneHookCommand(h.command, event) &&
+        h.command !== targetCommand
+      ) {
+        itemChanged = true;
+        replaced = true;
+        return { ...h, command: targetCommand };
+      }
+      return h;
+    });
+
+    next.push(itemChanged ? { ...item, hooks: nextInner } : item);
+  }
+
+  return { next, replaced };
+}
+
 export async function inspectClaudeHooksInstalled(settingsPath: string): Promise<boolean> {
   const existing = await readJsonObjectFile(settingsPath);
   if (existing.kind !== "ok") {
@@ -197,8 +271,8 @@ export async function inspectClaudeHooksInstalled(settingsPath: string): Promise
   const sessionStart = Array.isArray(hooksObj.SessionStart) ? hooksObj.SessionStart : [];
   const preToolUse = Array.isArray(hooksObj.PreToolUse) ? hooksObj.PreToolUse : [];
   return (
-    hasClaudeCommandEntry(sessionStart, CLAUDE_SESSION_START_CMD) ||
-    hasClaudeCommandEntry(preToolUse, CLAUDE_PRE_TOOL_CMD, "Bash")
+    hasManagedClaudeEventEntry(sessionStart, "claude-session-start") ||
+    hasManagedClaudeEventEntry(preToolUse, "claude-pre-tool", "Bash")
   );
 }
 
@@ -211,7 +285,19 @@ export async function installClaudeHooks(options: {
   readonly filePath: string;
   readonly dryRun: boolean;
   readonly stateOpts: StatePathOptions;
+  readonly wrapperPath?: string;
 }): Promise<HooksConfigMutationResult> {
+  const sessionCmd = resolveHookCommandForEvent(
+    "claude-session-start",
+    CLAUDE_SESSION_START_CMD,
+    options.wrapperPath,
+  );
+  const preToolCmd = resolveHookCommandForEvent(
+    "claude-pre-tool",
+    CLAUDE_PRE_TOOL_CMD,
+    options.wrapperPath,
+  );
+
   const existing = await readJsonObjectFile(options.filePath);
   if (existing.kind === "invalid") {
     return {
@@ -252,19 +338,23 @@ export async function installClaudeHooks(options: {
     };
   }
 
-  const sessionStart = rawSessionStart ? [...rawSessionStart] : [];
-  const preToolUse = rawPreToolUse ? [...rawPreToolUse] : [];
+  let sessionStart = rawSessionStart ? [...rawSessionStart] : [];
+  let preToolUse = rawPreToolUse ? [...rawPreToolUse] : [];
 
-  const hasSession = hasClaudeCommandEntry(sessionStart, CLAUDE_SESSION_START_CMD);
-  const hasPreTool = hasClaudeCommandEntry(preToolUse, CLAUDE_PRE_TOOL_CMD, "Bash");
+  const hasExactSession = hasClaudeCommandEntry(sessionStart, sessionCmd);
+  const hasExactPreTool = hasClaudeCommandEntry(preToolUse, preToolCmd, "Bash");
 
-  if (hasSession && hasPreTool) {
+  if (hasExactSession && hasExactPreTool) {
     return {
       status: "unchanged",
       events: ["SessionStart", "PreToolUse"],
       message: `Claude Code hooks already configured in ${options.filePath}`,
     };
   }
+
+  const hadAnyManaged =
+    hasManagedClaudeEventEntry(sessionStart, "claude-session-start") ||
+    hasManagedClaudeEventEntry(preToolUse, "claude-pre-tool", "Bash");
 
   if (options.dryRun) {
     return {
@@ -281,26 +371,43 @@ export async function installClaudeHooks(options: {
     backupPath = await createConfigBackup(options.filePath, options.stateOpts);
   }
 
-  if (!hasSession) {
-    sessionStart.push({
-      hooks: [
-        {
-          type: "command",
-          command: CLAUDE_SESSION_START_CMD,
-        },
-      ],
-    });
+  if (!hasExactSession) {
+    const upgraded = upgradeManagedClaudeEventEntries(
+      sessionStart,
+      "claude-session-start",
+      sessionCmd,
+    );
+    sessionStart = upgraded.next;
+    if (!upgraded.replaced) {
+      sessionStart.push({
+        hooks: [
+          {
+            type: "command",
+            command: sessionCmd,
+          },
+        ],
+      });
+    }
   }
-  if (!hasPreTool) {
-    preToolUse.push({
-      matcher: "Bash",
-      hooks: [
-        {
-          type: "command",
-          command: CLAUDE_PRE_TOOL_CMD,
-        },
-      ],
-    });
+  if (!hasExactPreTool) {
+    const upgraded = upgradeManagedClaudeEventEntries(
+      preToolUse,
+      "claude-pre-tool",
+      preToolCmd,
+      "Bash",
+    );
+    preToolUse = upgraded.next;
+    if (!upgraded.replaced) {
+      preToolUse.push({
+        matcher: "Bash",
+        hooks: [
+          {
+            type: "command",
+            command: preToolCmd,
+          },
+        ],
+      });
+    }
   }
 
   hooksObj.SessionStart = sessionStart;
@@ -312,7 +419,7 @@ export async function installClaudeHooks(options: {
   });
 
   return {
-    status: hasSession || hasPreTool ? "updated" : "installed",
+    status: hadAnyManaged ? "updated" : "installed",
     backupPath,
     events: ["SessionStart", "PreToolUse"],
     message: `Registered Claude Code SessionStart + PreToolUse(Bash) hooks in ${options.filePath}`,
@@ -354,7 +461,9 @@ export async function uninstallClaudeHooks(options: {
   const removedEvents: string[] = [];
 
   if (Array.isArray(hooksObj.SessionStart)) {
-    const res = removeClaudeCommandFromEventArray(hooksObj.SessionStart, CLAUDE_SESSION_START_CMD);
+    const res = removeClaudeCommandFromEventArray(hooksObj.SessionStart, (cmd) =>
+      isManagedWtlaneHookCommand(cmd, "claude-session-start"),
+    );
     if (res.removed) {
       changed = true;
       removedEvents.push("SessionStart");
@@ -367,7 +476,9 @@ export async function uninstallClaudeHooks(options: {
   }
 
   if (Array.isArray(hooksObj.PreToolUse)) {
-    const res = removeClaudeCommandFromEventArray(hooksObj.PreToolUse, CLAUDE_PRE_TOOL_CMD);
+    const res = removeClaudeCommandFromEventArray(hooksObj.PreToolUse, (cmd) =>
+      isManagedWtlaneHookCommand(cmd, "claude-pre-tool"),
+    );
     if (res.removed) {
       changed = true;
       removedEvents.push("PreToolUse");
@@ -413,6 +524,13 @@ function hasCursorCommandEntry(entries: unknown[], command: string): boolean {
   return entries.some((item) => isPlainObject(item) && item.command === command);
 }
 
+function hasManagedCursorEntry(entries: unknown[]): boolean {
+  return entries.some(
+    (item) =>
+      isPlainObject(item) && isManagedWtlaneHookCommand(item.command, "cursor-before-shell"),
+  );
+}
+
 export async function inspectCursorHooksInstalled(hooksPath: string): Promise<boolean> {
   const existing = await readJsonObjectFile(hooksPath);
   if (existing.kind !== "ok") {
@@ -425,14 +543,20 @@ export async function inspectCursorHooksInstalled(hooksPath: string): Promise<bo
   const beforeShell = Array.isArray(hooksObj.beforeShellExecution)
     ? hooksObj.beforeShellExecution
     : [];
-  return hasCursorCommandEntry(beforeShell, CURSOR_BEFORE_SHELL_CMD);
+  return hasManagedCursorEntry(beforeShell);
 }
 
 export async function installCursorHooks(options: {
   readonly filePath: string;
   readonly dryRun: boolean;
   readonly stateOpts: StatePathOptions;
+  readonly wrapperPath?: string;
 }): Promise<HooksConfigMutationResult> {
+  const targetCommand = resolveHookCommandForEvent(
+    "cursor-before-shell",
+    CURSOR_BEFORE_SHELL_CMD,
+    options.wrapperPath,
+  );
   const existing = await readJsonObjectFile(options.filePath);
   if (existing.kind === "invalid") {
     return {
@@ -469,13 +593,15 @@ export async function installCursorHooks(options: {
   }
 
   const beforeShell = rawBeforeShell ? [...rawBeforeShell] : [];
-  if (hasCursorCommandEntry(beforeShell, CURSOR_BEFORE_SHELL_CMD)) {
+  if (hasCursorCommandEntry(beforeShell, targetCommand)) {
     return {
       status: "unchanged",
       events: ["beforeShellExecution"],
       message: `Cursor hooks already configured in ${options.filePath}`,
     };
   }
+
+  const hadExistingManaged = hasManagedCursorEntry(beforeShell);
 
   if (options.dryRun) {
     return {
@@ -495,8 +621,19 @@ export async function installCursorHooks(options: {
   if (root.version === undefined) {
     root.version = 1;
   }
-  beforeShell.push({ command: CURSOR_BEFORE_SHELL_CMD });
-  hooksObj.beforeShellExecution = beforeShell;
+
+  let replaced = false;
+  const nextBeforeShell = beforeShell.map((item) => {
+    if (isPlainObject(item) && isManagedWtlaneHookCommand(item.command, "cursor-before-shell")) {
+      replaced = true;
+      return { ...item, command: targetCommand };
+    }
+    return item;
+  });
+  if (!replaced) {
+    nextBeforeShell.push({ command: targetCommand });
+  }
+  hooksObj.beforeShellExecution = nextBeforeShell;
   root.hooks = hooksObj;
 
   await writeFileAtomic(options.filePath, `${JSON.stringify(root, null, 2)}\n`, {
@@ -504,7 +641,7 @@ export async function installCursorHooks(options: {
   });
 
   return {
-    status: "installed",
+    status: hadExistingManaged ? "updated" : "installed",
     backupPath,
     events: ["beforeShellExecution"],
     message: `Registered Cursor beforeShellExecution hook in ${options.filePath}`,
@@ -542,7 +679,8 @@ export async function uninstallCursorHooks(options: {
   }
 
   const remaining = rawHooks.beforeShellExecution.filter(
-    (item) => !(isPlainObject(item) && item.command === CURSOR_BEFORE_SHELL_CMD),
+    (item) =>
+      !(isPlainObject(item) && isManagedWtlaneHookCommand(item.command, "cursor-before-shell")),
   );
 
   if (remaining.length === rawHooks.beforeShellExecution.length) {
@@ -585,6 +723,7 @@ export async function uninstallCursorHooks(options: {
 interface SingleEventHookSpec {
   readonly label: string;
   readonly eventName: string;
+  readonly hookEvent: string;
   readonly command: string;
   readonly matcher: string;
   readonly entryName?: string;
@@ -596,7 +735,7 @@ interface SingleEventHookSpec {
 async function inspectSingleEventHooksInstalled(
   filePath: string,
   eventName: string,
-  command: string,
+  hookEvent: string,
 ): Promise<boolean> {
   const existing = await readJsonObjectFile(filePath);
   if (existing.kind !== "ok") {
@@ -607,7 +746,7 @@ async function inspectSingleEventHooksInstalled(
     return false;
   }
   const eventArray = Array.isArray(hooksObj[eventName]) ? hooksObj[eventName] : [];
-  return hasClaudeCommandEntry(eventArray, command);
+  return hasManagedClaudeEventEntry(eventArray, hookEvent);
 }
 
 async function installSingleEventHooks(
@@ -616,8 +755,14 @@ async function installSingleEventHooks(
     readonly filePath: string;
     readonly dryRun: boolean;
     readonly stateOpts: StatePathOptions;
+    readonly wrapperPath?: string;
   },
 ): Promise<HooksConfigMutationResult> {
+  const targetCommand = resolveHookCommandForEvent(
+    spec.hookEvent,
+    spec.command,
+    options.wrapperPath,
+  );
   const existing = await readJsonObjectFile(options.filePath);
   if (existing.kind === "invalid") {
     return {
@@ -653,8 +798,8 @@ async function installSingleEventHooks(
     };
   }
 
-  const eventEntries = rawEventEntries ? [...rawEventEntries] : [];
-  if (hasClaudeCommandEntry(eventEntries, spec.command)) {
+  let eventEntries = rawEventEntries ? [...rawEventEntries] : [];
+  if (hasClaudeCommandEntry(eventEntries, targetCommand)) {
     return {
       status: "unchanged",
       events: [spec.eventName],
@@ -662,6 +807,7 @@ async function installSingleEventHooks(
     };
   }
 
+  const hadExistingManaged = hasManagedClaudeEventEntry(eventEntries, spec.hookEvent);
   const hintSuffix = spec.postInstallHint ? ` (${spec.postInstallHint})` : "";
 
   if (options.dryRun) {
@@ -679,16 +825,20 @@ async function installSingleEventHooks(
     backupPath = await createConfigBackup(options.filePath, options.stateOpts);
   }
 
-  const innerHook: JsonRecord = {
-    ...(spec.innerName ? { name: spec.innerName } : {}),
-    type: "command",
-    command: spec.command,
-  };
-  eventEntries.push({
-    ...(spec.entryName ? { name: spec.entryName } : {}),
-    matcher: spec.matcher,
-    hooks: [innerHook],
-  });
+  const upgraded = upgradeManagedClaudeEventEntries(eventEntries, spec.hookEvent, targetCommand);
+  eventEntries = upgraded.next;
+  if (!upgraded.replaced) {
+    const innerHook: JsonRecord = {
+      ...(spec.innerName ? { name: spec.innerName } : {}),
+      type: "command",
+      command: targetCommand,
+    };
+    eventEntries.push({
+      ...(spec.entryName ? { name: spec.entryName } : {}),
+      matcher: spec.matcher,
+      hooks: [innerHook],
+    });
+  }
 
   hooksObj[spec.eventName] = eventEntries;
   root.hooks = hooksObj;
@@ -698,7 +848,7 @@ async function installSingleEventHooks(
   });
 
   return {
-    status: "installed",
+    status: hadExistingManaged ? "updated" : "installed",
     backupPath,
     events: [spec.eventName],
     message: `Registered ${spec.label} ${spec.eventName} hook in ${options.filePath}${hintSuffix}`,
@@ -706,7 +856,7 @@ async function installSingleEventHooks(
 }
 
 async function uninstallSingleEventHooks(
-  spec: Pick<SingleEventHookSpec, "label" | "eventName" | "command">,
+  spec: Pick<SingleEventHookSpec, "label" | "eventName" | "hookEvent">,
   options: {
     readonly filePath: string;
     readonly dryRun: boolean;
@@ -738,9 +888,8 @@ async function uninstallSingleEventHooks(
     };
   }
 
-  const res = removeClaudeCommandFromEventArray(
-    rawHooks[spec.eventName] as unknown[],
-    spec.command,
+  const res = removeClaudeCommandFromEventArray(rawHooks[spec.eventName] as unknown[], (cmd) =>
+    isManagedWtlaneHookCommand(cmd, spec.hookEvent),
   );
   if (!res.removed) {
     return {
@@ -782,6 +931,7 @@ async function uninstallSingleEventHooks(
 const CODEX_HOOK_SPEC: SingleEventHookSpec = {
   label: "Codex CLI",
   eventName: "PreToolUse",
+  hookEvent: "codex-pre-tool",
   command: CODEX_PRE_TOOL_CMD,
   matcher: "Bash",
   manualSnippet: CODEX_HOOKS_MANUAL_SNIPPET,
@@ -791,6 +941,7 @@ const CODEX_HOOK_SPEC: SingleEventHookSpec = {
 const GEMINI_HOOK_SPEC: SingleEventHookSpec = {
   label: "Gemini CLI",
   eventName: "BeforeTool",
+  hookEvent: "gemini-before-tool",
   command: GEMINI_BEFORE_TOOL_CMD,
   matcher: "run_shell_command",
   innerName: "wtlane",
@@ -800,6 +951,7 @@ const GEMINI_HOOK_SPEC: SingleEventHookSpec = {
 const ANTIGRAVITY_HOOK_SPEC: SingleEventHookSpec = {
   label: "Antigravity",
   eventName: "PreToolUse",
+  hookEvent: "antigravity-pre-tool",
   command: ANTIGRAVITY_PRE_TOOL_CMD,
   matcher: "run_command|Bash",
   entryName: "wtlane",
@@ -807,13 +959,14 @@ const ANTIGRAVITY_HOOK_SPEC: SingleEventHookSpec = {
 };
 
 export async function inspectCodexHooksInstalled(hooksPath: string): Promise<boolean> {
-  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", CODEX_PRE_TOOL_CMD);
+  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", "codex-pre-tool");
 }
 
 export async function installCodexHooks(options: {
   readonly filePath: string;
   readonly dryRun: boolean;
   readonly stateOpts: StatePathOptions;
+  readonly wrapperPath?: string;
 }): Promise<HooksConfigMutationResult> {
   return installSingleEventHooks(CODEX_HOOK_SPEC, options);
 }
@@ -827,13 +980,14 @@ export async function uninstallCodexHooks(options: {
 }
 
 export async function inspectGeminiHooksInstalled(settingsPath: string): Promise<boolean> {
-  return inspectSingleEventHooksInstalled(settingsPath, "BeforeTool", GEMINI_BEFORE_TOOL_CMD);
+  return inspectSingleEventHooksInstalled(settingsPath, "BeforeTool", "gemini-before-tool");
 }
 
 export async function installGeminiHooks(options: {
   readonly filePath: string;
   readonly dryRun: boolean;
   readonly stateOpts: StatePathOptions;
+  readonly wrapperPath?: string;
 }): Promise<HooksConfigMutationResult> {
   return installSingleEventHooks(GEMINI_HOOK_SPEC, options);
 }
@@ -847,13 +1001,14 @@ export async function uninstallGeminiHooks(options: {
 }
 
 export async function inspectAntigravityHooksInstalled(hooksPath: string): Promise<boolean> {
-  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", ANTIGRAVITY_PRE_TOOL_CMD);
+  return inspectSingleEventHooksInstalled(hooksPath, "PreToolUse", "antigravity-pre-tool");
 }
 
 export async function installAntigravityHooks(options: {
   readonly filePath: string;
   readonly dryRun: boolean;
   readonly stateOpts: StatePathOptions;
+  readonly wrapperPath?: string;
 }): Promise<HooksConfigMutationResult> {
   return installSingleEventHooks(ANTIGRAVITY_HOOK_SPEC, options);
 }

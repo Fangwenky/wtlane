@@ -10,7 +10,7 @@ import {
   watch,
   writeSync,
 } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { createRedactingLineSplitter, redactText } from "../utils/redact.js";
 import { XdgPathSecurityError } from "../utils/xdg.js";
@@ -47,7 +47,7 @@ function assertNotSymlinkSync(filePath: string): void {
   }
 }
 
-async function assertNotSymlinkAsync(filePath: string): Promise<boolean> {
+async function assertNotSymlinkAndStatAsync(filePath: string): Promise<{ size: number } | null> {
   try {
     const st = await lstat(filePath);
     if (st.isSymbolicLink()) {
@@ -62,13 +62,80 @@ async function assertNotSymlinkAsync(filePath: string): Promise<boolean> {
         `Refusing to read log file "${filePath}": path exists and is not a regular file`,
       );
     }
-    return true;
+    return { size: st.size };
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
-      return false;
+      return null;
     }
     throw error;
   }
+}
+
+/**
+ * Reads at most `maxBytes` from the tail of `filePath` using `open` + offset read
+ * so reading recent lines from multi-megabyte log files stays O(window) instead of
+ * loading full files into memory.
+ */
+async function readTailWindowText(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ text: string; fileSize: number; truncatedStart: boolean }> {
+  const handle = await open(filePath, "r");
+  try {
+    const st = await handle.stat();
+    const fileSize = st.size;
+    if (fileSize === 0 || maxBytes <= 0) {
+      return { text: "", fileSize, truncatedStart: false };
+    }
+    const readLen = Math.min(fileSize, maxBytes);
+    const startOffset = fileSize - readLen;
+    const buf = Buffer.allocUnsafe(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const { bytesRead } = await handle.read(
+        buf,
+        totalRead,
+        readLen - totalRead,
+        startOffset + totalRead,
+      );
+      if (bytesRead <= 0) {
+        break;
+      }
+      totalRead += bytesRead;
+    }
+    let slice = buf.subarray(0, totalRead);
+    const truncatedStart = startOffset > 0;
+    if (truncatedStart) {
+      // Find the first newline directly in raw bytes to drop the leading partial line.
+      // When no newline exists (single line > window), skip leading UTF-8 continuation
+      // bytes (0b10xxxxxx) so decoding starts on a valid codepoint boundary without U+FFFD.
+      const firstNewlineByte = slice.indexOf(0x0a);
+      if (firstNewlineByte !== -1) {
+        slice = slice.subarray(firstNewlineByte + 1);
+      } else {
+        let utf8Start = 0;
+        while (utf8Start < slice.length && ((slice[utf8Start] ?? 0) & 0xc0) === 0x80) {
+          utf8Start += 1;
+        }
+        slice = slice.subarray(utf8Start);
+      }
+    }
+    const text = slice.toString("utf8");
+    return { text, fileSize, truncatedStart };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function splitLinesPreservingContent(text: string): string[] {
+  if (text.length === 0) {
+    return [];
+  }
+  const rawLines = text.split(/\r?\n/);
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  return rawLines;
 }
 
 export interface RotatingLogWriterOptions {
@@ -197,10 +264,13 @@ export async function readTailLines(logPath: string, tail = 200): Promise<ReadTa
   const rotatedPath = `${resolved}.1`;
   const limit = Math.max(0, Math.floor(tail));
 
-  const [rotatedExists, activeExists] = await Promise.all([
-    assertNotSymlinkAsync(rotatedPath),
-    assertNotSymlinkAsync(resolved),
+  const [rotatedStat, activeStat] = await Promise.all([
+    assertNotSymlinkAndStatAsync(rotatedPath),
+    assertNotSymlinkAndStatAsync(resolved),
   ]);
+
+  const rotatedExists = rotatedStat !== null;
+  const activeExists = activeStat !== null;
 
   if (!rotatedExists && !activeExists) {
     return {
@@ -211,21 +281,9 @@ export async function readTailLines(logPath: string, tail = 200): Promise<ReadTa
     };
   }
 
-  let combined = "";
-  let totalBytes = 0;
+  let totalBytes = (rotatedStat?.size ?? 0) + (activeStat?.size ?? 0);
 
-  if (rotatedExists) {
-    const buf = await readFile(rotatedPath);
-    totalBytes += buf.byteLength;
-    combined += buf.toString("utf8");
-  }
-  if (activeExists) {
-    const buf = await readFile(resolved);
-    totalBytes += buf.byteLength;
-    combined += buf.toString("utf8");
-  }
-
-  if (limit === 0 || combined.length === 0) {
+  if (limit === 0) {
     return {
       lines: [],
       totalBytes,
@@ -234,12 +292,47 @@ export async function readTailLines(logPath: string, tail = 200): Promise<ReadTa
     };
   }
 
-  const rawLines = redactText(combined).split(/\r?\n/);
-  // Drop single trailing empty string caused by terminal `\n`.
-  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
-    rawLines.pop();
+  // Bounded EOF byte window: read from the active file first and only touch
+  // `<logPath>.1` if the active file was NOT truncated at window start and did
+  // not already satisfy `limit` lines (prevents splicing older rotated lines across
+  // an unread time gap in the active file).
+  const maxWindowBytes = Math.min(DEFAULT_MAX_LOG_BYTES, Math.max(64 * 1024, limit * 1024));
+  let activeText = "";
+  let activeLineCount = 0;
+  let activeTruncatedStart = false;
+
+  if (activeExists) {
+    const activeWindow = await readTailWindowText(resolved, maxWindowBytes);
+    totalBytes = (rotatedStat?.size ?? 0) + activeWindow.fileSize;
+    activeText = activeWindow.text;
+    activeTruncatedStart = activeWindow.truncatedStart;
+    activeLineCount = splitLinesPreservingContent(activeText).length;
   }
 
+  let rotatedText = "";
+  if (!activeTruncatedStart && rotatedExists && activeLineCount < limit) {
+    const remainingLines = limit - activeLineCount;
+    const rotatedWindowBytes = Math.min(
+      DEFAULT_MAX_LOG_BYTES,
+      Math.max(64 * 1024, remainingLines * 1024),
+    );
+    const rotatedWindow = await readTailWindowText(rotatedPath, rotatedWindowBytes);
+    totalBytes =
+      rotatedWindow.fileSize + (activeExists ? totalBytes - (rotatedStat?.size ?? 0) : 0);
+    rotatedText = rotatedWindow.text;
+  }
+
+  const combined = rotatedText + activeText;
+  if (combined.length === 0) {
+    return {
+      lines: [],
+      totalBytes,
+      rotatedExists,
+      exists: true,
+    };
+  }
+
+  const rawLines = splitLinesPreservingContent(redactText(combined));
   const sliced = rawLines.slice(-limit);
   return {
     lines: sliced,

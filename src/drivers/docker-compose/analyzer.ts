@@ -74,12 +74,14 @@ export interface ComposeAnalysisResult {
   readonly resolvedOverrideFile: string;
   readonly containerNames: Readonly<Record<string, string>>;
   readonly serviceReplicas: Readonly<Record<string, number>>;
+  readonly serviceProfiles?: Readonly<Record<string, readonly string[]>>;
   readonly serviceNetworks: Readonly<Record<string, readonly string[]>>;
   readonly externalNetworks: readonly string[];
   readonly managedNamedVolumes: readonly string[];
   readonly servicePorts: Readonly<Record<string, readonly NormalizedComposePort[]>>;
   readonly hasExtendsOrInclude: boolean;
   readonly usedFlattenedConfig: boolean;
+  readonly flattenedConfigJson?: string;
 }
 
 export interface AnalyzeComposeFilesInput {
@@ -579,6 +581,7 @@ interface ParsedComposeModel {
   readonly serviceOrder: string[];
   readonly containerNames: Map<string, MergedContainerName>;
   readonly serviceReplicas: Map<string, number>;
+  readonly serviceProfiles: Map<string, readonly string[]>;
   readonly serviceNetworks: Map<string, string[]>;
   readonly servicePorts: Map<string, MergedPortEntry[]>;
   readonly volumes: Map<string, MergedVolumeState>;
@@ -592,6 +595,7 @@ function createEmptyComposeModel(): ParsedComposeModel {
     serviceOrder: [],
     containerNames: new Map(),
     serviceReplicas: new Map(),
+    serviceProfiles: new Map(),
     serviceNetworks: new Map(),
     servicePorts: new Map(),
     volumes: new Map(),
@@ -659,6 +663,13 @@ function ingestComposeRecord(params: {
       const replicas = extractServiceReplicas(rawServiceDef);
       if (replicas !== undefined) {
         model.serviceReplicas.set(serviceName, replicas);
+      }
+
+      if (Array.isArray(rawServiceDef.profiles)) {
+        const profiles = rawServiceDef.profiles
+          .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+          .map((p) => p.trim());
+        model.serviceProfiles.set(serviceName, profiles);
       }
 
       // Check `container_name`
@@ -974,6 +985,7 @@ export async function analyzeComposeFiles(
   // When `extends` or `include` is detected and a runner is available, prefer
   // `docker compose -f ... config --format json` for the authoritative flattened model.
   let usedFlattenedConfig = false;
+  let flattenedConfigJson: string | undefined;
   if (model.hasExtendsOrInclude && input.configRunner) {
     const configArgs: string[] = ["compose"];
     for (const absFile of resolvedComposeFiles) {
@@ -1010,6 +1022,7 @@ export async function analyzeComposeFiles(
         });
         model = flatModel;
         usedFlattenedConfig = true;
+        flattenedConfigJson = JSON.stringify(parsedFlat);
       }
     } catch {
       // Gracefully fall back to static YAML model if `docker compose config` fails.
@@ -1179,6 +1192,11 @@ export async function analyzeComposeFiles(
     serviceReplicasObj[svc] = rep;
   }
 
+  const serviceProfilesObj: Record<string, readonly string[]> = {};
+  for (const [svc, profs] of model.serviceProfiles.entries()) {
+    serviceProfilesObj[svc] = profs;
+  }
+
   const serviceNetworksObj: Record<string, readonly string[]> = {};
   for (const [svc, nets] of model.serviceNetworks.entries()) {
     serviceNetworksObj[svc] = nets;
@@ -1205,12 +1223,14 @@ export async function analyzeComposeFiles(
     resolvedOverrideFile,
     containerNames: containerNamesObj,
     serviceReplicas: serviceReplicasObj,
+    serviceProfiles: serviceProfilesObj,
     serviceNetworks: serviceNetworksObj,
     externalNetworks,
     managedNamedVolumes,
     servicePorts: servicePortsObj,
     hasExtendsOrInclude: model.hasExtendsOrInclude,
     usedFlattenedConfig,
+    ...(flattenedConfigJson !== undefined ? { flattenedConfigJson } : {}),
   };
 }
 

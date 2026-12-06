@@ -78,6 +78,7 @@ import {
   executeTrustedBootstrapHook,
   runBootstrap,
 } from "./bootstrap.js";
+import { withWorkspaceOpsLock } from "./ops-lock.js";
 import { allocatePortSlot, type PortAllocationResult } from "./ports.js";
 import { assertPrimaryFuse, sanitizeDiagnosticText } from "./primary-fuse.js";
 import { type StoppedProcessSummary, stopWorkspaceProcesses } from "./process-manager.js";
@@ -319,561 +320,785 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   const hostEnv: NodeJS.ProcessEnv = options.nonInteractive
     ? { ...rawHostEnv, WTLANE_NON_INTERACTIVE: "1" }
     : rawHostEnv;
-  const resolved = await resolveEffectiveConfig(worktree, {
-    configPath: options.configPath,
-    configDir: options.configDir,
-    homeDir: options.homeDir,
-    env: hostEnv,
-  });
-  const { config, configPath, configSource, artifactStorage, repoKey } = resolved;
-  const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
-  const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
-  const workspaceArtifactDir =
-    artifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
-      ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
-      : undefined;
-  const proxyCtx: ProxyContext = {
-    stateDir: registryOptions.stateDir,
-    env: hostEnv,
-    cwd: worktree.path,
-  };
 
-  const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
-  const stateEntries = Object.entries(config.state);
-  driverRegistry.validateAll(config.state);
-
-  // Phase 1 (short lock): allocate/reuse port slot and reserve exclusive Redis
-  // db_index leases in registry.json, then immediately release registry.lock
-  // before any external DB/SQLite/Redis/Proxy I/O begins.
-  let originalEntry: WorkspaceRegistryEntry | undefined;
-  let slug = "";
-  let allocation: PortAllocationResult | undefined;
-  const reservedRedisMeta: Record<string, RedisResourceMeta> = {};
-  let phase1RegistrySnapshot: Registry | undefined;
-
-  await updateRegistry(async (current) => {
-    const existing = current.workspaces[worktree.workspaceId];
-    originalEntry = existing ? cloneWorkspaceEntry(existing) : undefined;
-
-    slug =
-      existing && !isSlugOccupiedByOther(existing.slug, worktree.workspaceId, current)
-        ? existing.slug
-        : resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, current);
-
-    allocation = await allocatePortSlot({
-      workspaceId: worktree.workspaceId,
-      portsConfig: config.ports,
-      registry: current,
+  let shouldRemoveArtifactDirAfterUnlock = false;
+  const execute = async (): Promise<UpResult> => {
+    const resolved = await resolveEffectiveConfig(worktree, {
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      env: hostEnv,
     });
-
-    const reservedResources: Record<string, ResourceMetadata> = {
-      ...(existing?.resources ?? {}),
-    };
-    let reservationView = withWorkspaceResourcesInView(
-      current,
-      worktree,
-      slug,
-      allocation.slot,
-      allocation.ports,
-      reservedResources,
-    );
-
-    if (!worktree.isPrimary) {
-      for (const [stateName, stateConfig] of stateEntries) {
-        if (stateConfig.driver !== "redis") {
-          continue;
-        }
-        const existingMeta = existing?.resources[stateName];
-        const existingKind = existingMeta?.kind ?? existingMeta?.driver;
-        const matchedExisting = existingKind === "redis" ? existingMeta : undefined;
-        const endpoint = resolveRedisTargetEndpoint(stateName, stateConfig, matchedExisting, {
-          baseVars,
-          hostEnv,
-        });
-        const lease = allocateRedisDbIndex({
-          stateName,
-          workspaceId: worktree.workspaceId,
-          host: endpoint.host,
-          port: endpoint.port,
-          range: endpoint.range,
-          registry: reservationView,
-          existingMeta: matchedExisting,
-        });
-
-        const meta: RedisResourceMeta = {
-          kind: "redis",
-          strategy: "db_index",
-          host: endpoint.host,
-          port: endpoint.port,
-          db: lease.db,
-        };
-        reservedRedisMeta[stateName] = meta;
-        reservedResources[stateName] = meta;
-        reservationView = withWorkspaceResourcesInView(
-          reservationView,
-          worktree,
-          slug,
-          allocation.slot,
-          allocation.ports,
-          reservedResources,
-        );
-      }
-    }
-
-    const now = new Date().toISOString();
-    const reservedEntry: WorkspaceRegistryEntry = {
-      workspace_id: worktree.workspaceId,
-      repo_common_dir: worktree.gitCommonDir,
-      worktree_path: worktree.path,
-      slug,
-      state: "active",
-      slot: allocation.slot,
-      ports: allocation.ports,
-      resources: reservedResources,
-      routes: existing?.routes ?? {},
-      ...(existing?.bootstrapped_at ? { bootstrapped_at: existing.bootstrapped_at } : {}),
-      config_source: configSource,
-      artifact_storage: artifactStorage,
-      updated_at: now,
+    const { config, configPath, configSource, artifactStorage, repoKey } = resolved;
+    const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+    const proxyManager = options.proxyManager ?? createDefaultProxyManager();
+    const workspaceArtifactDir =
+      artifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+        ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+        : undefined;
+    const proxyCtx: ProxyContext = {
+      stateDir: registryOptions.stateDir,
+      env: hostEnv,
+      cwd: worktree.path,
     };
 
-    const nextRegistry: Registry = {
-      ...current,
-      workspaces: {
-        ...current.workspaces,
-        [worktree.workspaceId]: reservedEntry,
-      },
-      updated_at: now,
-    };
-    phase1RegistrySnapshot = nextRegistry;
-    return nextRegistry;
-  }, registryOptions);
+    const baseVars = await loadBaseEnvFiles(worktree.primaryWorktreePath, config.env.base_files);
+    const stateEntries = Object.entries(config.state);
+    driverRegistry.validateAll(config.state);
 
-  if (!allocation || !phase1RegistrySnapshot) {
-    throw new CliError("INTERNAL_ERROR", "wtlane up failed to reserve workspace slot");
-  }
-  const reservedAllocation = allocation;
+    // Phase 1 (short lock): allocate/reuse port slot and reserve exclusive Redis
+    // db_index leases in registry.json, then immediately release registry.lock
+    // before any external DB/SQLite/Redis/Proxy I/O begins.
+    let originalEntry: WorkspaceRegistryEntry | undefined;
+    let slug = "";
+    let allocation: PortAllocationResult | undefined;
+    const reservedRedisMeta: Record<string, RedisResourceMeta> = {};
+    let phase1RegistrySnapshot: Registry | undefined;
+    let phase1ReservationTimestamp = "";
 
-  // Unlocked external I/O phase: provision/reset state drivers, render env,
-  // check primary-db fuse, and write env output without holding registry.lock.
-  const preExistingResources = originalEntry?.resources ?? {};
-  const preExistingResourceKeys = new Set(Object.keys(preExistingResources));
-  const configuredStateKeys = new Set(stateEntries.map(([name]) => name));
+    await updateRegistry(async (current) => {
+      const existing = current.workspaces[worktree.workspaceId];
+      originalEntry = existing ? cloneWorkspaceEntry(existing) : undefined;
 
-  const provisionedResources: Record<string, ResourceMetadata> = {};
-  const stateTemplateVars: Record<string, Record<string, StateTemplateValue>> = {};
-  const driverWarnings: string[] = [];
-  const executedLifecycleCommands: LifecycleCommandExecution[] = [];
+      slug =
+        existing && !isSlugOccupiedByOther(existing.slug, worktree.workspaceId, current)
+          ? existing.slug
+          : resolveUniqueSlug(worktree.baseSlug, worktree.workspaceId, current);
 
-  // Preserve any previously registered resources whose config blocks were
-  // removed from wtlane.toml so they are never silently orphaned.
-  for (const [staleName, staleMeta] of Object.entries(preExistingResources)) {
-    if (!configuredStateKeys.has(staleName)) {
-      provisionedResources[staleName] = staleMeta;
-      const staleKind = staleMeta.kind ?? staleMeta.driver ?? "unknown";
-      driverWarnings.push(
-        `State resource "${staleName}" (${staleKind}) is still registered from a previous configuration but removed from wtlane.toml; preserving its metadata in registry.json. Run "wtlane down" to destroy it or restore [state.${staleName}] in wtlane.toml.`,
-      );
-    }
-  }
-
-  const newlyCreated: Array<{
-    readonly name: string;
-    readonly config: StateDriverConfig;
-    readonly meta: ResourceMetadata;
-  }> = [];
-  const newlyRegisteredAliases: string[] = [];
-
-  let registryView: Registry = phase1RegistrySnapshot;
-
-  const rollbackAfterFailure = async (): Promise<void> => {
-    // 0. Best-effort unregister ONLY aliases newly registered during this `up`.
-    if (newlyRegisteredAliases.length > 0) {
-      try {
-        await proxyManager.portless.unregisterRoutes(
-          { workspaceId: worktree.workspaceId, aliases: newlyRegisteredAliases },
-          proxyCtx,
-        );
-      } catch {
-        // Best-effort rollback so the original failure is preserved.
-      }
-    }
-
-    // 1. Best-effort external teardown ONLY for truly brand-new resources not
-    //    previously registered in `originalEntry.resources`.
-    for (const item of [...newlyCreated].reverse()) {
-      try {
-        const driver = driverRegistry.get(item.config.driver, item.name);
-        const rollbackCtx: DriverContext = {
-          projectName: config.project.name,
-          workspaceId: worktree.workspaceId,
-          slug,
-          slot: reservedAllocation.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: worktree.isPrimary,
-          ports: reservedAllocation.ports,
-          portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
-          baseVars,
-          hostEnv,
-          registry: registryView,
-          existingMeta: item.meta,
-          forceTerminate: Boolean(options.forceTerminate),
-          artifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-        };
-        await driver.teardown(item.name, item.config, item.meta, rollbackCtx);
-      } catch {
-        // Best-effort rollback so the original failure is preserved.
-      }
-    }
-
-    // 1b. If this was a brand-new workspace using state-dir artifacts, clean up its artifact dir.
-    if (!originalEntry && workspaceArtifactDir && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
-      await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions).catch(() => {});
-    }
-
-    // 2. Short-lock registry rollback: undo Phase 1 reservation without
-    //    clobbering concurrent updates to other workspaces.
-    try {
-      await updateRegistry((current) => {
-        const nextWorkspaces = { ...current.workspaces };
-        if (originalEntry) {
-          nextWorkspaces[worktree.workspaceId] = originalEntry;
-        } else {
-          delete nextWorkspaces[worktree.workspaceId];
-        }
-        return {
-          ...current,
-          workspaces: nextWorkspaces,
-          updated_at: new Date().toISOString(),
-        };
-      }, registryOptions);
-    } catch {
-      // Best-effort registry rollback; preserve original failure.
-    }
-
-    // 3. Best-effort reload of built-in proxy if running so route table stays in sync.
-    await reloadBuiltinProxyIfRunning(proxyCtx).catch(() => {});
-  };
-
-  try {
-    // Step 2: Select ProxyBackend and ensure proxy is started on demand (before state drivers).
-    const hasConfiguredRoutes = Object.keys(config.routes).length > 0;
-    const effectiveProxyOff = Boolean(options.noProxy) || config.proxy.mode === "off";
-    let proxyResolution: PreparedProxyResolution;
-    if (effectiveProxyOff || !hasConfiguredRoutes) {
-      proxyResolution = {
-        mode: options.noProxy ? "off" : config.proxy.mode,
-        backend: proxyManager.off,
-        kind: "off",
-        running: false,
-        protocol: "http",
-        port: config.proxy.port,
-      };
-    } else {
-      proxyResolution = await proxyManager.prepare(config.proxy, proxyCtx, {
-        noProxy: Boolean(options.noProxy),
+      allocation = await allocatePortSlot({
+        workspaceId: worktree.workspaceId,
+        portsConfig: config.ports,
+        registry: current,
       });
-    }
 
-    // Step 3: Unlocked State Drivers provisioning.
-    // Primary worktree keeps its original databases, SQLite files, Redis DB 0,
-    // and primary Compose stack untouched — skip isolation provisioning/cloning.
-    if (worktree.isPrimary) {
-      if (options.resetState && stateEntries.length > 0) {
-        driverWarnings.push(
-          "Skipped --reset-state on primary worktree: primary databases, SQLite files, Redis DB 0, and primary Docker Compose state are preserved untouched.",
-        );
-      }
-      for (const [stateName, stateConfig] of stateEntries) {
-        const driver = driverRegistry.get(stateConfig.driver, stateName);
-        const driverCtx: DriverContext = {
-          projectName: config.project.name,
-          workspaceId: worktree.workspaceId,
-          slug,
-          slot: allocation.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: true,
-          ports: allocation.ports,
-          portsPool: config.ports.pool,
-          slotSize: config.ports.slot_size,
-          portEnvVars: buildPortEnvVars(config, allocation.ports),
-          baseVars,
-          hostEnv,
-          registry: registryView,
-          artifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-        };
-        try {
-          stateTemplateVars[stateName] = await driver.resolveTemplateVars(
-            stateName,
-            stateConfig,
-            undefined,
-            driverCtx,
-          );
-        } catch (error) {
-          if (error instanceof DriverError && error.code === "PG_URL_MISSING") {
+      const reservedResources: Record<string, ResourceMetadata> = {
+        ...(existing?.resources ?? {}),
+      };
+      let reservationView = withWorkspaceResourcesInView(
+        current,
+        worktree,
+        slug,
+        allocation.slot,
+        allocation.ports,
+        reservedResources,
+      );
+
+      if (!worktree.isPrimary) {
+        for (const [stateName, stateConfig] of stateEntries) {
+          if (stateConfig.driver !== "redis") {
             continue;
           }
-          throw error;
+          const existingMeta = existing?.resources[stateName];
+          const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+          const matchedExisting = existingKind === "redis" ? existingMeta : undefined;
+          const endpoint = resolveRedisTargetEndpoint(stateName, stateConfig, matchedExisting, {
+            baseVars,
+            hostEnv,
+          });
+          const lease = allocateRedisDbIndex({
+            stateName,
+            workspaceId: worktree.workspaceId,
+            host: endpoint.host,
+            port: endpoint.port,
+            range: endpoint.range,
+            registry: reservationView,
+            existingMeta: matchedExisting,
+          });
+
+          const meta: RedisResourceMeta = {
+            kind: "redis",
+            strategy: "db_index",
+            host: endpoint.host,
+            port: endpoint.port,
+            db: lease.db,
+          };
+          reservedRedisMeta[stateName] = meta;
+          reservedResources[stateName] = meta;
+          reservationView = withWorkspaceResourcesInView(
+            reservationView,
+            worktree,
+            slug,
+            allocation.slot,
+            allocation.ports,
+            reservedResources,
+          );
         }
       }
-    } else {
-      // Evaluate repository trust gate before running repository-declared migrate_cmd / seed_cmd.
-      const repoTrust = await evaluateRepoTrust({
-        config,
-        configSource,
-        configPath,
-        repoKey,
-        worktree,
-        stateOptions: registryOptions,
-        configPathOptions: {
-          env: hostEnv,
-          homeDir: options.homeDir,
-          configDir: options.configDir,
+
+      const now = new Date().toISOString();
+      phase1ReservationTimestamp = now;
+      const reservedEntry: WorkspaceRegistryEntry = {
+        workspace_id: worktree.workspaceId,
+        repo_common_dir: worktree.gitCommonDir,
+        worktree_path: worktree.path,
+        slug,
+        state: "active",
+        slot: allocation.slot,
+        ports: allocation.ports,
+        resources: reservedResources,
+        routes: existing?.routes ?? {},
+        ...(existing?.bootstrapped_at ? { bootstrapped_at: existing.bootstrapped_at } : {}),
+        config_source: configSource,
+        artifact_storage: artifactStorage,
+        updated_at: now,
+      };
+
+      const nextRegistry: Registry = {
+        ...current,
+        workspaces: {
+          ...current.workspaces,
+          [worktree.workspaceId]: reservedEntry,
         },
-      });
-      const hasStateLifecycleCmds =
-        Object.keys(repoTrust.scripts.migrate_cmds).length > 0 ||
-        Object.keys(repoTrust.scripts.seed_cmds).length > 0;
-      const skipLifecycleCommands = !repoTrust.allowed && hasStateLifecycleCmds;
-      if (skipLifecycleCommands) {
+        updated_at: now,
+      };
+      phase1RegistrySnapshot = nextRegistry;
+      return nextRegistry;
+    }, registryOptions);
+
+    if (!allocation || !phase1RegistrySnapshot) {
+      throw new CliError("INTERNAL_ERROR", "wtlane up failed to reserve workspace slot");
+    }
+    const reservedAllocation = allocation;
+
+    // Unlocked external I/O phase: provision/reset state drivers, render env,
+    // check primary-db fuse, and write env output without holding registry.lock.
+    const preExistingResources = originalEntry?.resources ?? {};
+    const preExistingResourceKeys = new Set(Object.keys(preExistingResources));
+    const configuredStateKeys = new Set(stateEntries.map(([name]) => name));
+
+    const provisionedResources: Record<string, ResourceMetadata> = {};
+    const stateTemplateVars: Record<string, Record<string, StateTemplateValue>> = {};
+    const driverWarnings: string[] = [];
+    const executedLifecycleCommands: LifecycleCommandExecution[] = [];
+
+    // Preserve any previously registered resources whose config blocks were
+    // removed from wtlane.toml so they are never silently orphaned.
+    for (const [staleName, staleMeta] of Object.entries(preExistingResources)) {
+      if (!configuredStateKeys.has(staleName)) {
+        provisionedResources[staleName] = staleMeta;
+        const staleKind = staleMeta.kind ?? staleMeta.driver ?? "unknown";
         driverWarnings.push(
-          `Skipped untrusted repository lifecycle commands (migrate_cmd/seed_cmd). ${TRUST_APPROVAL_HINT}.`,
+          `State resource "${staleName}" (${staleKind}) is still registered from a previous configuration but removed from wtlane.toml; preserving its metadata in registry.json. Run "wtlane down" to destroy it or restore [state.${staleName}] in wtlane.toml.`,
         );
       }
+    }
 
-      for (const [stateName, stateConfig] of stateEntries) {
-        const driver = driverRegistry.get(stateConfig.driver, stateName);
-        const existingMeta = preExistingResources[stateName];
-        const existingKind = existingMeta?.kind ?? existingMeta?.driver;
-        const reservedMeta = reservedRedisMeta[stateName];
+    const newlyCreated: Array<{
+      readonly name: string;
+      readonly config: StateDriverConfig;
+      readonly meta: ResourceMetadata;
+    }> = [];
+    const deferredLifecycleTargets: Array<{
+      readonly name: string;
+      readonly config: StateDriverConfig;
+      readonly meta: ResourceMetadata;
+      readonly templateVars: Record<string, StateTemplateValue>;
+    }> = [];
+    const newlyRegisteredAliases: string[] = [];
+    let envExistedBefore = false;
+    let deliveredNewEnvFile = false;
+    let skipLifecycleCommands = false;
 
-        const driverCtx: DriverContext = {
-          projectName: config.project.name,
-          workspaceId: worktree.workspaceId,
-          slug,
-          slot: allocation.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: worktree.isPrimary,
-          ports: allocation.ports,
-          portsPool: config.ports.pool,
-          slotSize: config.ports.slot_size,
-          portEnvVars: buildPortEnvVars(config, allocation.ports),
-          baseVars,
-          hostEnv,
-          registry: registryView,
-          existingMeta,
-          reservedMeta,
-          forceTerminate: Boolean(options.forceTerminate),
-          ...(skipLifecycleCommands ? { skipLifecycleCommands: true } : {}),
-          artifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-        };
+    let registryView: Registry = phase1RegistrySnapshot;
 
-        const provisionResult =
-          options.resetState && existingMeta && existingKind === stateConfig.driver
-            ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
-            : await driver.provision(stateName, stateConfig, driverCtx);
-
-        provisionedResources[stateName] = provisionResult.meta;
-        stateTemplateVars[stateName] = provisionResult.templateVars;
-        if (provisionResult.warnings?.length) {
-          driverWarnings.push(...provisionResult.warnings);
+    const rollbackAfterFailure = async (): Promise<void> => {
+      // 0. Best-effort unregister ONLY aliases newly registered during this `up`.
+      if (newlyRegisteredAliases.length > 0) {
+        try {
+          await proxyManager.portless.unregisterRoutes(
+            { workspaceId: worktree.workspaceId, aliases: newlyRegisteredAliases },
+            proxyCtx,
+          );
+        } catch {
+          // Best-effort rollback so the original failure is preserved.
         }
-        if (provisionResult.lifecycleCommands?.length) {
-          executedLifecycleCommands.push(...provisionResult.lifecycleCommands);
+      }
+
+      // 0b. Clean up newly created env file if `deliverEnvFile` wrote one before failure.
+      if (deliveredNewEnvFile && !envExistedBefore) {
+        await cleanupEnvFile(worktree.path, config).catch(() => {});
+      }
+
+      // 1. Best-effort external teardown ONLY for truly brand-new resources not
+      //    previously registered in `originalEntry.resources`.
+      //    For newly created Docker Compose projects, pass `downVolumes: true`
+      //    so failed provisions do not leak orphan project-scoped named volumes.
+      for (const item of [...newlyCreated].reverse()) {
+        try {
+          const driver = driverRegistry.get(item.config.driver, item.name);
+          const rollbackCtx: DriverContext = {
+            projectName: config.project.name,
+            workspaceId: worktree.workspaceId,
+            slug,
+            slot: reservedAllocation.slot,
+            worktreePath: worktree.path,
+            primaryWorktreePath: worktree.primaryWorktreePath,
+            repoCommonDir: worktree.gitCommonDir,
+            isPrimary: worktree.isPrimary,
+            ports: reservedAllocation.ports,
+            portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+            baseVars,
+            hostEnv,
+            registry: registryView,
+            existingMeta: item.meta,
+            forceTerminate: Boolean(options.forceTerminate),
+            downVolumes: item.config.driver === "docker-compose",
+            artifactStorage,
+            ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+          };
+          await driver.teardown(item.name, item.config, item.meta, rollbackCtx);
+        } catch {
+          // Best-effort rollback so the original failure is preserved.
         }
-        if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
-          newlyCreated.push({
-            name: stateName,
-            config: stateConfig,
-            meta: provisionResult.meta,
-          });
+      }
+
+      // 1b. Defer workspace artifact dir removal until after `ops.lock` is released.
+      if (
+        !originalEntry &&
+        workspaceArtifactDir &&
+        WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+      ) {
+        shouldRemoveArtifactDirAfterUnlock = true;
+      }
+
+      // 2. Short-lock optimistic registry rollback: undo Phase 1 reservation ONLY
+      //    if our Phase 1 timestamp is still the active entry (never clobber concurrent writes).
+      try {
+        await updateRegistry((current) => {
+          const currentWs = current.workspaces[worktree.workspaceId];
+          if (currentWs && currentWs.updated_at !== phase1ReservationTimestamp) {
+            return current;
+          }
+          const nextWorkspaces = { ...current.workspaces };
+          if (originalEntry) {
+            nextWorkspaces[worktree.workspaceId] = originalEntry;
+          } else {
+            delete nextWorkspaces[worktree.workspaceId];
+          }
+          return {
+            ...current,
+            workspaces: nextWorkspaces,
+            updated_at: new Date().toISOString(),
+          };
+        }, registryOptions);
+      } catch {
+        // Best-effort registry rollback; preserve original failure.
+      }
+
+      // 3. Best-effort reload of built-in proxy if running so route table stays in sync.
+      await reloadBuiltinProxyIfRunning(proxyCtx).catch(() => {});
+    };
+
+    let committedProxyResolution!: PreparedProxyResolution;
+    let committedRendered!: RenderEnvResult;
+    let committedFuseWarnings: readonly string[] = [];
+    let committedDelivery!: DeliverEnvResult;
+    let committedBootstrapResult: BootstrapResult | undefined;
+    let committedAliases: readonly string[] = [];
+    let committedPriorAliases!: Set<string>;
+    let committedSanitizedFallbackReason: string | undefined;
+
+    try {
+      // 3-Way Concurrent DAG (unlocked external I/O):
+      //   Branch 1: proxyManager.prepare()
+      //   Branch 2: State Drivers (independent PG/SQLite/Redis/Compose via Promise.allSettled;
+      //             lifecycle migrate_cmd/seed_cmd deferred until after deliverEnvFile())
+      //   Branch 3: Bootstrap Phase A (non-.env files + CoW node_modules; post_create runs after deliverEnvFile)
+      const hasConfiguredRoutes = Object.keys(config.routes).length > 0;
+      const effectiveProxyOff = Boolean(options.noProxy) || config.proxy.mode === "off";
+
+      const branchProxyPromise: Promise<PreparedProxyResolution> =
+        effectiveProxyOff || !hasConfiguredRoutes
+          ? Promise.resolve<PreparedProxyResolution>({
+              mode: options.noProxy ? "off" : config.proxy.mode,
+              backend: proxyManager.off,
+              kind: "off",
+              running: false,
+              protocol: "http",
+              port: config.proxy.port,
+            })
+          : proxyManager.prepare(config.proxy, proxyCtx, {
+              noProxy: Boolean(options.noProxy),
+            });
+
+      const branchDriversPromise: Promise<void> = (async () => {
+        // Primary worktree keeps its original databases, SQLite files, Redis DB 0,
+        // and primary Compose stack untouched — skip isolation provisioning/cloning.
+        if (worktree.isPrimary) {
+          if (options.resetState && stateEntries.length > 0) {
+            driverWarnings.push(
+              "Skipped --reset-state on primary worktree: primary databases, SQLite files, Redis DB 0, and primary Docker Compose state are preserved untouched.",
+            );
+          }
+          const primarySettled = await Promise.allSettled(
+            stateEntries.map(async ([stateName, stateConfig]) => {
+              const driver = driverRegistry.get(stateConfig.driver, stateName);
+              const driverCtx: DriverContext = {
+                projectName: config.project.name,
+                workspaceId: worktree.workspaceId,
+                slug,
+                slot: reservedAllocation.slot,
+                worktreePath: worktree.path,
+                primaryWorktreePath: worktree.primaryWorktreePath,
+                repoCommonDir: worktree.gitCommonDir,
+                isPrimary: true,
+                ports: reservedAllocation.ports,
+                portsPool: config.ports.pool,
+                slotSize: config.ports.slot_size,
+                portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+                baseVars,
+                hostEnv,
+                registry: registryView,
+                artifactStorage,
+                ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+              };
+              try {
+                const vars = await driver.resolveTemplateVars(
+                  stateName,
+                  stateConfig,
+                  undefined,
+                  driverCtx,
+                );
+                return { stateName, vars };
+              } catch (error) {
+                if (error instanceof DriverError && error.code === "PG_URL_MISSING") {
+                  return { stateName, vars: undefined };
+                }
+                throw error;
+              }
+            }),
+          );
+
+          let firstPrimaryError: unknown;
+          for (const outcome of primarySettled) {
+            if (outcome.status === "fulfilled") {
+              if (outcome.value.vars !== undefined) {
+                stateTemplateVars[outcome.value.stateName] = outcome.value.vars;
+              }
+            } else if (firstPrimaryError === undefined) {
+              firstPrimaryError = outcome.reason;
+            }
+          }
+          if (firstPrimaryError !== undefined) {
+            throw firstPrimaryError;
+          }
+          return;
+        }
+
+        // Evaluate repository trust gate before running repository-declared migrate_cmd / seed_cmd.
+        const repoTrust = await evaluateRepoTrust({
+          config,
+          configSource,
+          configPath,
+          repoKey,
+          worktree,
+          stateOptions: registryOptions,
+          configPathOptions: {
+            env: hostEnv,
+            homeDir: options.homeDir,
+            configDir: options.configDir,
+          },
+        });
+        const hasStateLifecycleCmds =
+          Object.keys(repoTrust.scripts.migrate_cmds).length > 0 ||
+          Object.keys(repoTrust.scripts.seed_cmds).length > 0;
+        skipLifecycleCommands = !repoTrust.allowed && hasStateLifecycleCmds;
+        if (skipLifecycleCommands) {
+          driverWarnings.push(
+            `Skipped untrusted repository lifecycle commands (migrate_cmd/seed_cmd). ${TRUST_APPROVAL_HINT}.`,
+          );
+        }
+
+        const driverSettled = await Promise.allSettled(
+          stateEntries.map(async ([stateName, stateConfig]) => {
+            const driver = driverRegistry.get(stateConfig.driver, stateName);
+            const existingMeta = preExistingResources[stateName];
+            const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+            const reservedMeta = reservedRedisMeta[stateName];
+
+            // Defer driver migrate_cmd / seed_cmd until after Sync Join + deliverEnvFile()
+            // whenever the driver supports post-env `runLifecycleCommands`, preventing races
+            // with `.env` delivery while preserving full rollback on migration failure.
+            const deferLifecycleToPostEnv =
+              !skipLifecycleCommands && typeof driver.runLifecycleCommands === "function";
+
+            const driverCtx: DriverContext = {
+              projectName: config.project.name,
+              workspaceId: worktree.workspaceId,
+              slug,
+              slot: reservedAllocation.slot,
+              worktreePath: worktree.path,
+              primaryWorktreePath: worktree.primaryWorktreePath,
+              repoCommonDir: worktree.gitCommonDir,
+              isPrimary: worktree.isPrimary,
+              ports: reservedAllocation.ports,
+              portsPool: config.ports.pool,
+              slotSize: config.ports.slot_size,
+              portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+              baseVars,
+              hostEnv,
+              registry: registryView,
+              existingMeta,
+              reservedMeta,
+              forceTerminate: Boolean(options.forceTerminate),
+              resetState: Boolean(options.resetState),
+              ...(skipLifecycleCommands || deferLifecycleToPostEnv
+                ? { skipLifecycleCommands: true }
+                : {}),
+              artifactStorage,
+              ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+            };
+
+            const provisionResult =
+              options.resetState && existingMeta && existingKind === stateConfig.driver
+                ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
+                : await driver.provision(stateName, stateConfig, driverCtx);
+
+            return { stateName, stateConfig, provisionResult, deferLifecycleToPostEnv };
+          }),
+        );
+
+        // Record ALL fulfilled resources (including newlyCreated for rollback) BEFORE throwing any sibling error.
+        let firstDriverError: unknown;
+        for (const outcome of driverSettled) {
+          if (outcome.status === "fulfilled") {
+            const { stateName, stateConfig, provisionResult, deferLifecycleToPostEnv } =
+              outcome.value;
+            provisionedResources[stateName] = provisionResult.meta;
+            stateTemplateVars[stateName] = provisionResult.templateVars;
+            if (provisionResult.warnings?.length) {
+              driverWarnings.push(...provisionResult.warnings);
+            }
+            if (provisionResult.lifecycleCommands?.length) {
+              executedLifecycleCommands.push(...provisionResult.lifecycleCommands);
+            }
+            if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
+              newlyCreated.push({
+                name: stateName,
+                config: stateConfig,
+                meta: provisionResult.meta,
+              });
+            }
+            if (deferLifecycleToPostEnv && (provisionResult.created || options.resetState)) {
+              deferredLifecycleTargets.push({
+                name: stateName,
+                config: stateConfig,
+                meta: provisionResult.meta,
+                templateVars: provisionResult.templateVars,
+              });
+            }
+          } else if (firstDriverError === undefined) {
+            firstDriverError = outcome.reason;
+          }
         }
 
         registryView = withWorkspaceResourcesInView(
           registryView,
           worktree,
           slug,
-          allocation.slot,
-          allocation.ports,
+          reservedAllocation.slot,
+          reservedAllocation.ports,
           {
             ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
             ...provisionedResources,
           },
         );
+
+        if (firstDriverError !== undefined) {
+          throw firstDriverError;
+        }
+      })();
+
+      const shouldBootstrap =
+        !worktree.isPrimary && !options.skipBootstrap && !originalEntry?.bootstrapped_at;
+      const branchBootstrapPhaseAPromise: Promise<BootstrapResult | undefined> = shouldBootstrap
+        ? runBootstrap({
+            worktree,
+            config,
+            configSource,
+            resolvedConfigPath: configPath,
+            configDir: options.configDir,
+            homeDir: options.homeDir,
+            repoKey,
+            existingBootstrappedAt: originalEntry?.bootstrapped_at,
+            hookEnv: hostEnv,
+            registry: registryOptions,
+            env: hostEnv,
+            skipRegistryWrite: true,
+            phaseAOnly: true,
+          })
+        : Promise.resolve(undefined);
+
+      const [proxySettled, driversSettled, bootstrapPhaseASettled] = await Promise.allSettled([
+        branchProxyPromise,
+        branchDriversPromise,
+        branchBootstrapPhaseAPromise,
+      ]);
+
+      if (proxySettled.status === "rejected") {
+        throw proxySettled.reason;
       }
-    }
+      if (driversSettled.status === "rejected") {
+        throw driversSettled.reason;
+      }
+      if (bootstrapPhaseASettled.status === "rejected") {
+        throw bootstrapPhaseASettled.reason;
+      }
 
-    // Step 4: Compute unified routes (`{{routes.<name>.{url,host,hostname,protocol}}}`) & render env.
-    const wtContext = buildWorktreeTemplateContext(worktree, slug, allocation.slot);
-    const rendered = renderEnv({
-      config,
-      worktree: wtContext,
-      ports: allocation.ports,
-      baseVars,
-      hostEnv,
-      stateContext: stateTemplateVars,
-      proxy: {
-        kind: proxyResolution.kind,
-        protocol: proxyResolution.protocol,
-        port: proxyResolution.port,
-        backend: proxyResolution.backend,
-      },
-    });
+      const proxyResolution = proxySettled.value;
+      const bootstrapPhaseAResult = bootstrapPhaseASettled.value;
 
-    // Step 5: Primary database & Compose safety fuse.
-    const fuse = await assertPrimaryFuse({
-      config,
-      isPrimary: worktree.isPrimary,
-      primaryWorktreePath: worktree.primaryWorktreePath,
-      worktreePath: worktree.path,
-      primaryEnv: baseVars,
-      candidateEnv: rendered.mergedVars,
-      allowPrimaryState: options.unsafeAllowPrimaryState,
-      configSource,
-    });
-
-    const routeTargets = buildProxyRouteTargets(rendered.routes);
-    const priorAliases = new Set(
-      originalEntry ? collectPortlessAliasesFromEntry(originalEntry) : [],
-    );
-    const plannedAliases =
-      proxyResolution.kind === "portless"
-        ? Array.from(new Set(routeTargets.map((r) => r.subdomain)))
-        : [];
-    const sanitizedFallbackReason = proxyResolution.fallbackReason
-      ? sanitizeDiagnosticText(proxyResolution.fallbackReason)
-      : undefined;
-
-    const now = new Date().toISOString();
-    const nextEntry: WorkspaceRegistryEntry = {
-      workspace_id: worktree.workspaceId,
-      repo_common_dir: worktree.gitCommonDir,
-      worktree_path: worktree.path,
-      slug,
-      state: "active",
-      slot: allocation.slot,
-      ports: allocation.ports,
-      resources: provisionedResources,
-      routes: rendered.routeRegistryEntries,
-      proxy_backend: proxyResolution.kind,
-      ...(sanitizedFallbackReason ? { proxy_fallback_reason: sanitizedFallbackReason } : {}),
-      ...(plannedAliases.length > 0 ? { aliases: plannedAliases } : {}),
-      ...(originalEntry?.bootstrapped_at ? { bootstrapped_at: originalEntry.bootstrapped_at } : {}),
-      config_source: configSource,
-      artifact_storage: artifactStorage,
-      updated_at: now,
-    };
-
-    // Validate registry safety before delivering env files, registering routes, or committing Phase 2.
-    assertRegistrySafe(nextEntry);
-
-    // Step 6: Deliver env file and register portless routes (builtin reloads after Phase 2 commit).
-    const delivery = await deliverEnvFile(worktree.path, config, rendered);
-
-    // Step 6b: First-time worktree bootstrap (skipped on primary, if already bootstrapped, or with --skip-bootstrap).
-    let bootstrapResult: BootstrapResult | undefined;
-    let effectiveBootstrappedAt = originalEntry?.bootstrapped_at;
-    if (!worktree.isPrimary && !options.skipBootstrap && !effectiveBootstrappedAt) {
-      bootstrapResult = await runBootstrap({
-        worktree,
+      // Step 4: Compute unified routes (`{{routes.<name>.{url,host,hostname,protocol}}}`) & render env.
+      const wtContext = buildWorktreeTemplateContext(worktree, slug, allocation.slot);
+      const rendered = renderEnv({
         config,
-        configSource,
-        resolvedConfigPath: configPath,
-        configDir: options.configDir,
-        homeDir: options.homeDir,
-        repoKey,
-        existingBootstrappedAt: effectiveBootstrappedAt,
-        hookEnv: { ...hostEnv, ...rendered.mergedVars },
-        registry: registryOptions,
-        env: hostEnv,
-        skipRegistryWrite: true,
+        worktree: wtContext,
+        ports: allocation.ports,
+        baseVars,
+        hostEnv,
+        stateContext: stateTemplateVars,
+        proxy: {
+          kind: proxyResolution.kind,
+          protocol: proxyResolution.protocol,
+          port: proxyResolution.port,
+          backend: proxyResolution.backend,
+        },
       });
-      if (bootstrapResult.warnings.length > 0) {
-        driverWarnings.push(...bootstrapResult.warnings);
-      }
-      if (bootstrapResult.bootstrappedAt) {
-        effectiveBootstrappedAt = bootstrapResult.bootstrappedAt;
-      }
-    }
 
-    let registeredAliases: readonly string[] = [];
-    if (proxyResolution.kind === "portless" && routeTargets.length > 0) {
-      try {
-        const regRes = await proxyResolution.backend.registerRoutes(
-          { workspaceId: worktree.workspaceId, routes: routeTargets },
-          proxyCtx,
-        );
-        registeredAliases = regRes.aliases;
-        for (const alias of registeredAliases) {
-          if (!priorAliases.has(alias)) {
-            newlyRegisteredAliases.push(alias);
+      // Step 5: Primary database & Compose safety fuse.
+      const fuse = await assertPrimaryFuse({
+        config,
+        isPrimary: worktree.isPrimary,
+        primaryWorktreePath: worktree.primaryWorktreePath,
+        worktreePath: worktree.path,
+        primaryEnv: baseVars,
+        candidateEnv: rendered.mergedVars,
+        allowPrimaryState: options.unsafeAllowPrimaryState,
+        configSource,
+      });
+
+      const routeTargets = buildProxyRouteTargets(rendered.routes);
+      const priorAliases = new Set(
+        originalEntry ? collectPortlessAliasesFromEntry(originalEntry) : [],
+      );
+      const plannedAliases =
+        proxyResolution.kind === "portless"
+          ? Array.from(new Set(routeTargets.map((r) => r.subdomain)))
+          : [];
+      const sanitizedFallbackReason = proxyResolution.fallbackReason
+        ? sanitizeDiagnosticText(proxyResolution.fallbackReason)
+        : undefined;
+
+      const now = new Date().toISOString();
+      const nextEntry: WorkspaceRegistryEntry = {
+        workspace_id: worktree.workspaceId,
+        repo_common_dir: worktree.gitCommonDir,
+        worktree_path: worktree.path,
+        slug,
+        state: "active",
+        slot: allocation.slot,
+        ports: allocation.ports,
+        resources: provisionedResources,
+        routes: rendered.routeRegistryEntries,
+        proxy_backend: proxyResolution.kind,
+        ...(sanitizedFallbackReason ? { proxy_fallback_reason: sanitizedFallbackReason } : {}),
+        ...(plannedAliases.length > 0 ? { aliases: plannedAliases } : {}),
+        ...(originalEntry?.bootstrapped_at
+          ? { bootstrapped_at: originalEntry.bootstrapped_at }
+          : {}),
+        config_source: configSource,
+        artifact_storage: artifactStorage,
+        updated_at: now,
+      };
+
+      // Validate registry safety before delivering env files, registering routes, or committing Phase 2.
+      assertRegistrySafe(nextEntry);
+
+      // Step 6: Deliver env file (record prior existence so pre-commit failure cleanly rolls it back).
+      if (config.env.output_mode === "file" && config.env.target) {
+        envExistedBefore = await fileExists(path.resolve(worktree.path, config.env.target));
+      }
+      const delivery = await deliverEnvFile(worktree.path, config, rendered);
+      deliveredNewEnvFile = Boolean(delivery.written);
+
+      // Step 6a: Execute deferred driver lifecycle commands (`migrate_cmd` / `seed_cmd`) now that
+      // `.env` / `.env.local` has been atomically delivered and Primary-State Fuse passed.
+      if (!worktree.isPrimary && !skipLifecycleCommands && deferredLifecycleTargets.length > 0) {
+        for (const target of deferredLifecycleTargets) {
+          const driver = driverRegistry.get(target.config.driver, target.name);
+          if (typeof driver.runLifecycleCommands !== "function") {
+            continue;
+          }
+          const lifecycleCtx: DriverContext = {
+            projectName: config.project.name,
+            workspaceId: worktree.workspaceId,
+            slug,
+            slot: reservedAllocation.slot,
+            worktreePath: worktree.path,
+            primaryWorktreePath: worktree.primaryWorktreePath,
+            repoCommonDir: worktree.gitCommonDir,
+            isPrimary: worktree.isPrimary,
+            ports: reservedAllocation.ports,
+            portsPool: config.ports.pool,
+            slotSize: config.ports.slot_size,
+            portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+            mergedEnv: rendered.mergedVars,
+            baseVars,
+            hostEnv,
+            registry: registryView,
+            existingMeta: target.meta,
+            artifactStorage,
+            ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+          };
+          const cmds = await driver.runLifecycleCommands(
+            target.name,
+            target.config,
+            target.meta,
+            target.templateVars,
+            lifecycleCtx,
+          );
+          if (cmds.length > 0) {
+            executedLifecycleCommands.push(...cmds);
           }
         }
-      } catch (regErr) {
-        if (
-          regErr instanceof ProxyError &&
-          typeof regErr.details === "object" &&
-          regErr.details !== null &&
-          "registeredAliases" in regErr.details &&
-          Array.isArray((regErr.details as { registeredAliases?: unknown }).registeredAliases)
-        ) {
-          for (const item of (regErr.details as { registeredAliases: unknown[] })
-            .registeredAliases) {
-            if (typeof item === "string" && !priorAliases.has(item)) {
-              newlyRegisteredAliases.push(item);
+      }
+
+      // Step 6b: Finalize first-time worktree bootstrap (Phase A already ran concurrently in DAG;
+      // execute optional trusted `post_create` hook now that isolated `.env` is delivered).
+      let bootstrapResult: BootstrapResult | undefined = bootstrapPhaseAResult;
+      let effectiveBootstrappedAt = originalEntry?.bootstrapped_at;
+      if (bootstrapPhaseAResult) {
+        const bootstrapWarnings = [...bootstrapPhaseAResult.warnings];
+        let postCreate: BootstrapHookExecution | undefined;
+        if (config.bootstrap?.post_create) {
+          const hookRes = await executeTrustedBootstrapHook({
+            step: "post_create",
+            command: config.bootstrap.post_create,
+            worktree,
+            config,
+            configSource,
+            configPath,
+            repoKey,
+            env: { ...hostEnv, ...rendered.mergedVars },
+            registryOptions,
+            configDir: options.configDir,
+            homeDir: options.homeDir,
+          });
+          postCreate = hookRes.execution;
+          bootstrapWarnings.push(...hookRes.warnings);
+        }
+        const postCreateBlockedByTrust = Boolean(
+          postCreate &&
+            !postCreate.executed &&
+            (postCreate.skippedReason === "untrusted" || postCreate.skippedReason === "changed"),
+        );
+        const finalBootstrappedAt = postCreateBlockedByTrust
+          ? null
+          : (bootstrapPhaseAResult.bootstrappedAt ?? new Date().toISOString());
+
+        bootstrapResult = {
+          ...bootstrapPhaseAResult,
+          ...(postCreate ? { postCreate } : {}),
+          bootstrappedAt: finalBootstrappedAt,
+          warnings: bootstrapWarnings,
+        };
+        if (bootstrapWarnings.length > 0) {
+          driverWarnings.push(...bootstrapWarnings);
+        }
+        if (finalBootstrappedAt) {
+          effectiveBootstrappedAt = finalBootstrappedAt;
+        }
+      }
+
+      let registeredAliases: readonly string[] = [];
+      if (proxyResolution.kind === "portless" && routeTargets.length > 0) {
+        try {
+          const regRes = await proxyResolution.backend.registerRoutes(
+            { workspaceId: worktree.workspaceId, routes: routeTargets },
+            proxyCtx,
+          );
+          registeredAliases = regRes.aliases;
+          for (const alias of registeredAliases) {
+            if (!priorAliases.has(alias)) {
+              newlyRegisteredAliases.push(alias);
             }
           }
+        } catch (regErr) {
+          if (
+            regErr instanceof ProxyError &&
+            typeof regErr.details === "object" &&
+            regErr.details !== null &&
+            "registeredAliases" in regErr.details &&
+            Array.isArray((regErr.details as { registeredAliases?: unknown }).registeredAliases)
+          ) {
+            for (const item of (regErr.details as { registeredAliases: unknown[] })
+              .registeredAliases) {
+              if (typeof item === "string" && !priorAliases.has(item)) {
+                newlyRegisteredAliases.push(item);
+              }
+            }
+          }
+          throw regErr;
         }
-        throw regErr;
       }
+
+      const committedEntry: WorkspaceRegistryEntry = {
+        ...nextEntry,
+        ...(effectiveBootstrappedAt ? { bootstrapped_at: effectiveBootstrappedAt } : {}),
+        ...(registeredAliases.length > 0 ? { aliases: [...registeredAliases] } : {}),
+      };
+
+      // Step 7: Phase 2 (short lock + optimistic concurrency guard): commit final active workspace entry.
+      await updateRegistry((current) => {
+        const currentWs = current.workspaces[worktree.workspaceId];
+        if (!currentWs || currentWs.updated_at !== phase1ReservationTimestamp) {
+          throw new CliError(
+            "REGISTRY_CONFLICT",
+            `Workspace "${slug}" was modified or removed concurrently during wtlane up; retry the operation.`,
+          );
+        }
+        return {
+          ...current,
+          workspaces: {
+            ...current.workspaces,
+            [worktree.workspaceId]: committedEntry,
+          },
+          updated_at: now,
+        };
+      }, registryOptions);
+
+      committedProxyResolution = proxyResolution;
+      committedRendered = rendered;
+      committedFuseWarnings = fuse.warnings;
+      committedDelivery = delivery;
+      committedBootstrapResult = bootstrapResult;
+      committedAliases = registeredAliases;
+      committedPriorAliases = priorAliases;
+      committedSanitizedFallbackReason = sanitizedFallbackReason;
+    } catch (error) {
+      await rollbackAfterFailure();
+      throw error;
     }
 
-    const committedEntry: WorkspaceRegistryEntry = {
-      ...nextEntry,
-      ...(effectiveBootstrappedAt ? { bootstrapped_at: effectiveBootstrappedAt } : {}),
-      ...(registeredAliases.length > 0 ? { aliases: [...registeredAliases] } : {}),
-    };
-
-    // Step 7: Phase 2 (short lock): commit final active workspace entry to registry.json.
-    await updateRegistry(
-      (current) => ({
-        ...current,
-        workspaces: {
-          ...current.workspaces,
-          [worktree.workspaceId]: committedEntry,
-        },
-        updated_at: now,
-      }),
-      registryOptions,
-    );
-
-    // Notify built-in proxy (or portless Chain Mode relay) immediately after Phase 2 commit
-    // whenever using builtin mode, active Chain Mode relay, OR transitioning away from an
-    // entry that previously had routes (e.g. switching from builtin to `--no-proxy`, `off`, or `portless`).
+    // Post-commit actions run OUTSIDE the rollback try/catch so a failing `post_up`
+    // hook or transient proxy reload never destroys already-committed isolated resources.
     if (
-      proxyResolution.kind === "builtin" ||
-      proxyResolution.chainRelayPort !== undefined ||
+      committedProxyResolution.kind === "builtin" ||
+      committedProxyResolution.chainRelayPort !== undefined ||
       (originalEntry && Object.keys(originalEntry.routes).length > 0)
     ) {
       await reloadBuiltinProxyIfRunning(proxyCtx);
     }
 
     // Best-effort cleanup of any stale portless aliases that are no longer registered for this worktree.
-    const currentAliasSet = new Set(registeredAliases);
-    const staleAliases = Array.from(priorAliases).filter((alias) => !currentAliasSet.has(alias));
+    const currentAliasSet = new Set(committedAliases);
+    const staleAliases = Array.from(committedPriorAliases).filter(
+      (alias) => !currentAliasSet.has(alias),
+    );
     if (staleAliases.length > 0) {
       await proxyManager.portless
         .unregisterRoutes({ workspaceId: worktree.workspaceId, aliases: staleAliases }, proxyCtx)
@@ -897,7 +1122,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         configSource,
         configPath,
         repoKey,
-        env: { ...hostEnv, ...rendered.mergedVars },
+        env: { ...hostEnv, ...committedRendered.mergedVars },
         registryOptions,
         configDir: options.configDir,
         homeDir: options.homeDir,
@@ -908,7 +1133,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       }
     }
 
-    const warnings = [...driverWarnings, ...rendered.warnings, ...fuse.warnings];
+    const warnings = [...driverWarnings, ...committedRendered.warnings, ...committedFuseWarnings];
 
     return {
       worktree,
@@ -921,24 +1146,34 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       reusedSlot: allocation.reused,
       ports: allocation.ports,
       resources: provisionedResources,
-      routes: rendered.routes,
-      proxyBackend: proxyResolution.kind,
-      proxyProtocol: proxyResolution.protocol,
-      proxyPort: proxyResolution.port,
-      ...(sanitizedFallbackReason ? { proxyFallbackReason: sanitizedFallbackReason } : {}),
-      aliases: registeredAliases,
-      env: rendered.mergedVars,
-      delivery,
+      routes: committedRendered.routes,
+      proxyBackend: committedProxyResolution.kind,
+      proxyProtocol: committedProxyResolution.protocol,
+      proxyPort: committedProxyResolution.port,
+      ...(committedSanitizedFallbackReason
+        ? { proxyFallbackReason: committedSanitizedFallbackReason }
+        : {}),
+      aliases: committedAliases,
+      env: committedRendered.mergedVars,
+      delivery: committedDelivery,
       ...(executedLifecycleCommands.length > 0
         ? { lifecycleCommands: executedLifecycleCommands }
         : {}),
-      ...(bootstrapResult ? { bootstrap: bootstrapResult } : {}),
+      ...(committedBootstrapResult ? { bootstrap: committedBootstrapResult } : {}),
       ...(postUpHook ? { postUpHook } : {}),
       warnings,
     };
-  } catch (error) {
-    await rollbackAfterFailure();
-    throw error;
+  };
+
+  try {
+    if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      return await withWorkspaceOpsLock(worktree.workspaceId, execute, registryOptions);
+    }
+    return await execute();
+  } finally {
+    if (shouldRemoveArtifactDirAfterUnlock && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions).catch(() => {});
+    }
   }
 }
 
@@ -968,243 +1203,342 @@ export interface DownResult {
 export async function runDown(options: DownOptions = {}): Promise<DownResult> {
   const worktree = await detectWorktree(options.worktreePath);
   const hostEnv = options.env ?? process.env;
-  const resolved = await tryResolveEffectiveConfig(worktree, options, hostEnv);
-  const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
-  const proxyManager = options.proxyManager ?? createDefaultProxyManager();
   const keepState = Boolean(options.keepState);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
     ...options.registry,
   };
-  const proxyCtx: ProxyContext = {
-    stateDir: registryOptions.stateDir,
-    env: hostEnv,
-    cwd: worktree.path,
-  };
 
-  // Phase 1 (short lock): read current workspace entry and release lock before
-  // performing any external teardown or filesystem cleanup.
-  const registrySnapshot = await readRegistryLocked(registryOptions);
-  const snapshotEntry = registrySnapshot.workspaces[worktree.workspaceId];
-  const effectiveArtifactStorage: ArtifactStorage =
-    snapshotEntry?.artifact_storage ?? resolved?.artifactStorage ?? "worktree";
-  const workspaceArtifactDir =
-    effectiveArtifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
-      ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
-      : undefined;
+  let shouldRemoveArtifactDirAfterUnlock = false;
 
-  const tornDownResources: Record<string, ResourceMetadata> = {};
-  const keptResources: Record<string, ResourceMetadata> = {};
-  const teardownWarnings: string[] = [];
-  const unregisteredAliases: string[] = [];
-  let preDownHook: BootstrapHookExecution | undefined;
-  let cleanup: CleanupEnvResult = {
-    outputMode: resolved?.config.env.output_mode ?? "none",
-    cleaned: false,
-    targetPath: null,
-    warnings: [],
-  };
-
-  // Stop all managed process groups for this workspace BEFORE tearing down
-  // databases, Compose stacks, proxy routes, or artifact directories (zero zombies).
-  let stoppedProcs: StoppedProcessSummary[] = [];
-  if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
-    try {
-      stoppedProcs = await stopWorkspaceProcesses(worktree.workspaceId, {
-        ...registryOptions,
-        ...(options.stopTimeoutMs !== undefined ? { stopTimeoutMs: options.stopTimeoutMs } : {}),
-      });
-    } catch (error) {
-      teardownWarnings.push(
-        `Failed to stop managed processes for "${worktree.baseSlug}": ${sanitizeDiagnosticText(
-          error instanceof Error ? error.message : String(error),
-        )}`,
-      );
-    }
-  }
-
-  // Run trusted `bootstrap.pre_down` hook before tearing down state resources (never on primary worktree).
-  if (!worktree.isPrimary && resolved?.config.bootstrap?.pre_down) {
-    const hookRes = await executeTrustedBootstrapHook({
-      step: "pre_down",
-      command: resolved.config.bootstrap.pre_down,
-      worktree,
-      config: resolved.config,
-      configSource: resolved.configSource,
-      configPath: resolved.configPath,
-      repoKey: resolved.repoKey,
+  const executeDown = async (): Promise<DownResult> => {
+    const resolved = await tryResolveEffectiveConfig(worktree, options, hostEnv);
+    const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
+    const proxyManager = options.proxyManager ?? createDefaultProxyManager();
+    const proxyCtx: ProxyContext = {
+      stateDir: registryOptions.stateDir,
       env: hostEnv,
-      registryOptions,
-      configDir: options.configDir,
-      homeDir: options.homeDir,
-    });
-    preDownHook = hookRes.execution;
-    if (hookRes.warnings.length > 0) {
-      teardownWarnings.push(...hookRes.warnings);
-    }
-  }
+      cwd: worktree.path,
+    };
 
-  // Unlocked external I/O phase: unregister proxy aliases, teardown external
-  // state drivers (unless --keep-state), and clean managed env files without
-  // holding registry.lock.
-  if (snapshotEntry) {
-    const portlessAliases = collectPortlessAliasesFromEntry(snapshotEntry);
-    if (portlessAliases.length > 0) {
+    // Phase 1 (short lock): read current workspace entry and release lock before
+    // performing any external teardown or filesystem cleanup.
+    const registrySnapshot = await readRegistryLocked(registryOptions);
+    const snapshotEntry = registrySnapshot.workspaces[worktree.workspaceId];
+    const effectiveArtifactStorage: ArtifactStorage =
+      snapshotEntry?.artifact_storage ?? resolved?.artifactStorage ?? "worktree";
+    const workspaceArtifactDir =
+      effectiveArtifactStorage === "state-dir" && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)
+        ? resolveWorkspaceArtifactDir(worktree.workspaceId, registryOptions)
+        : undefined;
+
+    const tornDownResources: Record<string, ResourceMetadata> = {};
+    const keptResources: Record<string, ResourceMetadata> = {};
+    const teardownWarnings: string[] = [];
+    const unregisteredAliases: string[] = [];
+    let preDownHook: BootstrapHookExecution | undefined;
+    let cleanup: CleanupEnvResult = {
+      outputMode: resolved?.config.env.output_mode ?? "none",
+      cleaned: false,
+      targetPath: null,
+      warnings: [],
+    };
+
+    // Stop all managed process groups for this workspace BEFORE tearing down
+    // databases, Compose stacks, proxy routes, or artifact directories (zero zombies).
+    let stoppedProcs: StoppedProcessSummary[] = [];
+    if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
       try {
-        await proxyManager.portless.unregisterRoutes(
-          { workspaceId: worktree.workspaceId, aliases: portlessAliases },
-          proxyCtx,
-        );
-        unregisteredAliases.push(...portlessAliases);
+        stoppedProcs = await stopWorkspaceProcesses(worktree.workspaceId, {
+          ...registryOptions,
+          ...(options.stopTimeoutMs !== undefined ? { stopTimeoutMs: options.stopTimeoutMs } : {}),
+        });
       } catch (error) {
-        if (error instanceof ProxyError && error.code === "PORTLESS_NOT_AVAILABLE") {
-          teardownWarnings.push(
-            `Skipped removing portless alias(es) [${portlessAliases.join(", ")}]: portless binary not found.`,
+        teardownWarnings.push(
+          `Failed to stop managed processes for "${worktree.baseSlug}": ${sanitizeDiagnosticText(
+            error instanceof Error ? error.message : String(error),
+          )}`,
+        );
+      }
+    }
+
+    // Run trusted `bootstrap.pre_down` hook before tearing down state resources (never on primary worktree).
+    if (!worktree.isPrimary && resolved?.config.bootstrap?.pre_down) {
+      const hookRes = await executeTrustedBootstrapHook({
+        step: "pre_down",
+        command: resolved.config.bootstrap.pre_down,
+        worktree,
+        config: resolved.config,
+        configSource: resolved.configSource,
+        configPath: resolved.configPath,
+        repoKey: resolved.repoKey,
+        env: hostEnv,
+        registryOptions,
+        configDir: options.configDir,
+        homeDir: options.homeDir,
+      });
+      preDownHook = hookRes.execution;
+      if (hookRes.warnings.length > 0) {
+        teardownWarnings.push(...hookRes.warnings);
+      }
+    }
+
+    // Unlocked external I/O phase: unregister proxy aliases, teardown external
+    // state drivers (unless --keep-state), and clean managed env files without
+    // holding registry.lock.
+    if (snapshotEntry) {
+      const portlessAliases = collectPortlessAliasesFromEntry(snapshotEntry);
+      if (portlessAliases.length > 0) {
+        try {
+          await proxyManager.portless.unregisterRoutes(
+            { workspaceId: worktree.workspaceId, aliases: portlessAliases },
+            proxyCtx,
           );
-        } else {
-          throw error;
+          unregisteredAliases.push(...portlessAliases);
+        } catch (error) {
+          if (error instanceof ProxyError && error.code === "PORTLESS_NOT_AVAILABLE") {
+            teardownWarnings.push(
+              `Skipped removing portless alias(es) [${portlessAliases.join(", ")}]: portless binary not found.`,
+            );
+          } else {
+            throw error;
+          }
         }
       }
     }
-  }
 
-  if (snapshotEntry && Object.keys(snapshotEntry.resources).length > 0) {
-    if (worktree.isPrimary) {
-      // Primary worktree guard: never drop, flush, or delete primary DBs,
-      // primary SQLite files, Redis DB 0, or primary Compose stacks/volumes.
-      teardownWarnings.push(
-        "Skipped state resource teardown on primary worktree to protect primary databases, SQLite files, Redis DB 0, and primary Docker Compose state.",
-      );
-    } else if (keepState) {
-      Object.assign(keptResources, snapshotEntry.resources);
-    } else {
-      const baseVars = resolved
-        ? await loadBaseEnvFiles(worktree.primaryWorktreePath, resolved.config.env.base_files)
-        : {};
+    const baseVars = resolved
+      ? await loadBaseEnvFiles(worktree.primaryWorktreePath, resolved.config.env.base_files)
+      : {};
 
-      for (const [resName, resMeta] of Object.entries(snapshotEntry.resources)) {
-        const kind = resMeta.kind ?? resMeta.driver;
-        if (!kind) {
-          continue;
+    if (snapshotEntry && Object.keys(snapshotEntry.resources).length > 0) {
+      if (worktree.isPrimary) {
+        // Primary worktree guard: never drop, flush, or delete primary DBs,
+        // primary SQLite files, Redis DB 0, or primary Compose stacks/volumes.
+        teardownWarnings.push(
+          "Skipped state resource teardown on primary worktree to protect primary databases, SQLite files, Redis DB 0, and primary Docker Compose state.",
+        );
+      } else if (keepState) {
+        Object.assign(keptResources, snapshotEntry.resources);
+      } else {
+        for (const [resName, resMeta] of Object.entries(snapshotEntry.resources)) {
+          const kind = resMeta.kind ?? resMeta.driver;
+          if (!kind) {
+            continue;
+          }
+          const driver = driverRegistry.get(kind, resName);
+          const stateConfig = resolved?.config.state[resName];
+          const driverCtx: DriverContext = {
+            projectName:
+              resolved?.config.project.name ?? path.basename(worktree.primaryWorktreePath),
+            workspaceId: worktree.workspaceId,
+            slug: snapshotEntry.slug,
+            slot: snapshotEntry.slot,
+            worktreePath: worktree.path,
+            primaryWorktreePath: worktree.primaryWorktreePath,
+            repoCommonDir: worktree.gitCommonDir,
+            isPrimary: worktree.isPrimary,
+            ports: snapshotEntry.ports,
+            baseVars,
+            hostEnv,
+            registry: registrySnapshot,
+            existingMeta: resMeta,
+            downVolumes: Boolean(options.volumes),
+            artifactStorage: effectiveArtifactStorage,
+            ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+          };
+          const teardownRes = await driver.teardown(resName, stateConfig, resMeta, driverCtx);
+          if (teardownRes?.warnings?.length) {
+            teardownWarnings.push(...teardownRes.warnings);
+          }
+          tornDownResources[resName] = resMeta;
         }
-        const driver = driverRegistry.get(kind, resName);
-        const stateConfig = resolved?.config.state[resName];
-        const driverCtx: DriverContext = {
-          projectName: resolved?.config.project.name ?? path.basename(worktree.primaryWorktreePath),
-          workspaceId: worktree.workspaceId,
-          slug: snapshotEntry.slug,
-          slot: snapshotEntry.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: worktree.isPrimary,
-          ports: snapshotEntry.ports,
-          baseVars,
-          hostEnv,
-          registry: registrySnapshot,
-          existingMeta: resMeta,
-          downVolumes: Boolean(options.volumes),
-          artifactStorage: effectiveArtifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+      }
+    }
+
+    if (resolved) {
+      cleanup = await cleanupEnvFile(worktree.path, resolved.config);
+    }
+
+    // Phase 2 (short lock): commit final removal or `state: "stopped"` record.
+    let removed = false;
+    const downOutcome: {
+      workspaceState: "removed" | "stopped" | "unregistered";
+      remainingNonPrimaryRepoLanes: number | null;
+    } = {
+      workspaceState: "unregistered",
+      remainingNonPrimaryRepoLanes: null,
+    };
+    let releasedSlot: number | null = null;
+    let releasedPorts: Record<string, number> = {};
+
+    await updateRegistry((current) => {
+      const existing = current.workspaces[worktree.workspaceId];
+      if (!existing) {
+        downOutcome.remainingNonPrimaryRepoLanes = Object.values(current.workspaces).filter(
+          (w) =>
+            w.repo_common_dir === worktree.gitCommonDir &&
+            w.worktree_path !== worktree.primaryWorktreePath,
+        ).length;
+        return current;
+      }
+
+      const wasActive = existing.state !== "stopped";
+      const hasResources = Object.keys(existing.resources).length > 0;
+      const now = new Date().toISOString();
+
+      if (keepState && hasResources) {
+        removed = wasActive;
+        downOutcome.workspaceState = "stopped";
+        releasedSlot = wasActive ? existing.slot : null;
+        releasedPorts = wasActive ? { ...existing.ports } : {};
+
+        const { aliases: _droppedAliases, ...restExisting } = existing;
+        const stoppedEntry: WorkspaceRegistryEntry = {
+          ...restExisting,
+          state: "stopped",
+          ports: {},
+          routes: {},
+          updated_at: now,
         };
-        const teardownRes = await driver.teardown(resName, stateConfig, resMeta, driverCtx);
-        if (teardownRes?.warnings?.length) {
-          teardownWarnings.push(...teardownRes.warnings);
-        }
-        tornDownResources[resName] = resMeta;
+
+        const nextWorkspaces = {
+          ...current.workspaces,
+          [worktree.workspaceId]: stoppedEntry,
+        };
+        downOutcome.remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
+          (w) =>
+            w.repo_common_dir === worktree.gitCommonDir &&
+            w.worktree_path !== worktree.primaryWorktreePath,
+        ).length;
+
+        return {
+          ...current,
+          workspaces: nextWorkspaces,
+          updated_at: now,
+        };
       }
-    }
-  }
 
-  if (resolved) {
-    cleanup = await cleanupEnvFile(worktree.path, resolved.config);
-  }
-
-  // Safely remove `<stateDir>/workspaces/<workspaceId>` after resources are torn
-  // down unless `--keep-state` was requested.
-  if (!keepState && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
-    await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions);
-  }
-
-  // Phase 2 (short lock): commit final removal or `state: "stopped"` record.
-  let removed = false;
-  let workspaceState: "removed" | "stopped" | "unregistered" = "unregistered";
-  let releasedSlot: number | null = null;
-  let releasedPorts: Record<string, number> = {};
-
-  await updateRegistry((current) => {
-    const existing = current.workspaces[worktree.workspaceId];
-    if (!existing) {
-      return current;
-    }
-
-    const wasActive = existing.state !== "stopped";
-    const hasResources = Object.keys(existing.resources).length > 0;
-    const now = new Date().toISOString();
-
-    if (keepState && hasResources) {
-      removed = wasActive;
-      workspaceState = "stopped";
+      removed = true;
+      downOutcome.workspaceState = "removed";
       releasedSlot = wasActive ? existing.slot : null;
       releasedPorts = wasActive ? { ...existing.ports } : {};
 
-      const { aliases: _droppedAliases, ...restExisting } = existing;
-      const stoppedEntry: WorkspaceRegistryEntry = {
-        ...restExisting,
-        state: "stopped",
-        ports: {},
-        routes: {},
-        updated_at: now,
-      };
+      const nextWorkspaces = { ...current.workspaces };
+      delete nextWorkspaces[worktree.workspaceId];
+      downOutcome.remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
+        (w) =>
+          w.repo_common_dir === worktree.gitCommonDir &&
+          w.worktree_path !== worktree.primaryWorktreePath,
+      ).length;
 
       return {
         ...current,
-        workspaces: {
-          ...current.workspaces,
-          [worktree.workspaceId]: stoppedEntry,
-        },
+        workspaces: nextWorkspaces,
         updated_at: now,
       };
+    }, registryOptions);
+
+    const workspaceState = downOutcome.workspaceState;
+
+    // P1-5: When the last registered non-primary lane of a repository is removed
+    // (without --keep-state), clean up any hidden PG template cache DBs (`wtlane_tpl_<repoHash8>_*`)
+    // for this repo. Never trigger on unregistered worktrees or when active lanes remain.
+    if (
+      !worktree.isPrimary &&
+      !keepState &&
+      downOutcome.workspaceState === "removed" &&
+      downOutcome.remainingNonPrimaryRepoLanes === 0 &&
+      resolved
+    ) {
+      const hiddenPgStates = Object.entries(resolved.config.state).filter(
+        ([, stateCfg]) => stateCfg.driver === "postgres" && stateCfg.hidden_template,
+      );
+      if (hiddenPgStates.length > 0) {
+        const pgDriver = driverRegistry.get("postgres", "postgres");
+        if (
+          "cleanupRepoHiddenTemplates" in pgDriver &&
+          typeof (pgDriver as { cleanupRepoHiddenTemplates?: unknown })
+            .cleanupRepoHiddenTemplates === "function"
+        ) {
+          for (const [stateName, stateCfg] of hiddenPgStates) {
+            if (stateCfg.driver !== "postgres") {
+              continue;
+            }
+            await (
+              pgDriver as {
+                cleanupRepoHiddenTemplates: (
+                  name: string,
+                  config: typeof stateCfg,
+                  ctx: DriverContext,
+                ) => Promise<void>;
+              }
+            )
+              .cleanupRepoHiddenTemplates(stateName, stateCfg, {
+                projectName: resolved.config.project.name,
+                workspaceId: worktree.workspaceId,
+                slug: snapshotEntry?.slug ?? worktree.baseSlug,
+                slot: snapshotEntry?.slot ?? 0,
+                worktreePath: worktree.path,
+                primaryWorktreePath: worktree.primaryWorktreePath,
+                repoCommonDir: worktree.gitCommonDir,
+                isPrimary: false,
+                baseVars,
+                hostEnv,
+                registry: registrySnapshot,
+              })
+              .catch((err) => {
+                teardownWarnings.push(
+                  `Failed to clean up hidden PostgreSQL template cache for "${stateName}": ${sanitizeDiagnosticText(
+                    err instanceof Error ? err.message : String(err),
+                  )}`,
+                );
+              });
+          }
+        }
+      }
     }
 
-    removed = true;
-    workspaceState = "removed";
-    releasedSlot = wasActive ? existing.slot : null;
-    releasedPorts = wasActive ? { ...existing.ports } : {};
+    // Defer workspace artifact directory removal until after `ops.lock` is released.
+    if (!keepState && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      shouldRemoveArtifactDirAfterUnlock = true;
+    }
 
-    const nextWorkspaces = { ...current.workspaces };
-    delete nextWorkspaces[worktree.workspaceId];
+    // Immediately reload built-in proxy after Phase 2 commit so removed/stopped routes drop out.
+    let proxyReloaded = false;
+    if (snapshotEntry) {
+      const reloadRes = await reloadBuiltinProxyIfRunning(proxyCtx);
+      proxyReloaded = Boolean(reloadRes?.ok);
+    }
 
     return {
-      ...current,
-      workspaces: nextWorkspaces,
-      updated_at: now,
+      worktree,
+      removed,
+      keepState,
+      workspaceState,
+      releasedSlot,
+      releasedPorts,
+      stoppedProcs,
+      tornDownResources,
+      keptResources,
+      unregisteredAliases,
+      proxyReloaded,
+      cleanup,
+      ...(preDownHook ? { preDownHook } : {}),
+      warnings: [...teardownWarnings, ...cleanup.warnings],
     };
-  }, registryOptions);
-
-  // Immediately reload built-in proxy after Phase 2 commit so removed/stopped routes drop out.
-  let proxyReloaded = false;
-  if (snapshotEntry) {
-    const reloadRes = await reloadBuiltinProxyIfRunning(proxyCtx);
-    proxyReloaded = Boolean(reloadRes?.ok);
-  }
-
-  return {
-    worktree,
-    removed,
-    keepState,
-    workspaceState,
-    releasedSlot,
-    releasedPorts,
-    stoppedProcs,
-    tornDownResources,
-    keptResources,
-    unregisteredAliases,
-    proxyReloaded,
-    cleanup,
-    ...(preDownHook ? { preDownHook } : {}),
-    warnings: [...teardownWarnings, ...cleanup.warnings],
   };
+
+  try {
+    if (WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      return await withWorkspaceOpsLock(worktree.workspaceId, executeDown, registryOptions);
+    }
+    return await executeDown();
+  } finally {
+    if (shouldRemoveArtifactDirAfterUnlock && WORKSPACE_ID_PATTERN.test(worktree.workspaceId)) {
+      await removeWorkspaceArtifactDir(worktree.workspaceId, registryOptions).catch(() => {});
+    }
+  }
 }
 
 export interface StatusOptions extends CommonWorkflowOptions {

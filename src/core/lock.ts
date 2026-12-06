@@ -1,7 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { inspectMacOsProcess, readLinuxBootId, readLinuxProcStat } from "./pid-guard.js";
+
+const NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 export const DEFAULT_LOCK_RETRY_MS = 20;
@@ -15,6 +19,64 @@ export interface LockMetadata {
   hostname: string;
   created_at: string;
   created_at_ms: number;
+  boot_id?: string;
+  start_ticks?: string;
+  lstart_utc?: string;
+}
+
+interface SelfProcessStamp {
+  readonly boot_id?: string;
+  readonly start_ticks?: string;
+  readonly lstart_utc?: string;
+}
+
+let cachedSelfStampPromise: Promise<SelfProcessStamp> | null = null;
+
+function getSelfProcessStamp(): Promise<SelfProcessStamp> {
+  if (cachedSelfStampPromise) {
+    return cachedSelfStampPromise;
+  }
+  cachedSelfStampPromise = (async (): Promise<SelfProcessStamp> => {
+    if (process.platform === "linux") {
+      const [bootId, stat] = await Promise.all([readLinuxBootId(), readLinuxProcStat(process.pid)]);
+      return {
+        ...(bootId ? { boot_id: bootId } : {}),
+        ...(stat?.startTicks ? { start_ticks: stat.startTicks } : {}),
+      };
+    }
+    if (process.platform === "darwin") {
+      const info = await inspectMacOsProcess(process.pid).catch(() => null);
+      return info?.lstartUtc ? { lstart_utc: info.lstartUtc } : {};
+    }
+    return {};
+  })().catch(() => ({}));
+  return cachedSelfStampPromise;
+}
+
+async function isLockHolderIdentityAlive(metadata: LockMetadata): Promise<boolean> {
+  if (!isProcessAlive(metadata.pid)) {
+    return false;
+  }
+  if (process.platform === "linux") {
+    if (metadata.boot_id) {
+      const currentBootId = await readLinuxBootId();
+      if (currentBootId && currentBootId !== metadata.boot_id) {
+        return false;
+      }
+    }
+    if (metadata.start_ticks) {
+      const currentStat = await readLinuxProcStat(metadata.pid);
+      if (!currentStat || currentStat.startTicks !== metadata.start_ticks) {
+        return false;
+      }
+    }
+  } else if (process.platform === "darwin" && metadata.lstart_utc) {
+    const info = await inspectMacOsProcess(metadata.pid).catch(() => null);
+    if (!info || info.lstartUtc !== metadata.lstart_utc) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface FileLockOptions {
@@ -107,19 +169,29 @@ function parseLockMetadata(raw: string): LockMetadata | null {
       hostname: candidate.hostname,
       created_at: candidate.created_at,
       created_at_ms: candidate.created_at_ms,
+      ...(typeof candidate.boot_id === "string" ? { boot_id: candidate.boot_id } : {}),
+      ...(typeof candidate.start_ticks === "string" ? { start_ticks: candidate.start_ticks } : {}),
+      ...(typeof candidate.lstart_utc === "string" ? { lstart_utc: candidate.lstart_utc } : {}),
     };
   } catch {
     return null;
   }
 }
 
-function createLockMetadata(hostname: string, now: number = Date.now()): LockMetadata {
+async function createLockMetadata(
+  hostname: string,
+  now: number = Date.now(),
+): Promise<LockMetadata> {
+  const stamp = await getSelfProcessStamp();
   return {
     token: randomUUID(),
     pid: process.pid,
     hostname,
     created_at: new Date(now).toISOString(),
     created_at_ms: now,
+    ...(stamp.boot_id ? { boot_id: stamp.boot_id } : {}),
+    ...(stamp.start_ticks ? { start_ticks: stamp.start_ticks } : {}),
+    ...(stamp.lstart_utc ? { lstart_utc: stamp.lstart_utc } : {}),
   };
 }
 
@@ -172,9 +244,14 @@ async function tryCreateLockFileAtomically(
 async function releaseLockByToken(lockPath: string, expectedToken: string): Promise<void> {
   let raw: string;
   try {
-    raw = await readFile(lockPath, "utf8");
+    const handle = await open(lockPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+    try {
+      raw = await handle.readFile("utf8");
+    } finally {
+      await handle.close().catch(() => {});
+    }
   } catch (error) {
-    if (isErrnoException(error) && error.code === "ENOENT") {
+    if (isErrnoException(error) && (error.code === "ENOENT" || error.code === "ELOOP")) {
       return;
     }
     return;
@@ -211,7 +288,7 @@ async function inspectLock(
 ): Promise<LockInspection> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(lockPath, "r");
+    handle = await open(lockPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
       return { exists: false, stale: false };
@@ -245,9 +322,9 @@ async function inspectLock(
   }
 
   if (metadata.hostname === currentHostname) {
-    // Never reap a lock held by an active process on the same host, regardless
-    // of how long the lock has been held.
-    const alive = isProcessAlive(metadata.pid);
+    // Never reap a lock held by an active process on the same host, while still
+    // detecting PID reuse via boot_id + process start timestamp (start_ticks / lstart_utc).
+    const alive = await isLockHolderIdentityAlive(metadata);
     return {
       exists: true,
       stale: !alive,
@@ -274,15 +351,16 @@ async function tryAcquireReapGuard(
   reapPath: string,
   currentHostname: string,
 ): Promise<LockMetadata | null> {
-  const reapMeta = createLockMetadata(currentHostname);
+  const reapMeta = await createLockMetadata(currentHostname);
   const acquired = await tryCreateLockFileAtomically(reapPath, reapMeta);
   if (acquired) {
     return reapMeta;
   }
 
   // If an existing .reap guard itself is stale (e.g. previous reaper crashed),
-  // move it aside to a unique path before unlinking that unique path, then
-  // attempt to acquire once more.
+  // move it aside to a unique path, verify the moved inode/token actually
+  // matched the stale guard (restoring via link(2) if a live reaper raced in
+  // between inspect and rename), and retry acquisition.
   const reapCheck = await inspectLock(reapPath, REAP_LOCK_STALE_MS, currentHostname);
   if (!reapCheck.exists) {
     const retryAcquired = await tryCreateLockFileAtomically(reapPath, reapMeta);
@@ -301,6 +379,19 @@ async function tryAcquireReapGuard(
       return null;
     }
     throw error;
+  }
+
+  try {
+    const movedRaw = await readFile(deadReapPath, "utf8");
+    const movedMeta = parseLockMetadata(movedRaw);
+    if (movedMeta && movedMeta.token !== reapCheck.metadata?.token) {
+      // A live reaper won the race right before rename; restore it safely.
+      await link(deadReapPath, reapPath).catch(() => {});
+      await unlink(deadReapPath).catch(() => {});
+      return null;
+    }
+  } catch {
+    // Unparseable or vanished dead reap guard; safe to unlink.
   }
   await unlink(deadReapPath).catch(() => {});
 
@@ -375,7 +466,7 @@ export async function acquireFileLock(
   let lastHolder: LockMetadata | undefined;
 
   while (true) {
-    const metadata = createLockMetadata(hostname);
+    const metadata = await createLockMetadata(hostname);
     const created = await tryCreateLockFileAtomically(resolvedLockPath, metadata);
 
     if (created) {

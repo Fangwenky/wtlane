@@ -2,7 +2,7 @@ import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { writeFileAtomic } from "../utils/atomic-file.js";
-import { redactTextLine } from "../utils/redact.js";
+import { hasInlineSecretInCommandArgs, redactTextLine } from "../utils/redact.js";
 import {
   assertValidProcId,
   assertValidWorkspaceId,
@@ -25,6 +25,13 @@ const isoDateTimeSchema = z.string().refine((value) => !Number.isNaN(Date.parse(
   message: "Expected valid ISO-8601 timestamp",
 });
 
+export const processRestartSpecSchema = z
+  .object({
+    executable: z.string().min(1),
+    args: z.array(z.string()),
+  })
+  .strict();
+
 export const processLedgerEntrySchema = z
   .object({
     version: z.literal(PROCESS_LEDGER_VERSION),
@@ -42,10 +49,13 @@ export const processLedgerEntrySchema = z
     mode: processModeSchema,
     log_path: z.string().min(1),
     started_at: isoDateTimeSchema,
+    restartable: z.boolean().optional(),
+    restart_spec: processRestartSpecSchema.optional(),
   })
   .strict();
 
 export type ProcessMode = z.infer<typeof processModeSchema>;
+export type ProcessRestartSpec = z.infer<typeof processRestartSpecSchema>;
 export type ProcessLedgerEntry = z.infer<typeof processLedgerEntrySchema>;
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
@@ -86,9 +96,22 @@ export async function writeProcessLedgerEntry(
   entry: ProcessLedgerEntry,
   options: StatePathOptions = {},
 ): Promise<string> {
+  // Defense-in-depth: never persist `restart_spec` when `restartable === false`
+  // or when inline secrets are detected in the executable/args.
+  const hasSecretSpec =
+    entry.restart_spec !== undefined &&
+    hasInlineSecretInCommandArgs(entry.restart_spec.executable, entry.restart_spec.args);
+  const { restart_spec: rawRestartSpec, ...restEntry } = entry;
   const sanitized: ProcessLedgerEntry = {
-    ...entry,
+    ...restEntry,
     command_display: redactTextLine(entry.command_display),
+    ...(hasSecretSpec || entry.restartable === false
+      ? { restartable: false }
+      : rawRestartSpec !== undefined
+        ? { restartable: entry.restartable ?? true, restart_spec: rawRestartSpec }
+        : entry.restartable !== undefined
+          ? { restartable: entry.restartable }
+          : {}),
   };
   const parsed = processLedgerEntrySchema.parse(sanitized);
   const realProcsDir = await ensureWorkspaceProcsDir(parsed.workspace_id, options);

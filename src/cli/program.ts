@@ -9,57 +9,12 @@ import {
   PROXY_TLS_MODES,
   type ProxyTlsMode,
 } from "../config/constants.js";
-import {
-  ENV_SHELL_FORMATS,
-  type EnvShellFormat,
-  formatEnvForShell,
-} from "../config/env-renderer.js";
-import { loadGlobalConfig } from "../config/global-schema.js";
-import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
-import { runBootstrap } from "../core/bootstrap.js";
-import { runDoctor } from "../core/doctor.js";
-import { runGc } from "../core/gc.js";
-import { followRotatingLog, readTailLines } from "../core/log-rotator.js";
-import {
-  prepareExecContext,
-  runConfigShow,
-  runDown,
-  runEnv,
-  runInit,
-  runStatus,
-  runUp,
-} from "../core/orchestrator.js";
-import {
-  listManagedProcessesWithStatus,
-  listWorkspaceLogCandidates,
-  resolveExecMode,
-  runInteractivePassthroughProcess,
-  runManagedForegroundProcess,
-  startManagedDaemonProcess,
-} from "../core/process-manager.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
-import { runTrust } from "../core/trust.js";
-import { detectWorktree, type WorktreeInfo } from "../core/worktree.js";
-import { runWtAdd, runWtRemove } from "../core/worktree-ops.js";
-import { runClaudeWorktreeCreate, runClaudeWorktreeRemove, runHook } from "../hooks/index.js";
-import { runMcpStdioServer } from "../mcp/index.js";
-import { createDefaultProxyManager, type ProxyContext, readProxyLogs } from "../proxy/index.js";
-import {
-  runSetup,
-  runSetupStatus,
-  runSetupUninstall,
-  type SetupCliRunner,
-} from "../setup/index.js";
-import {
-  ensureControlTowerRunning,
-  type OpenBrowserResult,
-  openBrowserSafely,
-  probePorts,
-  startForegroundUiServer,
-  stopStandaloneUiServer,
-} from "../ui/index.js";
-import { assertValidProcId, resolveGlobalConfigPath } from "../utils/xdg.js";
+import type { WorktreeInfo } from "../core/worktree.js";
+import type { ProxyContext } from "../proxy/types.js";
+import type { SetupCliRunner } from "../setup/types.js";
+import type { OpenBrowserResult } from "../ui/open-browser.js";
 import {
   CliError,
   classifyCliError,
@@ -68,7 +23,8 @@ import {
   formatJsonEnvelope,
   type JsonWorkspaceInfo,
 } from "./output.js";
-import { DEFAULT_TOP_INTERVAL_MS, executeTopCommand } from "./top.js";
+
+const DEFAULT_TOP_INTERVAL_MS = 1_000;
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -225,10 +181,6 @@ function formatResourcesList(resources: Readonly<Record<string, ResourceMetadata
     .join(", ");
 }
 
-function isEnvShellFormat(value: string): value is EnvShellFormat {
-  return (ENV_SHELL_FORMATS as readonly string[]).includes(value);
-}
-
 function formatUptimeSeconds(startedAtIso: string): string {
   const startedMs = Date.parse(startedAtIso);
   if (Number.isNaN(startedMs)) {
@@ -256,11 +208,19 @@ async function tryLoadProxyConfigFromDir(
     domain: DEFAULT_PROXY_DOMAIN,
   };
   try {
+    const [{ detectWorktree }, { resolveEffectiveConfig }] = await Promise.all([
+      import("../core/worktree.js"),
+      import("../config/resolver.js"),
+    ]);
     const wt = await detectWorktree(cwd);
     const resolved = await resolveEffectiveConfig(wt, { env });
     return resolved.config.proxy;
   } catch {
     try {
+      const [{ loadGlobalConfig }, { resolveGlobalConfigPath }] = await Promise.all([
+        import("../config/global-schema.js"),
+        import("../utils/xdg.js"),
+      ]);
       const global = await loadGlobalConfig(resolveGlobalConfigPath({ env }));
       return global.config.proxy;
     } catch {
@@ -380,6 +340,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runInit } = await import("../core/orchestrator.js");
           const result = await runInit({
             cwd: baseCwd,
             global: Boolean(cmdOpts.global),
@@ -538,6 +499,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runUp } = await import("../core/orchestrator.js");
           const result = await runUp({
             worktreePath: cmdOpts.worktree ?? baseCwd,
             configPath: cmdOpts.config,
@@ -658,6 +620,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runDown } = await import("../core/orchestrator.js");
           const stopTimeoutMs =
             cmdOpts.stopTimeout !== undefined
               ? parsePositiveIntOption(cmdOpts.stopTimeout, "--stop-timeout")
@@ -750,6 +713,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: { all?: boolean; worktree?: string; config?: string; json?: boolean }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runStatus } = await import("../core/orchestrator.js");
           const result = await runStatus({
             all: Boolean(cmdOpts.all),
             worktreePath: cmdOpts.worktree ?? baseCwd,
@@ -846,8 +810,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const [{ ENV_SHELL_FORMATS, formatEnvForShell }, { runEnv }] = await Promise.all([
+            import("../config/env-renderer.js"),
+            import("../core/orchestrator.js"),
+          ]);
           const shellFormat = cmdOpts.shell ?? "bash";
-          if (!isEnvShellFormat(shellFormat)) {
+          if (!(ENV_SHELL_FORMATS as readonly string[]).includes(shellFormat)) {
             throw new CliError(
               "INVALID_ARGUMENT",
               `Invalid --shell format "${shellFormat}". Expected one of: ${ENV_SHELL_FORMATS.join(", ")}`,
@@ -882,7 +850,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             );
             writeStdout(formatJsonEnvelope(envelope));
           } else {
-            writeStdout(formatEnvForShell(result.rendered.mergedVars, shellFormat));
+            writeStdout(
+              formatEnvForShell(
+                result.rendered.mergedVars,
+                shellFormat as (typeof ENV_SHELL_FORMATS)[number],
+              ),
+            );
           }
           setExitCode(EXIT_OK);
         } catch (error) {
@@ -954,6 +927,19 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             cmdOpts.stopTimeout !== undefined
               ? parsePositiveIntOption(cmdOpts.stopTimeout, "--stop-timeout")
               : undefined;
+
+          const [
+            { prepareExecContext },
+            {
+              resolveExecMode,
+              runInteractivePassthroughProcess,
+              runManagedForegroundProcess,
+              startManagedDaemonProcess,
+            },
+          ] = await Promise.all([
+            import("../core/orchestrator.js"),
+            import("../core/process-manager.js"),
+          ]);
 
           const execMode = resolveExecMode({
             command,
@@ -1103,6 +1089,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             }
             tlsMode = normalized as ProxyTlsMode;
           }
+          const { createDefaultProxyManager } = await import("../proxy/index.js");
           const manager = createDefaultProxyManager();
           const status = await manager.start(
             {
@@ -1157,6 +1144,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
+        const { createDefaultProxyManager } = await import("../proxy/index.js");
         const manager = createDefaultProxyManager();
         const result = await manager.stop(proxyCtx);
 
@@ -1191,6 +1179,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       const asJson = Boolean(cmdOpts.json);
       try {
         const loadedProxy = await tryLoadProxyConfigFromDir(baseCwd, baseEnv);
+        const { createDefaultProxyManager } = await import("../proxy/index.js");
         const manager = createDefaultProxyManager();
         const status = await manager.status(loadedProxy, proxyCtx);
 
@@ -1237,6 +1226,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { lines?: string }) => {
       try {
         const lines = parsePositiveIntOption(cmdOpts.lines ?? "50", "--lines");
+        const { readProxyLogs } = await import("../proxy/index.js");
         const logs = await readProxyLogs(proxyCtx, lines);
         if (!logs.exists) {
           writeStdout(`No proxy logs found at ${logs.logPath}\n`);
@@ -1266,6 +1256,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: { dryRun?: boolean; all?: boolean; force?: boolean; json?: boolean }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runGc } = await import("../core/gc.js");
           const result = await runGc({
             cwd: baseCwd,
             all: Boolean(cmdOpts.all),
@@ -1383,6 +1374,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: { worktree?: string; config?: string; fix?: boolean; json?: boolean }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runDoctor } = await import("../core/doctor.js");
           const result = await runDoctor({
             worktreePath: cmdOpts.worktree ?? baseCwd,
             configPath: cmdOpts.config,
@@ -1465,7 +1457,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 10. mcp (read-only JSON-RPC 2.0 stdio server, opt-in --allow-up for wtlane_ensure)
+  // 10. mcp (read-only JSON-RPC 2.0 stdio server, opt-in --allow-up / --allow-ops)
   program
     .command("mcp")
     .description(getSubcommandDescription("mcp"))
@@ -1474,11 +1466,17 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "--allow-up",
       "Additionally expose the idempotent wtlane_ensure tool (Primary-State Fuse remains strictly enforced)",
     )
-    .action(async (cmdOpts: { worktree?: string; allowUp?: boolean }) => {
+    .option(
+      "--allow-ops",
+      "Expose controlled operational write tools (wtlane_ensure, wtlane_restart; strictly forbids Primary lane and arbitrary commands)",
+    )
+    .action(async (cmdOpts: { worktree?: string; allowUp?: boolean; allowOps?: boolean }) => {
       try {
+        const { runMcpStdioServer } = await import("../mcp/index.js");
         await runMcpStdioServer({
           cwd: cmdOpts.worktree ?? baseCwd,
-          allowUp: Boolean(cmdOpts.allowUp),
+          allowUp: Boolean(cmdOpts.allowUp || cmdOpts.allowOps),
+          allowOps: Boolean(cmdOpts.allowOps),
           env: baseEnv,
           ...(options.stateDir ? { stateDir: options.stateDir } : {}),
           stderr: writeStderr,
@@ -1501,6 +1499,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { worktree?: string; config?: string; json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
+        const { runConfigShow } = await import("../core/orchestrator.js");
         const { worktree, resolution } = await runConfigShow({
           worktreePath: cmdOpts.worktree ?? baseCwd,
           configPath: cmdOpts.config,
@@ -1612,6 +1611,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             ...(options.homeDir ? { homeDir: options.homeDir } : {}),
             ...(options.setupCliRunner ? { cliRunner: options.setupCliRunner } : {}),
           };
+
+          const { runSetup, runSetupStatus, runSetupUninstall } = await import("../setup/index.js");
 
           if (cmdOpts.status) {
             const status = await runSetupStatus(setupOpts);
@@ -1728,6 +1729,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("claude-session-start")
     .description("Emit read-only wtlane context reminder on Claude Code SessionStart")
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "claude-session-start",
         cwd: baseCwd,
@@ -1748,6 +1750,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("claude-pre-tool")
     .description("Advise (or enforce) wtlane exec wrapping on Claude Code PreToolUse (Bash)")
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "claude-pre-tool",
         cwd: baseCwd,
@@ -1768,6 +1771,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("cursor-before-shell")
     .description("Guard/advise/enforce wtlane exec wrapping on Cursor beforeShellExecution")
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "cursor-before-shell",
         cwd: baseCwd,
@@ -1788,6 +1792,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("codex-pre-tool")
     .description("Guard/advise/enforce wtlane exec wrapping on Codex CLI PreToolUse (Bash)")
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "codex-pre-tool",
         cwd: baseCwd,
@@ -1810,6 +1815,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Guard/advise/enforce wtlane exec wrapping on Gemini CLI BeforeTool (pure JSON stdout)",
     )
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "gemini-before-tool",
         cwd: baseCwd,
@@ -1830,6 +1836,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .command("antigravity-pre-tool")
     .description("Guard/advise/enforce wtlane exec wrapping on Antigravity PreToolUse")
     .action(async () => {
+      const { runHook } = await import("../hooks/runner.js");
       const result = await runHook({
         event: "antigravity-pre-tool",
         cwd: baseCwd,
@@ -1852,6 +1859,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Claude Code WorktreeCreate hook: creates worktree + wtlane up (pure single-line path on stdout)",
     )
     .action(async () => {
+      const { runClaudeWorktreeCreate } = await import("../hooks/worktree-bridge.js");
       const result = await runClaudeWorktreeCreate({
         cwd: baseCwd,
         env: baseEnv,
@@ -1874,6 +1882,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Claude Code WorktreeRemove hook: runs wtlane down and removes the linked worktree",
     )
     .action(async () => {
+      const { runClaudeWorktreeRemove } = await import("../hooks/worktree-bridge.js");
       const result = await runClaudeWorktreeRemove({
         cwd: baseCwd,
         env: baseEnv,
@@ -1940,6 +1949,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         }
 
         try {
+          const { runWtAdd } = await import("../core/worktree-ops.js");
           const result = await runWtAdd({
             targetPath,
             gitArgs: forwardedGitArgs,
@@ -2046,6 +2056,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       ) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runWtRemove } = await import("../core/worktree-ops.js");
           const result = await runWtRemove({
             targetPath,
             cwd: baseCwd,
@@ -2105,6 +2116,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: { interval?: string; once?: boolean; repo?: boolean; json?: boolean }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { executeTopCommand } = await import("./top.js");
           const isTTY = options.isTTY ?? (options.stdout ? false : Boolean(process.stdout.isTTY));
           const result = await executeTopCommand({
             cwd: baseCwd,
@@ -2171,6 +2183,13 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         const isStop = Boolean(cmdOpts.stop);
 
         try {
+          const {
+            ensureControlTowerRunning,
+            openBrowserSafely,
+            startForegroundUiServer,
+            stopStandaloneUiServer,
+          } = await import("../ui/index.js");
+
           if (isStop && isForeground) {
             throw new CliError("INVALID_ARGUMENT", "--stop cannot be combined with --foreground.");
           }
@@ -2325,6 +2344,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runTrust } = await import("../core/trust.js");
           if (cmdOpts.revoke && cmdOpts.status) {
             throw new CliError("INVALID_ARGUMENT", "--revoke cannot be combined with --status.");
           }
@@ -2404,6 +2424,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       async (cmdOpts: { worktree?: string; config?: string; force?: boolean; json?: boolean }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
+          const { runBootstrap } = await import("../core/bootstrap.js");
           const result = await runBootstrap({
             worktreePath: cmdOpts.worktree ?? baseCwd,
             configPath: cmdOpts.config,
@@ -2467,6 +2488,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(async (cmdOpts: { all?: boolean; worktree?: string; json?: boolean }) => {
       const asJson = Boolean(cmdOpts.json);
       try {
+        const [{ runStatus }, { listManagedProcessesWithStatus }, { probePorts }] =
+          await Promise.all([
+            import("../core/orchestrator.js"),
+            import("../core/process-manager.js"),
+            import("../ui/probe.js"),
+          ]);
         const statusRes = await runStatus({
           all: Boolean(cmdOpts.all),
           worktreePath: cmdOpts.worktree ?? baseCwd,
@@ -2596,6 +2623,17 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .action(
       async (cmdOpts: { worktree?: string; proc?: string; tail?: string; follow?: boolean }) => {
         try {
+          const [
+            { detectWorktree },
+            { listWorkspaceLogCandidates },
+            { followRotatingLog, readTailLines },
+            { assertValidProcId },
+          ] = await Promise.all([
+            import("../core/worktree.js"),
+            import("../core/process-manager.js"),
+            import("../core/log-rotator.js"),
+            import("../utils/xdg.js"),
+          ]);
           const tail = parsePositiveIntOption(cmdOpts.tail ?? "100", "--tail");
           const worktree = await detectWorktree(cmdOpts.worktree ?? baseCwd);
           const candidates = await listWorkspaceLogCandidates(worktree.workspaceId, registryOpts);

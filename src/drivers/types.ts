@@ -32,6 +32,7 @@ export interface DockerComposeResourceMeta extends ResourceMetadata {
   readonly override_file?: string;
   readonly compose_files?: string[];
   readonly down_volumes?: boolean;
+  readonly override_sha256?: string;
 }
 
 export type StateTemplateValue = string | Readonly<Record<string, string>>;
@@ -58,6 +59,8 @@ export interface DriverContext {
   readonly slotSize?: number;
   /** Explicit `[ports.services.<name>].env` bindings for child processes such as Docker Compose. */
   readonly portEnvVars?: Readonly<Record<string, string>>;
+  /** Fully rendered workspace environment (available to post-env lifecycle commands). */
+  readonly mergedEnv?: Readonly<Record<string, string>>;
   /** Base environment variables loaded from primary worktree `env.base_files`. */
   readonly baseVars: Readonly<Record<string, string>>;
   /** Host process environment (never dumped directly to `.env` or `registry.json`). */
@@ -70,6 +73,8 @@ export interface DriverContext {
   readonly reservedMeta?: ResourceMetadata;
   /** Allows terminating active connections on a PG template DB on error 55006. */
   readonly forceTerminate?: boolean;
+  /** True when caller explicitly requested `--reset-state` (bypasses hot short-circuits). */
+  readonly resetState?: boolean;
   /** Explicitly removes project-scoped Docker Compose named volumes on teardown (`down --volumes` / `gc`). */
   readonly downVolumes?: boolean;
   /** When true, skips executing repository-declared `migrate_cmd` / `seed_cmd` (e.g. untrusted repo hooks). */
@@ -138,4 +143,16 @@ export interface StateDriver<
     meta: TMeta | undefined,
     ctx: DriverContext,
   ): Promise<Record<string, StateTemplateValue>>;
+  /**
+   * Optional post-env lifecycle runner (`migrate_cmd` / `seed_cmd`) invoked by
+   * the orchestrator AFTER Sync Join + `deliverEnvFile()` so migrations always
+   * observe the freshly rendered `.env` / `.env.local`.
+   */
+  runLifecycleCommands?(
+    name: string,
+    config: TConfig,
+    meta: TMeta,
+    templateVars: Readonly<Record<string, StateTemplateValue>>,
+    ctx: DriverContext,
+  ): Promise<readonly LifecycleCommandExecution[]>;
 }

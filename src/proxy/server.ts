@@ -1,10 +1,11 @@
+import { readFile } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import https from "node:https";
+import type https from "node:https";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { RESERVED_CONTROL_TOWER_HOSTNAME } from "../config/constants.js";
-import { readRegistry } from "../core/registry.js";
-import type { Registry } from "../core/registry-schema.js";
+import type { Registry, WorkspaceRegistryEntry } from "../core/registry-schema.js";
+import { resolveRegistryPath } from "../utils/xdg.js";
 import { type ProxyTelemetrySnapshot, ProxyTelemetryStore } from "./telemetry.js";
 import { formatRouteUrl, type ProxyBackendKind, type ProxyProtocol } from "./types.js";
 
@@ -695,6 +696,44 @@ export interface BuiltinProxyServerOptions {
   readonly tls?: { readonly cert: Buffer | string; readonly key: Buffer | string } | null;
 }
 
+async function readRegistryForProxy(stateDir: string): Promise<Registry> {
+  const registryPath = resolveRegistryPath({ stateDir });
+  let content: string;
+  try {
+    content = await readFile(registryPath, "utf8");
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return { version: 1, workspaces: {}, updated_at: new Date().toISOString() };
+    }
+    throw error;
+  }
+  const parsed: unknown = JSON.parse(content);
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    (parsed as Record<string, unknown>).version !== 1 ||
+    typeof (parsed as Record<string, unknown>).workspaces !== "object" ||
+    (parsed as Record<string, unknown>).workspaces === null ||
+    Array.isArray((parsed as Record<string, unknown>).workspaces)
+  ) {
+    throw new Error(`Invalid registry structure in ${registryPath}`);
+  }
+  const obj = parsed as {
+    version: 1;
+    workspaces: Record<string, WorkspaceRegistryEntry>;
+    updated_at?: string;
+  };
+  return {
+    version: 1,
+    workspaces: obj.workspaces,
+    updated_at: typeof obj.updated_at === "string" ? obj.updated_at : new Date().toISOString(),
+  };
+}
+
 export class BuiltinProxyServer {
   private readonly stateDir: string;
   private readonly port: number;
@@ -705,9 +744,13 @@ export class BuiltinProxyServer {
   private readonly startedAtMs: number;
   private readonly enableControlTower: boolean;
   private readonly protocol: ProxyProtocol;
+  private readonly tlsOptions: {
+    readonly cert: Buffer | string;
+    readonly key: Buffer | string;
+  } | null;
   private controlTowerHandler: EmbeddedControlTowerHandler | null;
   private controlTowerHandlerInit: Promise<EmbeddedControlTowerHandler | null> | null = null;
-  private readonly server: http.Server | https.Server;
+  private server: http.Server | https.Server | null;
   private routesByHost = new Map<string, ProxyMemoryRoute[]>();
   private readonly activeUpgradeSockets = new Set<net.Socket>();
   private actualPort: number;
@@ -722,22 +765,25 @@ export class BuiltinProxyServer {
     const parsedStartedAt = options.startedAt ? Date.parse(options.startedAt) : Number.NaN;
     this.startedAtMs = Number.isFinite(parsedStartedAt) ? parsedStartedAt : Date.now();
     this.enableControlTower = options.enableControlTower !== false;
+    this.tlsOptions = options.tls ?? null;
     this.protocol = options.tls ? "https" : "http";
     this.controlTowerHandler = options.controlTowerHandler ?? null;
     this.telemetry =
       options.telemetry ??
       new ProxyTelemetryStore(options.startedAt ? { startedAt: options.startedAt } : {});
 
-    this.server = options.tls
-      ? https.createServer({ cert: options.tls.cert, key: options.tls.key }, (req, res) => {
-          void this.handleHttpRequest(req, res);
-        })
-      : http.createServer((req, res) => {
-          void this.handleHttpRequest(req, res);
-        });
-    this.server.on("upgrade", (req, socket, head) => {
-      void this.handleUpgrade(req, socket as net.Socket, head);
-    });
+    if (options.tls) {
+      // Defer importing `node:https` until `listen()` so HTTP-only daemons stay lean.
+      this.server = null;
+    } else {
+      const srv = http.createServer((req, res) => {
+        void this.handleHttpRequest(req, res);
+      });
+      srv.on("upgrade", (req, socket, head) => {
+        void this.handleUpgrade(req, socket as net.Socket, head);
+      });
+      this.server = srv;
+    }
   }
 
   get serverProtocol(): ProxyProtocol {
@@ -809,7 +855,7 @@ export class BuiltinProxyServer {
   }
 
   async reloadFromRegistry(): Promise<number> {
-    const registry = await readRegistry({ stateDir: this.stateDir });
+    const registry = await readRegistryForProxy(this.stateDir);
     const nextMap = buildRouteTableFromRegistry(registry);
     this.routesByHost = nextMap;
     return this.getActiveRouteCount();
@@ -820,24 +866,43 @@ export class BuiltinProxyServer {
     return this.getActiveRouteCount();
   }
 
+  private async ensureServer(): Promise<http.Server | https.Server> {
+    if (this.server) {
+      return this.server;
+    }
+    const { default: httpsMod } = await import("node:https");
+    const srv = httpsMod.createServer(
+      { cert: this.tlsOptions?.cert, key: this.tlsOptions?.key },
+      (req, res) => {
+        void this.handleHttpRequest(req, res);
+      },
+    );
+    srv.on("upgrade", (req, socket, head) => {
+      void this.handleUpgrade(req, socket as net.Socket, head);
+    });
+    this.server = srv;
+    return srv;
+  }
+
   async listen(): Promise<number> {
+    const srv = await this.ensureServer();
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => {
-        this.server.removeListener("listening", onListening);
+        srv.removeListener("listening", onListening);
         reject(error);
       };
       const onListening = (): void => {
-        this.server.removeListener("error", onError);
-        const addr = this.server.address();
+        srv.removeListener("error", onError);
+        const addr = srv.address();
         if (addr && typeof addr === "object") {
           this.actualPort = addr.port;
         }
         resolve();
       };
-      this.server.once("error", onError);
-      this.server.once("listening", onListening);
+      srv.once("error", onError);
+      srv.once("listening", onListening);
       // Strictly bind 127.0.0.1 only — never 0.0.0.0.
-      this.server.listen({ host: "127.0.0.1", port: this.port });
+      srv.listen({ host: "127.0.0.1", port: this.port });
     });
     return this.actualPort;
   }
@@ -845,6 +910,10 @@ export class BuiltinProxyServer {
   async closeGracefully(drainTimeoutMs = 3_000): Promise<void> {
     if (this.controlTowerHandler) {
       await this.controlTowerHandler.dispose().catch(() => {});
+    }
+    const srv = this.server;
+    if (!srv) {
+      return;
     }
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -862,15 +931,15 @@ export class BuiltinProxyServer {
           sock.destroy();
         }
         this.activeUpgradeSockets.clear();
-        this.server.closeAllConnections();
+        srv.closeAllConnections();
         finish();
       }, drainTimeoutMs);
       forceTimer.unref();
 
-      this.server.close(() => {
+      srv.close(() => {
         finish();
       });
-      this.server.closeIdleConnections();
+      srv.closeIdleConnections();
     });
   }
 

@@ -259,6 +259,11 @@ export const resourceMetadataSchema = z
     override_file: safeMetadataPathSchema.optional(),
     compose_files: z.array(safeMetadataPathSchema).min(1).optional(),
     down_volumes: z.boolean().optional(),
+    /** SHA-256 fingerprint of Compose inputs + override YAML for hot idempotent short-circuit. */
+    override_sha256: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
     /** Target environment variable name (never the secret value). */
     env_key: z.string().min(1).optional(),
     created_at: isoDateTimeSchema.optional(),

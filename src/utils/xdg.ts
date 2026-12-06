@@ -30,6 +30,10 @@ export const UI_LOG_FILENAME = "ui.log" as const;
 export const WORKSPACE_PROCS_DIRNAME = "procs" as const;
 export const WORKSPACE_LOGS_DIRNAME = "logs" as const;
 export const CERTS_DIRNAME = "certs" as const;
+export const BIN_DIRNAME = "bin" as const;
+export const HOOK_FAST_SH_FILENAME = "wtlane-hook-fast.sh" as const;
+export const WORKSPACE_OPS_LOCK_FILENAME = "ops.lock" as const;
+export const WORKSPACE_AUDIT_LOG_FILENAME = "audit.jsonl" as const;
 
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -400,6 +404,44 @@ export function resolveProxyCertsDir(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), CERTS_DIRNAME);
 }
 
+export function resolveBinDir(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), BIN_DIRNAME);
+}
+
+export function resolveHookFastShPath(options: StatePathOptions = {}): string {
+  return path.join(resolveBinDir(options), HOOK_FAST_SH_FILENAME);
+}
+
+export function resolveWorkspaceOpsLockPath(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_OPS_LOCK_FILENAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace ops lock path for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceAuditLogPath(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_AUDIT_LOG_FILENAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace audit log path for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
 async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<string> {
   const resolved = path.resolve(dirPath);
   let entry: Awaited<ReturnType<typeof lstat>> | null = null;
@@ -410,6 +452,8 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
       throw error;
     }
   }
+
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
 
   if (entry) {
     if (entry.isSymbolicLink()) {
@@ -424,6 +468,12 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
         `Refusing to use directory "${resolved}": path exists and is not a directory`,
       );
     }
+    if (expectedUid !== null && entry.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": owner uid (${entry.uid}) does not match current uid (${expectedUid})`,
+      );
+    }
   } else {
     await mkdir(resolved, { recursive: true, mode });
     const created = await lstat(resolved);
@@ -431,6 +481,12 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
       throw new XdgPathSecurityError(
         resolved,
         `Refusing to use directory "${resolved}": path is a symbolic link or not a directory`,
+      );
+    }
+    if (expectedUid !== null && created.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": owner uid (${created.uid}) does not match current uid (${expectedUid})`,
       );
     }
   }
@@ -477,6 +533,8 @@ export async function ensureSecureNonSymlinkSubdir(
     }
   }
 
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+
   if (entry) {
     if (entry.isSymbolicLink()) {
       throw new XdgPathSecurityError(
@@ -488,6 +546,12 @@ export async function ensureSecureNonSymlinkSubdir(
       throw new XdgPathSecurityError(
         targetPath,
         `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+    if (expectedUid !== null && entry.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": owner uid (${entry.uid}) does not match current uid (${expectedUid})`,
       );
     }
   } else {
@@ -509,6 +573,12 @@ export async function ensureSecureNonSymlinkSubdir(
       throw new XdgPathSecurityError(
         targetPath,
         `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+    if (expectedUid !== null && postStat.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": owner uid (${postStat.uid}) does not match current uid (${expectedUid})`,
       );
     }
   }
@@ -554,6 +624,15 @@ export async function ensureBackupDir(options: StatePathOptions = {}): Promise<s
 export async function ensureProxyCertsDir(options: StatePathOptions = {}): Promise<string> {
   const realStateDir = await ensureStateDir(resolveStateDir(options));
   return ensureSecureNonSymlinkSubdir(realStateDir, CERTS_DIRNAME, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/bin` (`0o700`), rejecting symlinks
+ * via `lstat` and verifying `realpath` ownership strictly under `<stateDir>`.
+ */
+export async function ensureBinDir(options: StatePathOptions = {}): Promise<string> {
+  const realStateDir = await ensureStateDir(resolveStateDir(options));
+  return ensureSecureNonSymlinkSubdir(realStateDir, BIN_DIRNAME, 0o700);
 }
 
 /**
@@ -617,6 +696,8 @@ export async function verifyExistingWorkspaceSubdir(
   const wsDir = resolveWorkspaceArtifactDir(validId, options);
   const leafDir = path.join(wsDir, subdir);
 
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+
   const checkDir = async (dirPath: string): Promise<boolean> => {
     try {
       const st = await lstat(dirPath);
@@ -630,6 +711,12 @@ export async function verifyExistingWorkspaceSubdir(
         throw new XdgPathSecurityError(
           dirPath,
           `Refusing to use directory "${dirPath}": path exists and is not a directory`,
+        );
+      }
+      if (expectedUid !== null && st.uid !== expectedUid) {
+        throw new XdgPathSecurityError(
+          dirPath,
+          `Refusing to use directory "${dirPath}": owner uid (${st.uid}) does not match current uid (${expectedUid})`,
         );
       }
       return true;

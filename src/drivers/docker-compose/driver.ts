@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -1214,6 +1214,151 @@ function buildPrimaryComposeResult(
   };
 }
 
+const VOLATILE_ENV_KEYS_FOR_COMPOSE_HASH = new Set([
+  "PWD",
+  "OLDPWD",
+  "SHLVL",
+  "_",
+  "TERM_SESSION_ID",
+  "SSH_AUTH_SOCK",
+]);
+
+/**
+ * Returns true if `up_args` requests actions that MUST bypass the hot
+ * `override_sha256` short-circuit (`--build`, `--force-recreate`, `--pull=always`).
+ */
+export function hasComposeHotBypassArgs(upArgs: readonly string[]): boolean {
+  for (let i = 0; i < upArgs.length; i += 1) {
+    const arg = (upArgs[i] ?? "").trim().toLowerCase();
+    if (arg === "--build" || arg === "--force-recreate" || arg === "--pull=always") {
+      return true;
+    }
+    if (arg === "--pull" && (upArgs[i + 1] ?? "").trim().toLowerCase() === "always") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint over all input Compose file
+ * contents, the rendered wtlane override YAML, configured profiles, `up_args`,
+ * sanitized `childEnv` digest, worktree `.env` content (if present), and
+ * flattened `compose config` JSON (when `extends`/`include` are used).
+ */
+export async function computeComposeOverrideSha256(params: {
+  readonly resolvedComposeFiles: readonly string[];
+  readonly overrideContent: string;
+  readonly profiles: readonly string[];
+  readonly upArgs: readonly string[];
+  readonly childEnv?: Readonly<Record<string, string | undefined>>;
+  readonly worktreePath?: string;
+  readonly flattenedConfigJson?: string;
+}): Promise<string> {
+  const hash = createHash("sha256");
+  const fileContents = await Promise.all(
+    params.resolvedComposeFiles.map(async (filePath) => {
+      try {
+        return await readFile(filePath, "utf8");
+      } catch {
+        return "";
+      }
+    }),
+  );
+  for (let i = 0; i < params.resolvedComposeFiles.length; i += 1) {
+    hash.update(`file:${params.resolvedComposeFiles[i] ?? ""}\0`);
+    hash.update(fileContents[i] ?? "");
+    hash.update("\0");
+  }
+  hash.update(`override:\0${params.overrideContent}\0`);
+  hash.update(`profiles:\0${params.profiles.join(",")}\0`);
+  hash.update(`up_args:\0${params.upArgs.join("\0")}\0`);
+
+  if (params.flattenedConfigJson !== undefined) {
+    hash.update(`flattened:\0${params.flattenedConfigJson}\0`);
+  }
+
+  if (params.worktreePath) {
+    try {
+      const dotEnv = await readFile(path.join(params.worktreePath, ".env"), "utf8");
+      hash.update(`dotenv:\0${dotEnv}\0`);
+    } catch {
+      hash.update("dotenv:\0\0");
+    }
+  }
+
+  if (params.childEnv) {
+    const sortedKeys = Object.keys(params.childEnv)
+      .filter((k) => !VOLATILE_ENV_KEYS_FOR_COMPOSE_HASH.has(k))
+      .sort((a, b) => a.localeCompare(b));
+    hash.update("child_env:\0");
+    for (const k of sortedKeys) {
+      const v = params.childEnv[k];
+      if (v !== undefined) {
+        hash.update(`${k}=${v}\0`);
+      }
+    }
+  }
+
+  return hash.digest("hex");
+}
+
+function resolveActiveProfileServices(
+  allServices: readonly string[],
+  serviceProfiles: Readonly<Record<string, readonly string[]>> | undefined,
+  activeProfiles: readonly string[],
+): string[] {
+  if (!serviceProfiles) {
+    return [...allServices];
+  }
+  const activeSet = new Set(activeProfiles);
+  return allServices.filter((svc) => {
+    const svcProfs = serviceProfiles[svc];
+    if (!svcProfs || svcProfs.length === 0) {
+      return true;
+    }
+    return svcProfs.some((p) => activeSet.has(p));
+  });
+}
+
+function areAllDeclaredServicesRunningHealthy(
+  containers: readonly ComposeContainerStatus[],
+  declaredServices: readonly string[],
+  serviceReplicas: Readonly<Record<string, number>> = {},
+): boolean {
+  const nonOneOff = containers.filter((c) => !c.oneOff);
+  if (declaredServices.length === 0) {
+    return false;
+  }
+  if (nonOneOff.length === 0) {
+    return false;
+  }
+  const runningHealthyCount = new Map<string, number>();
+  for (const container of nonOneOff) {
+    // With `ps -a`, ANY exited/dead/restarting/unhealthy/starting container invalidates hot skip.
+    if (container.state !== "running") {
+      return false;
+    }
+    if (container.health === "unhealthy" || container.health === "starting") {
+      return false;
+    }
+    if (container.service) {
+      runningHealthyCount.set(
+        container.service,
+        (runningHealthyCount.get(container.service) ?? 0) + 1,
+      );
+    }
+  }
+  for (const svc of declaredServices) {
+    const requiredReplicas = Math.max(1, serviceReplicas[svc] ?? 1);
+    const actual = runningHealthyCount.get(svc) ?? 0;
+    if (actual < requiredReplicas) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export class DockerComposeDriver
   implements StateDriver<DockerComposeStateConfig, DockerComposeResourceMeta>
 {
@@ -1387,6 +1532,68 @@ export class DockerComposeDriver
       workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
+    const childEnv = buildComposeChildEnv(projectName, ctx, remappedPorts.wtlanePortEnvVars);
+
+    const overrideSha256 = await computeComposeOverrideSha256({
+      resolvedComposeFiles: analysis.resolvedComposeFiles,
+      overrideContent: writtenOverride.content,
+      profiles: config.profiles,
+      upArgs: config.up_args,
+      childEnv,
+      worktreePath: ctx.worktreePath,
+      flattenedConfigJson: analysis.flattenedConfigJson,
+    });
+
+    // Hot idempotent short-circuit:
+    // - Disabled on `--reset-state`, `--build`, `--force-recreate`, `--pull=always`,
+    //   or when `extends`/`include` could not be flattened authoritatively.
+    // - Uses `ps -a --format json`, filters active services by `config.profiles`,
+    //   and requires every active service to have >= `serviceReplicas[svc]` healthy
+    //   running containers with zero exited/unhealthy containers.
+    const hotShortCircuitAllowed =
+      !ctx.resetState &&
+      !hasComposeHotBypassArgs(config.up_args) &&
+      (!analysis.hasExtendsOrInclude || analysis.usedFlattenedConfig);
+
+    let skippedHotUp = false;
+    if (
+      hotShortCircuitAllowed &&
+      existingComposeMeta?.override_sha256 &&
+      existingComposeMeta.override_sha256 === overrideSha256
+    ) {
+      try {
+        const activeServices = resolveActiveProfileServices(
+          analysis.serviceNames,
+          analysis.serviceProfiles,
+          config.profiles,
+        );
+        const psRes = await this.runner(
+          "docker",
+          ["compose", "-p", projectName, "ps", "-a", "--format", "json"],
+          {
+            cwd: ctx.worktreePath,
+            env: {
+              ...sanitizedHostEnv,
+              COMPOSE_PROJECT_NAME: projectName,
+            },
+            timeoutMs: 15_000,
+          },
+        );
+        const allContainers = parseComposePsOutput(psRes.stdout);
+        if (
+          areAllDeclaredServicesRunningHealthy(
+            allContainers,
+            activeServices,
+            analysis.serviceReplicas,
+          )
+        ) {
+          skippedHotUp = true;
+        }
+      } catch {
+        // Fall through to normal `docker compose up -d` on any ps error.
+      }
+    }
+
     const useStateDir = ctx.artifactStorage === "state-dir" && Boolean(ctx.workspaceArtifactDir);
     const args: string[] = useStateDir
       ? ["compose", "--project-directory", ctx.worktreePath, "-p", projectName]
@@ -1400,68 +1607,68 @@ export class DockerComposeDriver
     }
     args.push("up", ...ensureDetachUpArgs(config.up_args));
 
-    const childEnv = buildComposeChildEnv(projectName, ctx, remappedPorts.wtlanePortEnvVars);
+    if (!skippedHotUp) {
+      try {
+        await this.runner("docker", args, {
+          cwd: ctx.worktreePath,
+          env: childEnv,
+          timeoutMs: 180_000,
+        });
+      } catch (error) {
+        const originalError = new DriverError(
+          "COMPOSE_OPERATION_FAILED",
+          "docker-compose",
+          `Failed to start Docker Compose project "${projectName}" for state "${name}": ${formatSanitizedError(error)}`,
+          { stateName: name, cause: error },
+        );
 
-    try {
-      await this.runner("docker", args, {
-        cwd: ctx.worktreePath,
-        env: childEnv,
-        timeoutMs: 180_000,
-      });
-    } catch (error) {
-      const originalError = new DriverError(
-        "COMPOSE_OPERATION_FAILED",
-        "docker-compose",
-        `Failed to start Docker Compose project "${projectName}" for state "${name}": ${formatSanitizedError(error)}`,
-        { stateName: name, cause: error },
-      );
-
-      // Best-effort rollback ONLY for brand-new stacks; never tear down a pre-existing stack.
-      if (!existingComposeMeta) {
-        try {
-          const requiredPrefix = config.project_name_prefix.trim().toLowerCase();
-          if (
-            projectName.startsWith(WTLANE_DB_PREFIX) &&
-            projectName.startsWith(requiredPrefix) &&
-            COMPOSE_PROJECT_NAME_PATTERN.test(projectName) &&
-            projectName.length <= COMPOSE_MAX_PROJECT_NAME_LENGTH
-          ) {
-            await assertProjectContainersManaged({
-              projectName,
-              runner: this.runner,
-              env: sanitizedHostEnv,
-              stateName: name,
-            });
-            await this.runner(
-              "docker",
-              ["compose", "-p", projectName, "down", "-v", "--remove-orphans"],
-              {
-                cwd: ctx.worktreePath,
-                env: {
-                  ...sanitizedHostEnv,
-                  COMPOSE_PROJECT_NAME: projectName,
+        // Best-effort rollback ONLY for brand-new stacks; never tear down a pre-existing stack.
+        if (!existingComposeMeta) {
+          try {
+            const requiredPrefix = config.project_name_prefix.trim().toLowerCase();
+            if (
+              projectName.startsWith(WTLANE_DB_PREFIX) &&
+              projectName.startsWith(requiredPrefix) &&
+              COMPOSE_PROJECT_NAME_PATTERN.test(projectName) &&
+              projectName.length <= COMPOSE_MAX_PROJECT_NAME_LENGTH
+            ) {
+              await assertProjectContainersManaged({
+                projectName,
+                runner: this.runner,
+                env: sanitizedHostEnv,
+                stateName: name,
+              });
+              await this.runner(
+                "docker",
+                ["compose", "-p", projectName, "down", "-v", "--remove-orphans"],
+                {
+                  cwd: ctx.worktreePath,
+                  env: {
+                    ...sanitizedHostEnv,
+                    COMPOSE_PROJECT_NAME: projectName,
+                  },
+                  timeoutMs: 60_000,
                 },
-                timeoutMs: 60_000,
-              },
-            );
+              );
+            }
+          } catch {
+            // Swallow secondary rollback errors so the original failure is preserved.
           }
-        } catch {
-          // Swallow secondary rollback errors so the original failure is preserved.
+          try {
+            await cleanupComposeOverrideFile({
+              worktreePath: ctx.worktreePath,
+              overrideFile: writtenOverride.path,
+              stateName: name,
+              artifactStorage: ctx.artifactStorage,
+              workspaceArtifactDir: ctx.workspaceArtifactDir,
+            });
+          } catch {
+            // Swallow secondary cleanup errors so the original failure is preserved.
+          }
         }
-        try {
-          await cleanupComposeOverrideFile({
-            worktreePath: ctx.worktreePath,
-            overrideFile: writtenOverride.path,
-            stateName: name,
-            artifactStorage: ctx.artifactStorage,
-            workspaceArtifactDir: ctx.workspaceArtifactDir,
-          });
-        } catch {
-          // Swallow secondary cleanup errors so the original failure is preserved.
-        }
-      }
 
-      throw originalError;
+        throw originalError;
+      }
     }
 
     const meta: DockerComposeResourceMeta = {
@@ -1470,6 +1677,7 @@ export class DockerComposeDriver
       override_file: writtenOverride.path,
       compose_files: [...config.compose_files],
       down_volumes: config.volumes.down_volumes,
+      override_sha256: overrideSha256,
     };
 
     const warnings = analysis.warnings.map(formatComposeFinding);
@@ -1614,7 +1822,7 @@ export class DockerComposeDriver
       return buildPrimaryComposeResult(config, ctx);
     }
     const teardownResult = await this.runTeardownInternal(name, config, meta, ctx, true);
-    const provisioned = await this.provision(name, config, ctx);
+    const provisioned = await this.provision(name, config, { ...ctx, resetState: true });
     const mergedWarnings = [...(teardownResult.warnings ?? []), ...(provisioned.warnings ?? [])];
     return mergedWarnings.length > 0 ? { ...provisioned, warnings: mergedWarnings } : provisioned;
   }

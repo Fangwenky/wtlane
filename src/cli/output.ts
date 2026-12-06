@@ -5,11 +5,9 @@ import {
   ManagedBlockError,
   UnmanagedEnvFileError,
 } from "../config/env-renderer.js";
-import { ConfigValidationError } from "../config/errors.js";
 import { LockTimeoutError } from "../core/lock.js";
 import { PortAllocationError } from "../core/ports.js";
 import { PrimaryFuseError, sanitizeDiagnosticText } from "../core/primary-fuse.js";
-import { RegistrySecurityError } from "../core/registry-schema.js";
 import { GitWorktreeError } from "../core/worktree.js";
 import { DriverError } from "../drivers/errors.js";
 import { ProxyError } from "../proxy/errors.js";
@@ -100,11 +98,17 @@ export function classifyCliError(error: unknown): {
       exitCode: 1,
     };
   }
-  if (error instanceof ConfigValidationError) {
+  if (
+    error instanceof Error &&
+    error.name === "ConfigValidationError" &&
+    "issues" in error &&
+    Array.isArray((error as { issues?: unknown }).issues)
+  ) {
+    const cfgErr = error as Error & { issues: unknown[]; sourcePath?: string };
     return {
       code: "CONFIG_INVALID",
-      message: error.message,
-      details: { issues: error.issues, source_path: error.sourcePath },
+      message: cfgErr.message,
+      details: { issues: cfgErr.issues, source_path: cfgErr.sourcePath },
       exitCode: 1,
     };
   }
@@ -173,11 +177,17 @@ export function classifyCliError(error: unknown): {
       exitCode: 1,
     };
   }
-  if (error instanceof RegistrySecurityError) {
+  if (
+    error instanceof Error &&
+    error.name === "RegistrySecurityError" &&
+    "path" in error &&
+    typeof (error as { path?: unknown }).path === "string"
+  ) {
+    const regErr = error as Error & { path: string };
     return {
       code: "REGISTRY_SECURITY_VIOLATION",
-      message: error.message,
-      details: { path: error.path },
+      message: regErr.message,
+      details: { path: regErr.path },
       exitCode: 1,
     };
   }

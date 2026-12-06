@@ -571,9 +571,10 @@ describe("wtlane setup (isolated sandbox)", () => {
     expect(claudeSettings.permissions).toEqual({ allow: ["Read"] });
     expect(claudeSettings.hooks.SessionStart).toHaveLength(2);
     expect(claudeSettings.hooks.PreToolUse).toHaveLength(2);
+    const expectedWrapper = path.join(sb.stateDir, "bin", "wtlane-hook-fast.sh");
     expect(claudeSettings.hooks.PreToolUse[1]).toEqual({
       matcher: "Bash",
-      hooks: [{ type: "command", command: "wtlane hook claude-pre-tool" }],
+      hooks: [{ type: "command", command: `${expectedWrapper} claude-pre-tool` }],
     });
 
     const cursorHooks = JSON.parse(
@@ -581,7 +582,7 @@ describe("wtlane setup (isolated sandbox)", () => {
     );
     expect(cursorHooks.hooks.beforeShellExecution).toEqual([
       { command: "echo user-cursor-hook" },
-      { command: "wtlane hook cursor-before-shell" },
+      { command: `${expectedWrapper} cursor-before-shell` },
     ]);
 
     // Uninstall removes only wtlane hook entries and keeps all user hooks intact

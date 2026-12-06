@@ -34,7 +34,12 @@ Before starting servers or opening browser tabs, inspect the worktree lane:
   - `wtlane_env({ cwd })` — deterministic ports, `.localhost` URLs, and strictly redacted env vars.
   - `wtlane_routes({ cwd })` — active `.localhost` routes, TLS/HTTP protocol, and proxy status.
   - `wtlane_doctor({ cwd })` — 6-category diagnostics (including monorepo sub-package hardcoded port warnings).
-  - `wtlane_ensure({ cwd })` — opt-in (`wtlane mcp --allow-up`); idempotent `up` with Primary-State Fuse enforced.
+  - `wtlane_ps({ cwd })` — managed processes (PID/PGID/RSS/uptime), listening ports, and unmanaged ports.
+  - `wtlane_logs({ cwd, tail, errors_only, grep })` — redacted rotating stdout/stderr log tail for the lane.
+  - `wtlane_traffic({ cwd, status_gte, limit })` — recent proxy HTTP/WS status & latency telemetry (no query/headers).
+  - `wtlane_recent_errors({ cwd, window_sec })` — ±2000ms correlated proxy 5xx + stderr stack traces.
+  - `wtlane_ensure({ cwd })` — opt-in (`wtlane mcp --allow-up` / `--allow-ops`); idempotent `up` with Primary-State Fuse enforced.
+  - `wtlane_restart({ cwd, proc_id })` — opt-in (`wtlane mcp --allow-ops`); safe PGID restart strictly from stored `restart_spec` (linked worktrees only, forbids primary & inline-secret commands).
 - **CLI JSON fallback**:
   - `wtlane status --json`
   - `wtlane env --json`
@@ -95,7 +100,9 @@ wtlane gc --all                                # Reclaim orphaned resources acro
 | Inspect active `.localhost` URLs  | `wtlane_routes({ cwd })`           | `wtlane proxy status --json`                          |
 | Diagnose repo & sub-package ports | `wtlane_doctor({ cwd })`           | `wtlane doctor --json`                                |
 | Run foreground / daemon / TTY     | —                                  | `wtlane exec -- <cmd>` / `wtlane exec --daemon -- <c>` |
-| Inspect managed processes & logs  | —                                  | `wtlane ps` / `wtlane logs --follow`                  |
+| Inspect managed processes & logs  | `wtlane_ps` / `wtlane_logs`        | `wtlane ps` / `wtlane logs --follow`                  |
+| Inspect 5xx traffic & stack traces | `wtlane_traffic` / `wtlane_recent_errors` | —                                                |
+| Restart managed lane process      | `wtlane_restart({ cwd, proc_id })` | — (requires `wtlane mcp --allow-ops`)                 |
 | Approve repo hooks / re-bootstrap | —                                  | `wtlane trust` / `wtlane bootstrap`                   |
 | Auto-isolate DB/Compose (sidecar) | —                                  | `wtlane init --global --auto-isolate`                 |
 | Opt-in Claude / Cursor bridges    | —                                  | `wtlane init --with-claude` / `wtlane init --with-cursor` |

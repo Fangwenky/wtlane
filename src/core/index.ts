@@ -1,4 +1,13 @@
 export {
+  type AppendWorkspaceAuditInput,
+  type AuditOutcome,
+  appendWorkspaceAuditEvent,
+  assertSafeWorkspaceAuditTarget,
+  readWorkspaceAuditEvents,
+  redactAuditValue,
+  type WorkspaceAuditEvent,
+} from "./audit.js";
+export {
   type BootstrapCommandRunner,
   type BootstrapDepsResult,
   type BootstrapHookExecution,
@@ -34,6 +43,24 @@ export {
   type LoopbackBindResult,
   runDoctor,
 } from "./doctor.js";
+export {
+  type CorrelatedErrorKind,
+  type CorrelatedHttpSummary,
+  type CorrelatedLaneError,
+  type CorrelatedProcessSummary,
+  collectAndCorrelateLaneErrors,
+  correlateLaneErrors,
+  DEFAULT_ERROR_LOOKBACK_SEC,
+  DEFAULT_RECENT_ERRORS_LIMIT,
+  ERROR_CORRELATION_WINDOW_MS,
+  type ErrorLogSource,
+  extractLogErrorBlocks,
+  extractTimestampMsFromLogLine,
+  filterErrorLogLines,
+  type LogErrorBlock,
+  MAX_RECENT_ERRORS_LIMIT,
+  MAX_STACK_EXCERPT_LINES,
+} from "./error-correlator.js";
 export {
   checkPathAccess,
   type GcCleanedWorkspace,
@@ -74,6 +101,13 @@ export {
   readTailLines,
 } from "./log-rotator.js";
 export {
+  acquireWorkspaceOpsLock,
+  DEFAULT_OPS_LOCK_STALE_MS,
+  DEFAULT_OPS_LOCK_TIMEOUT_MS,
+  type WorkspaceOpsLockOptions,
+  withWorkspaceOpsLock,
+} from "./ops-lock.js";
+export {
   type CommonWorkflowOptions,
   type ConfigShowResult,
   type DownOptions,
@@ -103,6 +137,17 @@ export {
   WORKTRUNK_HOOKS_SNIPPET,
 } from "./orchestrator.js";
 export {
+  assertHiddenTemplateDbAllowed,
+  buildHiddenTemplateDbName,
+  buildHiddenTemplateRepoPrefix,
+  cleanupRepoHiddenTemplateDbs,
+  detectPgServerVersionNum,
+  dropHiddenTemplateDb,
+  type EnsureHiddenTemplateResult,
+  ensureHiddenTemplateDb,
+  WTLANE_HIDDEN_TEMPLATE_PREFIX,
+} from "./pg-template-cache.js";
+export {
   type CapturedProcessIdentity,
   captureProcessIdentity,
   computeCommandFingerprint,
@@ -113,6 +158,7 @@ export {
   isTrackedProcessAlive,
   listLinuxProcessGroupMembers,
   listMacOsProcessGroupMembers,
+  measurePgidRssBytes,
   normalizeMacOsLstart,
   type ParsedLinuxProcStat,
   type ParsedMacOsPsEntry,
@@ -121,6 +167,7 @@ export {
   type ProcessGroupMemberSample,
   type ProcessIdentityRecord,
   parseLinuxProcStat,
+  parseLinuxStatmRssBytes,
   parseMacOsPsGroupOutput,
   parseMacOsPsSingleOutput,
   readLinuxBootId,
@@ -169,16 +216,19 @@ export {
   PROCESS_LEDGER_VERSION,
   type ProcessLedgerEntry,
   type ProcessMode,
+  type ProcessRestartSpec,
   type PruneStaleProcessEntriesResult,
   processLedgerEntrySchema,
   processModeSchema,
   processPlatformSchema,
+  processRestartSpecSchema,
   pruneStaleProcessEntries,
   readProcessLedgerEntry,
   writeProcessLedgerEntry,
 } from "./process-ledger.js";
 export {
   buildManagedChildEnv,
+  buildRestartLedgerFields,
   type ExecExecutionMode,
   INTERACTIVE_COMMAND_WHITELIST,
   INTERACTIVE_REPL_BINARIES,
