@@ -55,21 +55,11 @@ const ESC = String.fromCharCode(0x1b);
 
 const BEARER_TOKEN_PATTERN = /\bbearer\s+[a-z0-9._~+/=-]{8,}/i;
 const BEARER_TOKEN_REPLACE_PATTERN = /(\bbearer\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/gi;
-const AUTH_HEADER_BEARER_REPLACE_PATTERN = new RegExp(
-  `(\\bauthorization\\s*[:=]\\s*bearer\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
-  "gi",
-);
 const AUTH_HEADER_BASIC_PATTERN = /\bauthorization\s*[:=]\s*basic\s+[a-z0-9+/=]{4,}/i;
-const AUTH_HEADER_BASIC_REPLACE_PATTERN = new RegExp(
-  `(\\bauthorization\\s*[:=]\\s*basic\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
-  "gi",
-);
-const AUTH_HEADER_GENERIC_REPLACE_PATTERN = new RegExp(
-  `(\\bauthorization\\s*[:=]\\s*[A-Za-z][A-Za-z0-9._-]{1,31}\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
-  "gi",
-);
+const AUTH_HEADER_PREFIX_PATTERN =
+  /(\bauthorization\s*[:=]\s*)(["']?)([A-Za-z][A-Za-z0-9._-]{1,31})([ \t]+)/gi;
 const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
-const ALREADY_REDACTED_AUTH_SCHEME_PATTERN = /^(?:[A-Za-z][A-Za-z0-9._-]*)\s+\[REDACTED\]$/i;
+const ALREADY_REDACTED_AUTH_SCHEME_PATTERN = /^(?:[A-Za-z][A-Za-z0-9._-]{1,31})\s+\[REDACTED\]$/i;
 
 const KNOWN_SECRET_TOKEN_PREFIX_PATTERN =
   /(?:^|[\s"'`=:,;([{/<])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?=$|[\s"'`,;)\]}/>?&#])/i;
@@ -81,9 +71,9 @@ const KNOWN_SECRET_TOKEN_REPLACE_PATTERN = new RegExp(
 
 // Matches `KEY=VALUE`, `KEY="VALUE"`, `KEY='VALUE'`, `"KEY": "VALUE"`, `KEY: VALUE`
 // for sensitive env/log key names while leaving non-sensitive keys and already-redacted
-// `[REDACTED]` / `Bearer [REDACTED]` / `Basic [REDACTED]` values untouched.
+// `[REDACTED]` / `<Scheme> [REDACTED]` values untouched.
 const SENSITIVE_KV_LINE_PATTERN = new RegExp(
-  `(^|[\\s,;{([|]|${ESC}\\[[0-9;]*m)(["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\\2(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|(\\[REDACTED\\]|(?:[Bb][Ee][Aa][Rr][Ee][Rr]|[Bb][Aa][Ss][Ii][Cc])\\s+\\[REDACTED\\]|[^\\s,;'"\`\\)\\]}|${ESC}]+))`,
+  `(^|[\\s,;{([|]|${ESC}\\[[0-9;]*m)(["']?)([A-Za-z_][A-Za-z0-9_-]{1,63})\\2(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|(\\[REDACTED\\]|(?:[A-Za-z][A-Za-z0-9._-]{1,31})\\s+\\[REDACTED\\]|[^\\s,;'"\`\\)\\]}|${ESC}]+))`,
   "g",
 );
 
@@ -148,24 +138,254 @@ function redactColonUserPassPair(value: string): {
   };
 }
 
-// Matches `--flag val`, `-flag val`, `--flag=val`, `-flag=val` (name length >= 2)
-// inside arbitrary log lines or `bash -c "..."` command strings.
-const GENERIC_CLI_FLAG_VALUE_PATTERN = new RegExp(
-  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(--?[A-Za-z][A-Za-z0-9_-]{1,63})(\\s+|=)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|&${ESC}]+))`,
+// Matches only CLI flag tokens (`--flag` or `-flag`, name length >= 2) followed
+// by whitespace or `=`. Values are consumed ONLY when `isSensitiveCliFlagName(flag)`
+// is true so unknown boolean flags (e.g. `--verbose --db-password Secret`) never
+// swallow the following sensitive flag.
+const CLI_FLAG_TOKEN_PATTERN = new RegExp(
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(--?[A-Za-z][A-Za-z0-9_-]{1,63})(?=[ \\t=])`,
   "g",
 );
+const CLI_VALUE_DELIM_PATTERN = new RegExp(`[\\s,;'"\`\\)\\]}|&${ESC}]`);
 
 // Matches `curl -u user:pass`, `--user user:pass`, `--user=user:pass`, `-uuser:pass`
-// inside arbitrary lines or `bash -c "..."` strings.
+// in strictly linear time (pre-colon classes exclude `:` to prevent ReDoS) and
+// preserves `[REDACTED]` intact across repeated redaction rounds.
 const CURL_USER_FLAG_PATTERN = new RegExp(
-  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u|--user)(\\s+|=)(?:"([^"\\r\\n]*:[^"\\r\\n]*)"|'([^'\\r\\n]*:[^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|&${ESC}]*:[^\\s,;'"\`\\)\\]}|&${ESC}]+))`,
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u|--user)(\\s+|=)(?:"([^"\\r\\n:]*:[^"\\r\\n]*)"|'([^'\\r\\n:]*:[^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|&:${ESC}]*:(?:\\[REDACTED\\]|[^\\s,;'"\`\\)\\]}|&${ESC}]+)))`,
   "gi",
 );
 
 const CURL_ATTACHED_SHORT_USER_PATTERN = new RegExp(
-  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u)([^\\s,;'"\`\\)\\]}|&:${ESC}]*):([^\\s,;'"\`\\)\\]}|&${ESC}]+)`,
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u)([^\\s,;'"\`\\)\\]}|&:${ESC}]*):(\\[REDACTED\\]|[^\\s,;'"\`\\)\\]}|&${ESC}]+)`,
   "g",
 );
+
+const AUTH_SINGLE_TOKEN_STOP_PATTERN = new RegExp(`[\\s,;'"\`\\)\\]}|${ESC}]`);
+const AUTH_KV_FIRST_PARAM_PATTERN = new RegExp(
+  `^[A-Za-z0-9._-]+\\s*=\\s*(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;'"\`\\)\\]}|${ESC}]+)`,
+);
+const AUTH_KV_CONT_PARAM_PATTERN = new RegExp(
+  `^(?:[ \\t]*,[ \\t]*|[ \\t]+)[A-Za-z0-9._-]+\\s*=\\s*(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;'"\`\\)\\]}|${ESC}]+)`,
+);
+
+/**
+ * Redacts `Authorization: <scheme> <credentials>` headers across Bearer, Basic,
+ * Token, Digest, AWS4-HMAC-SHA256, and any custom scheme while staying 100%
+ * idempotent across repeated passes and avoiding O(n²) backtracking.
+ */
+function redactAuthorizationHeadersInLine(input: string): string {
+  AUTH_HEADER_PREFIX_PATTERN.lastIndex = 0;
+  let match = AUTH_HEADER_PREFIX_PATTERN.exec(input);
+  if (match === null) {
+    return input;
+  }
+
+  let out = "";
+  let cursor = 0;
+
+  while (match !== null) {
+    const matchStart = match.index;
+    if (matchStart < cursor) {
+      match = AUTH_HEADER_PREFIX_PATTERN.exec(input);
+      continue;
+    }
+
+    const prefix = match[1] ?? "";
+    const quote = match[2] ?? "";
+    const scheme = match[3] ?? "";
+    const spaces = match[4] ?? " ";
+    const credStart = matchStart + match[0].length;
+
+    if (quote.length > 0) {
+      // Quoted header value: scan to the matching closing quote on the same line.
+      let endIdx = credStart;
+      while (endIdx < input.length && input[endIdx] !== "\r" && input[endIdx] !== "\n") {
+        if (input[endIdx] === "\\" && endIdx + 1 < input.length) {
+          endIdx += 2;
+          continue;
+        }
+        if (input[endIdx] === quote) {
+          break;
+        }
+        endIdx += 1;
+      }
+      const credVal = input.slice(credStart, endIdx);
+      const hasClosingQuote = endIdx < input.length && input[endIdx] === quote;
+      const nextPos = hasClosingQuote ? endIdx + 1 : endIdx;
+
+      if (credVal.length > 0 && credVal !== REDACTED_PLACEHOLDER && credVal !== "***") {
+        out += input.slice(cursor, matchStart);
+        out += `${prefix}${quote}${scheme}${spaces}${REDACTED_PLACEHOLDER}${hasClosingQuote ? quote : ""}`;
+        cursor = nextPos;
+      }
+      AUTH_HEADER_PREFIX_PATTERN.lastIndex = nextPos;
+      match = AUTH_HEADER_PREFIX_PATTERN.exec(input);
+      continue;
+    }
+
+    // Unquoted header value: skip already-redacted `[REDACTED]` cleanly.
+    if (
+      input.startsWith(REDACTED_PLACEHOLDER, credStart) &&
+      (credStart + REDACTED_PLACEHOLDER.length === input.length ||
+        AUTH_SINGLE_TOKEN_STOP_PATTERN.test(input[credStart + REDACTED_PLACEHOLDER.length] ?? ""))
+    ) {
+      AUTH_HEADER_PREFIX_PATTERN.lastIndex = credStart + REDACTED_PLACEHOLDER.length;
+      match = AUTH_HEADER_PREFIX_PATTERN.exec(input);
+      continue;
+    }
+
+    const schemeLower = scheme.toLowerCase();
+    let credEnd = credStart;
+
+    if (schemeLower === "bearer" || schemeLower === "basic") {
+      while (credEnd < input.length && !AUTH_SINGLE_TOKEN_STOP_PATTERN.test(input[credEnd] ?? "")) {
+        credEnd += 1;
+      }
+    } else {
+      // Structured or generic schemes (`Token`, `Digest`, `AWS4-HMAC-SHA256`, etc.):
+      // consume first `key=val` parameter or single token, then any contiguous
+      // comma/space-separated `key=val` parameters (stopping before `;`, `)`, `}`, `]`, `|`, ESC, EOL).
+      const rest = input.slice(credStart);
+      const firstKv = AUTH_KV_FIRST_PARAM_PATTERN.exec(rest);
+      if (firstKv) {
+        credEnd = credStart + firstKv[0].length;
+        while (credEnd < input.length) {
+          const nextKv = AUTH_KV_CONT_PARAM_PATTERN.exec(input.slice(credEnd));
+          if (!nextKv) {
+            break;
+          }
+          credEnd += nextKv[0].length;
+        }
+      } else {
+        while (
+          credEnd < input.length &&
+          !AUTH_SINGLE_TOKEN_STOP_PATTERN.test(input[credEnd] ?? "")
+        ) {
+          credEnd += 1;
+        }
+      }
+    }
+
+    if (credEnd > credStart) {
+      const credVal = input.slice(credStart, credEnd);
+      if (credVal !== REDACTED_PLACEHOLDER && credVal !== "***") {
+        out += input.slice(cursor, credStart);
+        out += REDACTED_PLACEHOLDER;
+        cursor = credEnd;
+      }
+      AUTH_HEADER_PREFIX_PATTERN.lastIndex = credEnd;
+    }
+
+    match = AUTH_HEADER_PREFIX_PATTERN.exec(input);
+  }
+
+  if (cursor === 0) {
+    return input;
+  }
+  return out + input.slice(cursor);
+}
+
+/**
+ * Scans CLI flags linearly and consumes/redacts the following value ONLY when
+ * `isSensitiveCliFlagName(flag)` is true, preventing boolean flags such as
+ * `--verbose`, `--silent`, or `--dry-run` from swallowing adjacent secret flags.
+ */
+function redactSensitiveCliFlagsInLine(input: string): string {
+  CLI_FLAG_TOKEN_PATTERN.lastIndex = 0;
+  let match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+  if (match === null) {
+    return input;
+  }
+
+  let out = "";
+  let cursor = 0;
+
+  while (match !== null) {
+    const matchStart = match.index;
+    const flag = match[2] ?? "";
+    const afterFlag = matchStart + match[0].length;
+
+    if (matchStart < cursor || !isSensitiveCliFlagName(flag)) {
+      match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+      continue;
+    }
+
+    let valStart = afterFlag;
+    if (input[valStart] === "=") {
+      valStart += 1;
+    } else {
+      while (valStart < input.length && (input[valStart] === " " || input[valStart] === "\t")) {
+        valStart += 1;
+      }
+    }
+
+    if (valStart >= input.length || input[valStart] === "\r" || input[valStart] === "\n") {
+      match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+      continue;
+    }
+
+    const firstChar = input[valStart];
+    if (firstChar === '"' || firstChar === "'") {
+      let endQuote = valStart + 1;
+      while (endQuote < input.length && input[endQuote] !== "\r" && input[endQuote] !== "\n") {
+        if (input[endQuote] === firstChar) {
+          break;
+        }
+        endQuote += 1;
+      }
+      if (endQuote < input.length && input[endQuote] === firstChar) {
+        const inner = input.slice(valStart + 1, endQuote);
+        if (inner.length > 0 && inner !== REDACTED_PLACEHOLDER && inner !== "***") {
+          out += input.slice(cursor, valStart + 1);
+          out += REDACTED_PLACEHOLDER;
+          cursor = endQuote;
+        }
+        CLI_FLAG_TOKEN_PATTERN.lastIndex = endQuote + 1;
+      }
+      match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+      continue;
+    }
+
+    // Bare token: skip already-redacted `[REDACTED]` or `***` so 2nd pass is 100% idempotent.
+    if (
+      input.startsWith(REDACTED_PLACEHOLDER, valStart) &&
+      (valStart + REDACTED_PLACEHOLDER.length === input.length ||
+        CLI_VALUE_DELIM_PATTERN.test(input[valStart + REDACTED_PLACEHOLDER.length] ?? ""))
+    ) {
+      CLI_FLAG_TOKEN_PATTERN.lastIndex = valStart + REDACTED_PLACEHOLDER.length;
+      match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+      continue;
+    }
+    if (
+      input.startsWith("***", valStart) &&
+      (valStart + 3 === input.length || CLI_VALUE_DELIM_PATTERN.test(input[valStart + 3] ?? ""))
+    ) {
+      CLI_FLAG_TOKEN_PATTERN.lastIndex = valStart + 3;
+      match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+      continue;
+    }
+
+    let valEnd = valStart;
+    while (valEnd < input.length && !CLI_VALUE_DELIM_PATTERN.test(input[valEnd] ?? "")) {
+      valEnd += 1;
+    }
+
+    if (valEnd > valStart) {
+      out += input.slice(cursor, valStart);
+      out += REDACTED_PLACEHOLDER;
+      cursor = valEnd;
+      CLI_FLAG_TOKEN_PATTERN.lastIndex = valEnd;
+    }
+
+    match = CLI_FLAG_TOKEN_PATTERN.exec(input);
+  }
+
+  if (cursor === 0) {
+    return input;
+  }
+  return out + input.slice(cursor);
+}
 
 function normalizeKeyForSensitivityCheck(key: string): string {
   return key
@@ -298,9 +518,7 @@ function redactNonUriSecretsInLine(input: string): string {
     out = out.replace(PEM_PRIVATE_KEY_REPLACE_PATTERN, REDACTED_PLACEHOLDER);
   }
 
-  out = out.replace(AUTH_HEADER_BASIC_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
-  out = out.replace(AUTH_HEADER_BEARER_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
-  out = out.replace(AUTH_HEADER_GENERIC_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
+  out = redactAuthorizationHeadersInLine(out);
   out = out.replace(BEARER_TOKEN_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
 
   out = out.replace(BASIC_TOKEN_CANDIDATE_PATTERN, (full, candidate: string) => {
@@ -353,33 +571,7 @@ function redactNonUriSecretsInLine(input: string): string {
     },
   );
 
-  out = out.replace(
-    GENERIC_CLI_FLAG_VALUE_PATTERN,
-    (
-      full,
-      lead: string,
-      flag: string,
-      sep: string,
-      dblVal: string | undefined,
-      sglVal: string | undefined,
-      bareVal: string | undefined,
-    ) => {
-      if (!isSensitiveCliFlagName(flag)) {
-        return full;
-      }
-      const rawVal = dblVal ?? sglVal ?? bareVal ?? "";
-      if (rawVal.length === 0 || rawVal === REDACTED_PLACEHOLDER || rawVal === "***") {
-        return full;
-      }
-      if (dblVal !== undefined) {
-        return `${lead}${flag}${sep}"${REDACTED_PLACEHOLDER}"`;
-      }
-      if (sglVal !== undefined) {
-        return `${lead}${flag}${sep}'${REDACTED_PLACEHOLDER}'`;
-      }
-      return `${lead}${flag}${sep}${REDACTED_PLACEHOLDER}`;
-    },
-  );
+  out = redactSensitiveCliFlagsInLine(out);
 
   out = out.replace(
     SENSITIVE_KV_LINE_PATTERN,

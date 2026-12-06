@@ -824,8 +824,9 @@ compose_files = ["docker-compose.yml"]
     );
     expect(res.checks.find((c) => c.id === "network.loopback_ipv4")?.severity).toBe("pass");
 
-    // Host Compose control env vars were stripped before invoking docker / docker compose.
-    expect(capturedDockerEnvs.length).toBe(2);
+    // Host Compose control env vars were stripped before invoking docker / docker compose
+    // (across both driver checks and runGc dry-run label scanning).
+    expect(capturedDockerEnvs.length).toBeGreaterThanOrEqual(2);
     for (const env of capturedDockerEnvs) {
       expect(env?.COMPOSE_FILE).toBeUndefined();
       expect(env?.COMPOSE_PATH_SEPARATOR).toBeUndefined();

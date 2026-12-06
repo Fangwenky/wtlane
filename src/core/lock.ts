@@ -1,8 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { inspectMacOsProcess, readLinuxBootId, readLinuxProcStat } from "./pid-guard.js";
+
+const NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
 
 export const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 export const DEFAULT_LOCK_RETRY_MS = 20;
@@ -241,9 +244,14 @@ async function tryCreateLockFileAtomically(
 async function releaseLockByToken(lockPath: string, expectedToken: string): Promise<void> {
   let raw: string;
   try {
-    raw = await readFile(lockPath, "utf8");
+    const handle = await open(lockPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
+    try {
+      raw = await handle.readFile("utf8");
+    } finally {
+      await handle.close().catch(() => {});
+    }
   } catch (error) {
-    if (isErrnoException(error) && error.code === "ENOENT") {
+    if (isErrnoException(error) && (error.code === "ENOENT" || error.code === "ELOOP")) {
       return;
     }
     return;
@@ -280,7 +288,7 @@ async function inspectLock(
 ): Promise<LockInspection> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(lockPath, "r");
+    handle = await open(lockPath, fsConstants.O_RDONLY | NOFOLLOW_FLAG);
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
       return { exists: false, stale: false };

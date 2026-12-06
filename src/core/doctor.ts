@@ -481,6 +481,7 @@ async function runGitChecks(params: {
   readonly registryOptions: RegistryOptions;
   readonly hostEnv: NodeJS.ProcessEnv;
   readonly proxyManager: ProxyManager;
+  readonly dockerRunner: ComposeCommandRunner;
 }): Promise<DoctorCheck[]> {
   const {
     worktree,
@@ -492,6 +493,7 @@ async function runGitChecks(params: {
     registryOptions,
     hostEnv,
     proxyManager,
+    dockerRunner,
   } = params;
   const checks: DoctorCheck[] = [];
 
@@ -658,6 +660,7 @@ async function runGitChecks(params: {
       registry: registryOptions,
       env: hostEnv,
       proxyManager,
+      dockerRunner,
     });
     if (gcDry.orphans.length > 0) {
       const slugs = gcDry.orphans.map((o) => o.slug).join(", ");
@@ -2176,6 +2179,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       registryOptions,
       hostEnv,
       proxyManager,
+      dockerRunner,
     };
 
     let gitChecks: DoctorCheck[];

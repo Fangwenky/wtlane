@@ -39,6 +39,7 @@ import { sanitizeDiagnosticText } from "./primary-fuse.js";
 import { type StoppedProcessSummary, stopWorkspaceProcesses } from "./process-manager.js";
 import { type RegistryOptions, readRegistryLocked, updateRegistry } from "./registry.js";
 import type {
+  Registry,
   ResourceMetadata,
   RouteRegistryEntry,
   WorkspaceRegistryEntry,
@@ -707,6 +708,91 @@ async function tryLoadPrimaryConfigAndBaseVars(
   return { config, baseVars, artifactStorage };
 }
 
+async function cleanupOrphanRepoHiddenTemplates(params: {
+  readonly currentWorktree: WorktreeInfo | null;
+  readonly registry: Registry;
+  readonly driverRegistry: DriverRegistry;
+  readonly hostEnv: NodeJS.ProcessEnv;
+  readonly configDir?: string;
+  readonly homeDir?: string;
+  readonly warnings: string[];
+}): Promise<void> {
+  const { currentWorktree, registry, driverRegistry, hostEnv, configDir, homeDir, warnings } =
+    params;
+  if (!currentWorktree) {
+    return;
+  }
+  const remainingNonPrimary = Object.values(registry.workspaces).filter(
+    (w) =>
+      w.repo_common_dir === currentWorktree.gitCommonDir &&
+      w.worktree_path !== currentWorktree.primaryWorktreePath,
+  );
+  if (remainingNonPrimary.length > 0) {
+    return;
+  }
+  try {
+    const resolvedCfg = await resolveEffectiveConfig(currentWorktree, {
+      env: hostEnv,
+      configDir,
+      homeDir,
+    });
+    const hiddenPgStates = Object.entries(resolvedCfg.config.state).filter(
+      ([, stateCfg]) => stateCfg.driver === "postgres" && stateCfg.hidden_template,
+    );
+    if (hiddenPgStates.length === 0) {
+      return;
+    }
+    const pgDriver = driverRegistry.get("postgres", "postgres");
+    if (
+      !("cleanupRepoHiddenTemplates" in pgDriver) ||
+      typeof (pgDriver as { cleanupRepoHiddenTemplates?: unknown }).cleanupRepoHiddenTemplates !==
+        "function"
+    ) {
+      return;
+    }
+    const baseVars = await loadBaseEnvFiles(
+      currentWorktree.primaryWorktreePath,
+      resolvedCfg.config.env.base_files,
+    );
+    for (const [stateName, stateCfg] of hiddenPgStates) {
+      if (stateCfg.driver !== "postgres") {
+        continue;
+      }
+      await (
+        pgDriver as {
+          cleanupRepoHiddenTemplates: (
+            name: string,
+            config: typeof stateCfg,
+            ctx: DriverContext,
+          ) => Promise<string[]>;
+        }
+      )
+        .cleanupRepoHiddenTemplates(stateName, stateCfg, {
+          projectName: resolvedCfg.config.project.name,
+          workspaceId: currentWorktree.workspaceId,
+          slug: currentWorktree.baseSlug,
+          slot: 0,
+          worktreePath: currentWorktree.path,
+          primaryWorktreePath: currentWorktree.primaryWorktreePath,
+          repoCommonDir: currentWorktree.gitCommonDir,
+          isPrimary: false,
+          baseVars,
+          hostEnv,
+          registry,
+        })
+        .catch((err) => {
+          warnings.push(
+            `Failed to clean up hidden PostgreSQL template cache for "${stateName}": ${sanitizeDiagnosticText(
+              err instanceof Error ? err.message : String(err),
+            )}`,
+          );
+        });
+    }
+  } catch {
+    // Ignore missing/unresolvable repo config during best-effort PG template cache GC.
+  }
+}
+
 export async function runGc(options: GcOptions = {}): Promise<GcResult> {
   const hostEnv = options.env ?? process.env;
   const driverRegistry = options.driverRegistry ?? createDefaultDriverRegistry();
@@ -923,6 +1009,18 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
           failures: labelFailures,
         })
       : { dockerOrphans: [], cleanedDockerOrphans: [] };
+
+    // P1-5: Even when registry has 0 orphans, clean up orphan hidden PG template
+    // cache DBs (`wtlane_tpl_<repoHash8>_*`) when zero non-primary lanes remain.
+    await cleanupOrphanRepoHiddenTemplates({
+      currentWorktree,
+      registry: registrySnapshot,
+      driverRegistry,
+      hostEnv,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      warnings,
+    });
 
     return {
       currentWorktree,
@@ -1236,68 +1334,15 @@ export async function runGc(options: GcOptions = {}): Promise<GcResult> {
 
   // P1-5: Clean up orphan hidden PostgreSQL template cache DBs (`wtlane_tpl_<repoHash8>_*`)
   // when the current repository has zero remaining non-primary lanes after GC.
-  if (currentWorktree) {
-    const remainingNonPrimary = Object.values(latestRegistryAfterGc.workspaces).filter(
-      (w) =>
-        w.repo_common_dir === currentWorktree.gitCommonDir &&
-        w.worktree_path !== currentWorktree.primaryWorktreePath,
-    );
-    if (remainingNonPrimary.length === 0) {
-      try {
-        const resolvedCfg = await resolveEffectiveConfig(currentWorktree, {
-          env: hostEnv,
-          configDir: options.configDir,
-          homeDir: options.homeDir,
-        });
-        const pgDriver = driverRegistry.get("postgres", "postgres");
-        if (
-          "cleanupRepoHiddenTemplates" in pgDriver &&
-          typeof (pgDriver as { cleanupRepoHiddenTemplates?: unknown })
-            .cleanupRepoHiddenTemplates === "function"
-        ) {
-          const baseVars = await loadBaseEnvFiles(
-            currentWorktree.primaryWorktreePath,
-            resolvedCfg.config.env.base_files,
-          );
-          for (const [stateName, stateCfg] of Object.entries(resolvedCfg.config.state)) {
-            if (stateCfg.driver === "postgres" && stateCfg.hidden_template) {
-              await (
-                pgDriver as {
-                  cleanupRepoHiddenTemplates: (
-                    name: string,
-                    config: typeof stateCfg,
-                    ctx: DriverContext,
-                  ) => Promise<string[]>;
-                }
-              )
-                .cleanupRepoHiddenTemplates(stateName, stateCfg, {
-                  projectName: resolvedCfg.config.project.name,
-                  workspaceId: currentWorktree.workspaceId,
-                  slug: currentWorktree.baseSlug,
-                  slot: 0,
-                  worktreePath: currentWorktree.path,
-                  primaryWorktreePath: currentWorktree.primaryWorktreePath,
-                  repoCommonDir: currentWorktree.gitCommonDir,
-                  isPrimary: false,
-                  baseVars,
-                  hostEnv,
-                  registry: latestRegistryAfterGc,
-                })
-                .catch((err) => {
-                  warnings.push(
-                    `Failed to clean up hidden PostgreSQL template cache for "${stateName}": ${sanitizeDiagnosticText(
-                      err instanceof Error ? err.message : String(err),
-                    )}`,
-                  );
-                });
-            }
-          }
-        }
-      } catch {
-        // Ignore missing/unresolvable repo config during best-effort PG template cache GC.
-      }
-    }
-  }
+  await cleanupOrphanRepoHiddenTemplates({
+    currentWorktree,
+    registry: latestRegistryAfterGc,
+    driverRegistry,
+    hostEnv,
+    configDir: options.configDir,
+    homeDir: options.homeDir,
+    warnings,
+  });
 
   // Notify running built-in proxy so dropped orphan routes disappear immediately.
   let proxyReloaded = false;

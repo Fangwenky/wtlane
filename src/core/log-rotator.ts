@@ -103,15 +103,24 @@ async function readTailWindowText(
       }
       totalRead += bytesRead;
     }
-    let text = buf.subarray(0, totalRead).toString("utf8");
+    let slice = buf.subarray(0, totalRead);
     const truncatedStart = startOffset > 0;
     if (truncatedStart) {
-      // Drop the leading partial line that was cut mid-line by the byte window.
-      const firstNewline = text.indexOf("\n");
-      if (firstNewline !== -1) {
-        text = text.slice(firstNewline + 1);
+      // Find the first newline directly in raw bytes to drop the leading partial line.
+      // When no newline exists (single line > window), skip leading UTF-8 continuation
+      // bytes (0b10xxxxxx) so decoding starts on a valid codepoint boundary without U+FFFD.
+      const firstNewlineByte = slice.indexOf(0x0a);
+      if (firstNewlineByte !== -1) {
+        slice = slice.subarray(firstNewlineByte + 1);
+      } else {
+        let utf8Start = 0;
+        while (utf8Start < slice.length && ((slice[utf8Start] ?? 0) & 0xc0) === 0x80) {
+          utf8Start += 1;
+        }
+        slice = slice.subarray(utf8Start);
       }
     }
+    const text = slice.toString("utf8");
     return { text, fileSize, truncatedStart };
   } finally {
     await handle.close().catch(() => {});
@@ -284,20 +293,24 @@ export async function readTailLines(logPath: string, tail = 200): Promise<ReadTa
   }
 
   // Bounded EOF byte window: read from the active file first and only touch
-  // `<logPath>.1` if the active file did not already satisfy `limit` lines.
+  // `<logPath>.1` if the active file was NOT truncated at window start and did
+  // not already satisfy `limit` lines (prevents splicing older rotated lines across
+  // an unread time gap in the active file).
   const maxWindowBytes = Math.min(DEFAULT_MAX_LOG_BYTES, Math.max(64 * 1024, limit * 1024));
   let activeText = "";
   let activeLineCount = 0;
+  let activeTruncatedStart = false;
 
   if (activeExists) {
     const activeWindow = await readTailWindowText(resolved, maxWindowBytes);
     totalBytes = (rotatedStat?.size ?? 0) + activeWindow.fileSize;
     activeText = activeWindow.text;
+    activeTruncatedStart = activeWindow.truncatedStart;
     activeLineCount = splitLinesPreservingContent(activeText).length;
   }
 
   let rotatedText = "";
-  if (rotatedExists && activeLineCount < limit) {
+  if (!activeTruncatedStart && rotatedExists && activeLineCount < limit) {
     const remainingLines = limit - activeLineCount;
     const rotatedWindowBytes = Math.min(
       DEFAULT_MAX_LOG_BYTES,

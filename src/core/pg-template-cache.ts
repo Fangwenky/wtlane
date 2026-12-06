@@ -247,8 +247,13 @@ export async function cleanupRepoHiddenTemplateDbs(
     if (!dbName.startsWith(repoPrefix) || !HIDDEN_TEMPLATE_IDENT_PATTERN.test(dbName)) {
       continue;
     }
-    await dropHiddenTemplateDb(client, dbName, stateName, versionNum);
-    dropped.push(dbName);
+    await client.query("SELECT pg_advisory_lock(hashtext($1))", [dbName]);
+    try {
+      await dropHiddenTemplateDb(client, dbName, stateName, versionNum);
+      dropped.push(dbName);
+    } finally {
+      await client.query("SELECT pg_advisory_unlock(hashtext($1))", [dbName]).catch(() => {});
+    }
   }
 
   return dropped;

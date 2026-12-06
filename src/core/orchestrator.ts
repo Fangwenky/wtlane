@@ -1055,10 +1055,10 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       // Step 7: Phase 2 (short lock + optimistic concurrency guard): commit final active workspace entry.
       await updateRegistry((current) => {
         const currentWs = current.workspaces[worktree.workspaceId];
-        if (currentWs && currentWs.updated_at !== phase1ReservationTimestamp) {
+        if (!currentWs || currentWs.updated_at !== phase1ReservationTimestamp) {
           throw new CliError(
             "REGISTRY_CONFLICT",
-            `Workspace "${slug}" was modified concurrently during wtlane up; retry the operation.`,
+            `Workspace "${slug}" was modified or removed concurrently during wtlane up; retry the operation.`,
           );
         }
         return {
@@ -1362,14 +1362,24 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
 
     // Phase 2 (short lock): commit final removal or `state: "stopped"` record.
     let removed = false;
-    let workspaceState: "removed" | "stopped" | "unregistered" = "unregistered";
+    const downOutcome: {
+      workspaceState: "removed" | "stopped" | "unregistered";
+      remainingNonPrimaryRepoLanes: number | null;
+    } = {
+      workspaceState: "unregistered",
+      remainingNonPrimaryRepoLanes: null,
+    };
     let releasedSlot: number | null = null;
     let releasedPorts: Record<string, number> = {};
-    let remainingNonPrimaryRepoLanes = 0;
 
     await updateRegistry((current) => {
       const existing = current.workspaces[worktree.workspaceId];
       if (!existing) {
+        downOutcome.remainingNonPrimaryRepoLanes = Object.values(current.workspaces).filter(
+          (w) =>
+            w.repo_common_dir === worktree.gitCommonDir &&
+            w.worktree_path !== worktree.primaryWorktreePath,
+        ).length;
         return current;
       }
 
@@ -1379,7 +1389,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
 
       if (keepState && hasResources) {
         removed = wasActive;
-        workspaceState = "stopped";
+        downOutcome.workspaceState = "stopped";
         releasedSlot = wasActive ? existing.slot : null;
         releasedPorts = wasActive ? { ...existing.ports } : {};
 
@@ -1396,7 +1406,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
           ...current.workspaces,
           [worktree.workspaceId]: stoppedEntry,
         };
-        remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
+        downOutcome.remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
           (w) =>
             w.repo_common_dir === worktree.gitCommonDir &&
             w.worktree_path !== worktree.primaryWorktreePath,
@@ -1410,13 +1420,13 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
       }
 
       removed = true;
-      workspaceState = "removed";
+      downOutcome.workspaceState = "removed";
       releasedSlot = wasActive ? existing.slot : null;
       releasedPorts = wasActive ? { ...existing.ports } : {};
 
       const nextWorkspaces = { ...current.workspaces };
       delete nextWorkspaces[worktree.workspaceId];
-      remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
+      downOutcome.remainingNonPrimaryRepoLanes = Object.values(nextWorkspaces).filter(
         (w) =>
           w.repo_common_dir === worktree.gitCommonDir &&
           w.worktree_path !== worktree.primaryWorktreePath,
@@ -1429,17 +1439,32 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
       };
     }, registryOptions);
 
-    // P1-5: When the last non-primary lane of a repository is torn down (without --keep-state),
-    // clean up any hidden PG template cache DBs (`wtlane_tpl_<repoHash8>_*`) for this repo.
-    if (!worktree.isPrimary && !keepState && remainingNonPrimaryRepoLanes === 0 && resolved) {
-      const pgDriver = driverRegistry.get("postgres", "postgres");
-      if (
-        "cleanupRepoHiddenTemplates" in pgDriver &&
-        typeof (pgDriver as { cleanupRepoHiddenTemplates?: unknown }).cleanupRepoHiddenTemplates ===
-          "function"
-      ) {
-        for (const [stateName, stateCfg] of Object.entries(resolved.config.state)) {
-          if (stateCfg.driver === "postgres" && stateCfg.hidden_template) {
+    const workspaceState = downOutcome.workspaceState;
+
+    // P1-5: When the last registered non-primary lane of a repository is removed
+    // (without --keep-state), clean up any hidden PG template cache DBs (`wtlane_tpl_<repoHash8>_*`)
+    // for this repo. Never trigger on unregistered worktrees or when active lanes remain.
+    if (
+      !worktree.isPrimary &&
+      !keepState &&
+      downOutcome.workspaceState === "removed" &&
+      downOutcome.remainingNonPrimaryRepoLanes === 0 &&
+      resolved
+    ) {
+      const hiddenPgStates = Object.entries(resolved.config.state).filter(
+        ([, stateCfg]) => stateCfg.driver === "postgres" && stateCfg.hidden_template,
+      );
+      if (hiddenPgStates.length > 0) {
+        const pgDriver = driverRegistry.get("postgres", "postgres");
+        if (
+          "cleanupRepoHiddenTemplates" in pgDriver &&
+          typeof (pgDriver as { cleanupRepoHiddenTemplates?: unknown })
+            .cleanupRepoHiddenTemplates === "function"
+        ) {
+          for (const [stateName, stateCfg] of hiddenPgStates) {
+            if (stateCfg.driver !== "postgres") {
+              continue;
+            }
             await (
               pgDriver as {
                 cleanupRepoHiddenTemplates: (
