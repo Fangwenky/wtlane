@@ -10,11 +10,13 @@ import {
   type ProxyTlsMode,
 } from "../config/constants.js";
 import type { ProxyConfig } from "../config/schema.js";
+import type { GhPrMetadataFetcher } from "../core/pr.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import type { WorktreeInfo } from "../core/worktree.js";
 import type { ProxyContext } from "../proxy/types.js";
 import type { SetupCliRunner } from "../setup/types.js";
 import type { OpenBrowserResult } from "../ui/open-browser.js";
+import { renderTopLevelHelp } from "./help.js";
 import {
   CliError,
   classifyCliError,
@@ -23,6 +25,8 @@ import {
   formatJsonEnvelope,
   type JsonWorkspaceInfo,
 } from "./output.js";
+import type { PickerStdinLike } from "./picker.js";
+import type { SelfHealDecision } from "./self-heal.js";
 
 const DEFAULT_TOP_INTERVAL_MS = 1_000;
 
@@ -124,6 +128,22 @@ export const CLI_SUBCOMMANDS: readonly SubcommandDefinition[] = [
     description:
       "Read or follow redacted rotating logs captured from managed processes in this worktree",
   },
+  {
+    name: "go",
+    description: "Create or switch to an isolated lane, run up, and optionally launch a command",
+  },
+  {
+    name: "pr",
+    description: "Launch or tear down an isolated preview lane for a GitHub pull request",
+  },
+  {
+    name: "snap",
+    description: "Snapshot or roll back the lane's isolated database (scheduled for v0.5.0 M3)",
+  },
+  {
+    name: "shell-init",
+    description: "Emit zero-eval shell integration for automatic lane cd and prompt badge",
+  },
 ] as const;
 
 export const UNIMPLEMENTED_SUBCOMMANDS: readonly string[] = [] as const;
@@ -137,9 +157,12 @@ export interface CreateProgramOptions {
   stateDir?: string;
   homeDir?: string;
   isTTY?: boolean;
+  stdin?: PickerStdinLike;
   setupCliRunner?: SetupCliRunner;
   hookStdin?: string;
   openBrowserFn?: (url: string) => Promise<OpenBrowserResult>;
+  selfHealPromptFn?: (promptText: string) => Promise<SelfHealDecision>;
+  ghFetcher?: GhPrMetadataFetcher;
 }
 
 function toWorkspaceInfo(worktree: WorktreeInfo | null, slug?: string): JsonWorkspaceInfo | null {
@@ -268,6 +291,29 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     }
   };
 
+  const resolveAutoInjectPortEnabled = async (
+    portInjectFlag: boolean | undefined,
+  ): Promise<boolean> => {
+    if (portInjectFlag === false) {
+      return false;
+    }
+    try {
+      const [{ loadGlobalConfig }, { resolveGlobalConfigPath }] = await Promise.all([
+        import("../config/global-schema.js"),
+        import("../utils/xdg.js"),
+      ]);
+      const loadedGlobal = await loadGlobalConfig(
+        resolveGlobalConfigPath({
+          env: baseEnv,
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        }),
+      );
+      return loadedGlobal.config.exec?.auto_inject_port !== false;
+    } catch {
+      return true;
+    }
+  };
+
   const handleCommandError = (
     commandName: string,
     asJson: boolean,
@@ -289,6 +335,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
   };
 
   const program = new Command();
+  let capturedGoExecTokens: string[] | null = null;
 
   program
     .name("wtlane")
@@ -296,10 +343,18 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       "Declarative runtime resource, port, database & Docker Compose isolation orchestrator for parallel git worktrees",
     )
     .version(pkg.version, "-V, --version", "Output the current wtlane version")
+    .option("--all", "With --help, show all plumbing commands")
     .enablePositionalOptions()
     .configureOutput({
       writeOut: writeStdout,
       writeErr: writeStderr,
+    });
+
+  program.helpInformation = () =>
+    renderTopLevelHelp({
+      all: Boolean(program.opts().all),
+      env: baseEnv,
+      isTTY: options.isTTY,
     });
 
   const getSubcommandDescription = (name: string): string =>
@@ -499,19 +554,30 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       }) => {
         const asJson = Boolean(cmdOpts.json);
         try {
-          const { runUp } = await import("../core/orchestrator.js");
-          const result = await runUp({
-            worktreePath: cmdOpts.worktree ?? baseCwd,
-            configPath: cmdOpts.config,
-            registry: registryOpts,
-            env: baseEnv,
-            resetState: Boolean(cmdOpts.resetState),
-            noProxy: cmdOpts.proxy === false,
-            forceTerminate: Boolean(cmdOpts.forceTerminate),
-            unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
-            skipBootstrap: Boolean(cmdOpts.skipBootstrap),
-            nonInteractive: Boolean(cmdOpts.nonInteractive),
-          });
+          const { runUpWithPrimaryDbSelfHeal } = await import("./self-heal.js");
+          const result = await runUpWithPrimaryDbSelfHeal(
+            {
+              worktreePath: cmdOpts.worktree ?? baseCwd,
+              configPath: cmdOpts.config,
+              registry: registryOpts,
+              env: baseEnv,
+              resetState: Boolean(cmdOpts.resetState),
+              noProxy: cmdOpts.proxy === false,
+              forceTerminate: Boolean(cmdOpts.forceTerminate),
+              unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+              skipBootstrap: Boolean(cmdOpts.skipBootstrap),
+              nonInteractive: Boolean(cmdOpts.nonInteractive),
+            },
+            {
+              isTTY: options.isTTY,
+              nonInteractive: Boolean(cmdOpts.nonInteractive),
+              asJson,
+              env: baseEnv,
+              ...(options.stdin ? { stdin: options.stdin } : {}),
+              writeStderr,
+              ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+            },
+          );
 
           emitWarnings(result.warnings);
           const workspace = toWorkspaceInfo(result.worktree, result.slug);
@@ -864,14 +930,18 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       },
     );
 
-  // 6. exec
+  // 6. exec (with `run` alias)
   program
     .command("exec")
+    .alias("run")
     .description(getSubcommandDescription("exec"))
     .passThroughOptions()
     .option("--worktree <path>", "Target git worktree directory")
     .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--no-auto-up", "Fail if the worktree has not been initialized with wtlane up")
+    .option("--no-port-inject", "Disable automatic framework port argument/env passthrough")
+    .option("--service <name>", "Target port service name for framework port passthrough")
+    .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
     .option(
       "--unsafe-allow-primary-state",
       "Allow executing even if linked worktree points to primary database state",
@@ -901,6 +971,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           worktree?: string;
           config?: string;
           autoUp?: boolean;
+          portInject?: boolean;
+          service?: string;
+          nonInteractive?: boolean;
           unsafeAllowPrimaryState?: boolean;
           interactive?: boolean;
           managed?: boolean;
@@ -936,9 +1009,13 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               runManagedForegroundProcess,
               startManagedDaemonProcess,
             },
+            { applyFrameworkPortPassthrough },
+            { runUpWithPrimaryDbSelfHeal },
           ] = await Promise.all([
             import("../core/orchestrator.js"),
             import("../core/process-manager.js"),
+            import("../core/framework-port.js"),
+            import("./self-heal.js"),
           ]);
 
           const execMode = resolveExecMode({
@@ -958,19 +1035,45 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             env: baseEnv,
             autoUp: cmdOpts.autoUp !== false,
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+            upRunner: (upOpts) =>
+              runUpWithPrimaryDbSelfHeal(upOpts, {
+                isTTY: options.isTTY,
+                nonInteractive: Boolean(cmdOpts.nonInteractive),
+                asJson: Boolean(cmdOpts.json),
+                env: baseEnv,
+                ...(options.stdin ? { stdin: options.stdin } : {}),
+                writeStderr,
+                ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+              }),
           });
 
           emitWarnings(prepared.warnings);
 
           const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
+          const autoInjectEnabled = await resolveAutoInjectPortEnabled(cmdOpts.portInject);
+
+          const portPass = await applyFrameworkPortPassthrough({
+            command,
+            args,
+            ports: prepared.ports,
+            ...(cmdOpts.service ? { serviceName: cmdOpts.service } : {}),
+            existingEnv: prepared.childEnv,
+            cwd: execCwd,
+            enabled: autoInjectEnabled,
+          });
+          const effectiveArgs = [...portPass.args];
+          const effectiveChildEnv: Record<string, string> = {
+            ...prepared.childEnv,
+            ...portPass.extraEnv,
+          };
 
           if (execMode === "managed_daemon") {
             const started = await startManagedDaemonProcess({
               workspaceId: prepared.worktree.workspaceId,
               command,
-              args,
+              args: effectiveArgs,
               cwd: execCwd,
-              env: prepared.childEnv,
+              env: effectiveChildEnv,
               hostEnv: baseEnv,
               stateOptions: registryOpts,
             });
@@ -1003,9 +1106,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           if (execMode === "interactive") {
             const childExitCode = await runInteractivePassthroughProcess({
               command,
-              args,
+              args: effectiveArgs,
               cwd: execCwd,
-              env: prepared.childEnv,
+              env: effectiveChildEnv,
               writeStderr,
             });
             setExitCode(childExitCode);
@@ -1015,9 +1118,9 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           const managedRes = await runManagedForegroundProcess({
             workspaceId: prepared.worktree.workspaceId,
             command,
-            args,
+            args: effectiveArgs,
             cwd: execCwd,
-            env: prepared.childEnv,
+            env: effectiveChildEnv,
             stateOptions: registryOpts,
             ...(stopTimeoutMs !== undefined ? { stopTimeoutMs } : {}),
             writeStdout: (chunk) => {
@@ -2709,6 +2812,493 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
         }
       },
     );
+
+  // 21. go
+  program
+    .command("go")
+    .description(getSubcommandDescription("go"))
+    .argument("<branch>", 'Target branch name, or "-" to switch to the previous lane')
+    .option("-x, --exec <cmd...>", "Launch a command/agent directly inside the lane (no shell)")
+    .option("--no-up", "Skip running wtlane up after creating/switching to the worktree")
+    .option("--no-proxy", "Skip starting/registering proxy routes")
+    .option("--no-port-inject", "Disable automatic framework port passthrough for -x")
+    .option("--service <name>", "Target port service name for -x framework port passthrough")
+    .option("--skip-bootstrap", "Skip automatic worktree bootstrap")
+    .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
+    .option("--unsafe-allow-primary-state", "Allow bypassing Primary-State Fuse")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (
+        branch: string,
+        cmdOpts: {
+          exec?: string[];
+          up?: boolean;
+          proxy?: boolean;
+          portInject?: boolean;
+          service?: string;
+          skipBootstrap?: boolean;
+          nonInteractive?: boolean;
+          unsafeAllowPrimaryState?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        const asJson = Boolean(cmdOpts.json);
+        const rawExecTokens = capturedGoExecTokens ?? cmdOpts.exec ?? null;
+        capturedGoExecTokens = null;
+
+        try {
+          const [
+            { formatGoReceipt, parseGoExecTokens, runGo, spawnDirectNoShell },
+            { isColorEnabled, runUpWithPrimaryDbSelfHeal },
+            { sanitizeTerminalText, stripDirectiveEnv },
+          ] = await Promise.all([
+            import("../core/go.js"),
+            import("./self-heal.js"),
+            import("../utils/terminal.js"),
+          ]);
+
+          const parsedExec = rawExecTokens ? parseGoExecTokens(rawExecTokens) : null;
+          const isTTY = options.isTTY ?? Boolean(process.stderr.isTTY);
+          const color = isColorEnabled({ isTTY, env: baseEnv });
+          const stepState: Record<"worktree" | "deps" | "db" | "ports", string> = {
+            worktree: "",
+            deps: "",
+            db: "",
+            ports: "",
+          };
+          let drewProgress = false;
+
+          const renderProgress = (
+            step: "worktree" | "deps" | "db" | "ports",
+            status: string,
+          ): void => {
+            if (asJson || !isTTY) {
+              return;
+            }
+            stepState[step] = status;
+            const fmt = (name: "worktree" | "deps" | "db" | "ports"): string => {
+              const s = stepState[name];
+              if (s === "done") return `${name} ${color ? "✓" : "ok"}`;
+              if (s === "running") return `${name} ${color ? "…" : "..."}`;
+              if (s === "failed") return `${name} ${color ? "\x1b[31m✗\x1b[0m" : "x"}`;
+              return name;
+            };
+            const label = sanitizeTerminalText(branch === "-" ? "previous" : branch);
+            const line = `${color ? "\x1b[2m" : ""}${label}   ${fmt("worktree")}   ${fmt("deps")}   ${fmt("db")}   ${fmt("ports")}${color ? "\x1b[0m" : ""}`;
+            writeStderr(`\r\x1b[K${line}`);
+            drewProgress = true;
+          };
+
+          const selfHealUpRunner = (upOpts: Parameters<typeof runUpWithPrimaryDbSelfHeal>[0]) => {
+            if (drewProgress) {
+              writeStderr("\r\x1b[K");
+              drewProgress = false;
+            }
+            return runUpWithPrimaryDbSelfHeal(upOpts, {
+              isTTY: options.isTTY,
+              nonInteractive: Boolean(cmdOpts.nonInteractive),
+              asJson,
+              env: baseEnv,
+              ...(options.stdin ? { stdin: options.stdin } : {}),
+              writeStderr,
+              ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+            });
+          };
+
+          let result: Awaited<ReturnType<typeof runGo>>;
+          try {
+            result = await runGo({
+              target: branch,
+              cwd: baseCwd,
+              env: baseEnv,
+              registry: registryOpts,
+              homeDir: options.homeDir,
+              noUp: cmdOpts.up === false,
+              noProxy: cmdOpts.proxy === false,
+              skipBootstrap: Boolean(cmdOpts.skipBootstrap),
+              nonInteractive: Boolean(cmdOpts.nonInteractive),
+              unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+              onProgress: renderProgress,
+              upRunner: selfHealUpRunner,
+            });
+          } finally {
+            if (drewProgress) {
+              writeStderr("\r\x1b[K");
+              drewProgress = false;
+            }
+          }
+
+          emitWarnings(result.warnings);
+
+          const workspace: JsonWorkspaceInfo = {
+            ...(result.upResult?.worktree.workspaceId
+              ? { workspace_id: result.upResult.worktree.workspaceId }
+              : {}),
+            slug: result.slug,
+            path: result.worktreePath,
+            is_primary: result.worktreePath === result.primaryWorktreePath,
+            branch: result.branch,
+          };
+
+          if (asJson && !parsedExec) {
+            const envelope = createSuccessEnvelope(
+              "go",
+              workspace,
+              {
+                branch: result.branch,
+                slug: result.slug,
+                worktree_path: result.worktreePath,
+                created_worktree: result.createdWorktree,
+                switched_to_previous: result.switchedToPrevious,
+                up_skipped: result.upSkipped,
+                directive_written: result.directiveWritten,
+                duration_ms: result.durationMs,
+                ports: result.upResult?.ports ?? {},
+                routes: result.upResult?.routes ?? {},
+                resources: result.upResult?.resources ?? {},
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else if (!asJson) {
+            const execDisplay = parsedExec
+              ? [parsedExec.command, ...parsedExec.args].join(" ")
+              : undefined;
+            writeStderr(formatGoReceipt(result, { color, execDisplay }));
+          }
+
+          if (parsedExec) {
+            // P0-1: Always enforce Primary-State Fuse on the merged childEnv via prepareExecContext
+            // (even under `--no-up -x`) and strip `WTLANE_DIRECTIVE_FILE` before spawning.
+            const [{ prepareExecContext }, { applyFrameworkPortPassthrough }] = await Promise.all([
+              import("../core/orchestrator.js"),
+              import("../core/framework-port.js"),
+            ]);
+            const prepared = await prepareExecContext({
+              worktreePath: result.worktreePath,
+              registry: registryOpts,
+              env: baseEnv,
+              homeDir: options.homeDir,
+              autoUp: cmdOpts.up !== false,
+              unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+              upRunner: selfHealUpRunner,
+            });
+            emitWarnings(prepared.warnings);
+
+            const autoInjectEnabled = await resolveAutoInjectPortEnabled(cmdOpts.portInject);
+            const portPass = await applyFrameworkPortPassthrough({
+              command: parsedExec.command,
+              args: parsedExec.args,
+              ports: prepared.ports,
+              ...(cmdOpts.service ? { serviceName: cmdOpts.service } : {}),
+              existingEnv: prepared.childEnv,
+              cwd: result.worktreePath,
+              enabled: autoInjectEnabled,
+            });
+            const childEnv: NodeJS.ProcessEnv = stripDirectiveEnv({
+              ...prepared.childEnv,
+              ...portPass.extraEnv,
+            });
+            const exitCode = await spawnDirectNoShell({
+              command: parsedExec.command,
+              args: portPass.args,
+              cwd: result.worktreePath,
+              env: childEnv,
+              writeStderr,
+            });
+            setExitCode(exitCode);
+            return;
+          }
+
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("go", asJson, error);
+        }
+      },
+    );
+
+  // 22. pr
+  program
+    .command("pr")
+    .description(getSubcommandDescription("pr"))
+    .argument(
+      "<target>",
+      "GitHub PR number (e.g. 142) or https://github.com/<owner>/<repo>/pull/<num>",
+    )
+    .option("--open", "Open the PR preview .localhost URL in the system browser")
+    .option("--done", "Tear down the PR lane, remove its worktree, and delete temporary PR branch")
+    .option("--force", "Force worktree removal during --done even if dirty")
+    .option("--no-up", "Skip running wtlane up after creating the PR worktree")
+    .option("--no-proxy", "Skip starting/registering proxy routes")
+    .option("--skip-bootstrap", "Skip automatic worktree bootstrap")
+    .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
+    .option("--unsafe-allow-primary-state", "Allow bypassing Primary-State Fuse")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      async (
+        target: string,
+        cmdOpts: {
+          open?: boolean;
+          done?: boolean;
+          force?: boolean;
+          up?: boolean;
+          proxy?: boolean;
+          skipBootstrap?: boolean;
+          nonInteractive?: boolean;
+          unsafeAllowPrimaryState?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        const asJson = Boolean(cmdOpts.json);
+        try {
+          const [
+            { formatPrDoneReceipt, formatPrPreviewReceipt, runPr },
+            { isColorEnabled, runUpWithPrimaryDbSelfHeal },
+          ] = await Promise.all([import("../core/pr.js"), import("./self-heal.js")]);
+
+          const result = await runPr({
+            target,
+            cwd: baseCwd,
+            env: baseEnv,
+            registry: registryOpts,
+            homeDir: options.homeDir,
+            open: Boolean(cmdOpts.open),
+            done: Boolean(cmdOpts.done),
+            force: Boolean(cmdOpts.force),
+            noUp: cmdOpts.up === false,
+            noProxy: cmdOpts.proxy === false,
+            skipBootstrap: Boolean(cmdOpts.skipBootstrap),
+            nonInteractive: Boolean(cmdOpts.nonInteractive),
+            unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+            ...(options.ghFetcher ? { ghFetcher: options.ghFetcher } : {}),
+            ...(options.openBrowserFn ? { openBrowserFn: options.openBrowserFn } : {}),
+            upRunner: (upOpts) =>
+              runUpWithPrimaryDbSelfHeal(upOpts, {
+                isTTY: options.isTTY,
+                nonInteractive: Boolean(cmdOpts.nonInteractive),
+                asJson: Boolean(cmdOpts.json),
+                env: baseEnv,
+                ...(options.stdin ? { stdin: options.stdin } : {}),
+                writeStderr,
+                ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+              }),
+          });
+
+          emitWarnings(result.warnings);
+          const color = isColorEnabled({
+            isTTY: options.isTTY ?? Boolean(process.stderr.isTTY),
+            env: baseEnv,
+          });
+
+          if (result.mode === "done") {
+            if (asJson) {
+              const envelope = createSuccessEnvelope(
+                "pr",
+                null,
+                {
+                  mode: "done",
+                  pr_number: result.prNumber,
+                  branch: result.branch,
+                  worktree_path: result.worktreePath,
+                  removed_worktree: result.removedWorktree,
+                  deleted_branch: result.deletedBranch,
+                  duration_ms: result.durationMs,
+                },
+                result.warnings,
+              );
+              writeStdout(formatJsonEnvelope(envelope));
+            } else {
+              writeStderr(formatPrDoneReceipt(result, { color }));
+            }
+            setExitCode(EXIT_OK);
+            return;
+          }
+
+          const workspace: JsonWorkspaceInfo = {
+            ...(result.upResult?.worktree.workspaceId
+              ? { workspace_id: result.upResult.worktree.workspaceId }
+              : {}),
+            slug: result.slug,
+            path: result.worktreePath,
+            is_primary: false,
+            branch: result.branch,
+          };
+
+          if (asJson) {
+            const envelope = createSuccessEnvelope(
+              "pr",
+              workspace,
+              {
+                mode: "preview",
+                pr_number: result.prNumber,
+                branch: result.branch,
+                slug: result.slug,
+                worktree_path: result.worktreePath,
+                created_worktree: result.createdWorktree,
+                metadata: result.metadata,
+                preview_url: result.previewUrl,
+                opened: result.opened,
+                directive_written: result.directiveWritten,
+                duration_ms: result.durationMs,
+                ports: result.upResult?.ports ?? {},
+                routes: result.upResult?.routes ?? {},
+                resources: result.upResult?.resources ?? {},
+              },
+              result.warnings,
+            );
+            writeStdout(formatJsonEnvelope(envelope));
+          } else {
+            writeStderr(formatPrPreviewReceipt(result, { color }));
+          }
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("pr", asJson, error);
+        }
+      },
+    );
+
+  // 23. snap (M2 friendly roadmap notice; full DB time-machine lands in v0.5.0 M3)
+  program
+    .command("snap")
+    .description(getSubcommandDescription("snap"))
+    .argument("[action]", "Snapshot subcommand: save, restore, list, delete")
+    .argument("[name]", "Optional snapshot name")
+    .option("--json", "Output machine-readable JSON envelope")
+    .action(
+      (action: string | undefined, _name: string | undefined, cmdOpts: { json?: boolean }) => {
+        const asJson = Boolean(cmdOpts.json);
+        const subLabel = action ? ` ${action}` : "";
+        const message = `wtlane snap${subLabel} (database snapshots & time-machine rollback for SQLite and PostgreSQL) is scheduled to land in v0.5.0 M3.`;
+        if (asJson) {
+          const envelope = createErrorEnvelope("snap", null, {
+            code: "NOT_IMPLEMENTED",
+            message,
+            details: { target_milestone: "v0.5.0 M3" },
+          });
+          writeStdout(formatJsonEnvelope(envelope));
+        } else {
+          writeStderr(`${message}\n`);
+        }
+        setExitCode(EXIT_NOT_IMPLEMENTED);
+      },
+    );
+
+  // 24. shell-init
+  program
+    .command("shell-init")
+    .description(getSubcommandDescription("shell-init"))
+    .argument("[shell]", "Target shell: zsh, bash, or fish (inferred from $SHELL when omitted)")
+    .option("--no-prompt", "Omit zero-fork [wt:<lane>] prompt badge setup")
+    .option("--starship", "Print Starship prompt configuration snippet for WTLANE_LANE")
+    .action(
+      async (shell: string | undefined, cmdOpts: { prompt?: boolean; starship?: boolean }) => {
+        try {
+          const { renderShellInitScript } = await import("./shell-init.js");
+          const rendered = renderShellInitScript({
+            shell,
+            env: baseEnv,
+            noPrompt: cmdOpts.prompt === false,
+            starship: Boolean(cmdOpts.starship),
+          });
+          writeStdout(rendered.script);
+          setExitCode(EXIT_OK);
+        } catch (error) {
+          handleCommandError("shell-init", false, error);
+        }
+      },
+    );
+
+  // Wrap parseAsync so:
+  // 1. Bare `wtlane` (no subcommand) launches the inline interactive picker on TTY
+  //    or degrades to slim 6-verb help on non-TTY / CI while keeping Commander's
+  //    native `unknown command` error for invalid subcommands.
+  // 2. `wtlane --help --all` prints full Plumbing help.
+  // 3. `wtlane go <branch> -x <cmd...>` captures all tokens after `-x`/`--exec` verbatim.
+  const originalParseAsync = program.parseAsync.bind(program);
+  program.parseAsync = async (
+    argv?: readonly string[],
+    parseOptions?: Parameters<Command["parseAsync"]>[1],
+  ) => {
+    capturedGoExecTokens = null;
+    const effectiveArgv = argv ?? process.argv;
+    const rawArgs = effectiveArgv.slice(2);
+
+    if (rawArgs.length === 0) {
+      try {
+        const { isInteractiveTerminal } = await import("./self-heal.js");
+        const interactive = isInteractiveTerminal({
+          isTTY: options.isTTY,
+          env: baseEnv,
+        });
+
+        if (!interactive) {
+          writeStdout(
+            renderTopLevelHelp({
+              all: false,
+              env: baseEnv,
+              isTTY: false,
+            }),
+          );
+          setExitCode(EXIT_OK);
+          return program;
+        }
+
+        const { runInteractiveLanePicker } = await import("./picker.js");
+        await runInteractiveLanePicker({
+          cwd: baseCwd,
+          env: baseEnv,
+          ...(options.stateDir ? { stateDir: options.stateDir } : {}),
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+          ...(options.stdin ? { stdin: options.stdin } : {}),
+          writeStderr,
+          isTTY: true,
+        });
+        setExitCode(EXIT_OK);
+      } catch (error) {
+        handleCommandError("picker", false, error);
+      }
+      return program;
+    }
+
+    if (
+      (rawArgs.length === 1 && rawArgs[0] === "--all") ||
+      (rawArgs.length === 2 &&
+        (rawArgs.includes("--help") || rawArgs.includes("-h")) &&
+        rawArgs.includes("--all"))
+    ) {
+      writeStdout(
+        renderTopLevelHelp({
+          all: true,
+          env: baseEnv,
+          isTTY: options.isTTY,
+        }),
+      );
+      setExitCode(EXIT_OK);
+      return program;
+    }
+
+    if (effectiveArgv[2] === "go") {
+      const rest = effectiveArgv.slice(3);
+      const execIdx = rest.findIndex(
+        (tok) => tok === "-x" || tok === "--exec" || tok.startsWith("--exec="),
+      );
+      const hasHelpBeforeExec = rest
+        .slice(0, execIdx === -1 ? rest.length : execIdx)
+        .some((tok) => tok === "--help" || tok === "-h");
+      if (!hasHelpBeforeExec && execIdx !== -1) {
+        const execTok = rest[execIdx] ?? "";
+        if (execTok.startsWith("--exec=")) {
+          const inlineCmd = execTok.slice("--exec=".length);
+          capturedGoExecTokens = [inlineCmd, ...rest.slice(execIdx + 1)];
+        } else {
+          capturedGoExecTokens = rest.slice(execIdx + 1);
+        }
+        const trimmedArgv = [...effectiveArgv.slice(0, 3), ...rest.slice(0, execIdx)];
+        return originalParseAsync(trimmedArgv, parseOptions);
+      }
+    }
+    return originalParseAsync(effectiveArgv, parseOptions);
+  };
 
   return program;
 }

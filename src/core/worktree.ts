@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import type { Registry } from "./registry-schema.js";
 
 const execFileAsync = promisify(execFile);
@@ -89,6 +90,7 @@ async function execGit(args: readonly string[], cwd: string): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", [...args], {
       cwd,
+      env: stripDirectiveEnv(process.env),
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
     });

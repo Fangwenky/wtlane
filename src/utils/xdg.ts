@@ -34,6 +34,8 @@ export const BIN_DIRNAME = "bin" as const;
 export const HOOK_FAST_SH_FILENAME = "wtlane-hook-fast.sh" as const;
 export const WORKSPACE_OPS_LOCK_FILENAME = "ops.lock" as const;
 export const WORKSPACE_AUDIT_LOG_FILENAME = "audit.jsonl" as const;
+export const LAST_LANE_FILENAME = "last-lane.json" as const;
+export const LAST_LANE_LOCK_FILENAME = "last-lane.lock" as const;
 
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -410,6 +412,14 @@ export function resolveBinDir(options: StatePathOptions = {}): string {
 
 export function resolveHookFastShPath(options: StatePathOptions = {}): string {
   return path.join(resolveBinDir(options), HOOK_FAST_SH_FILENAME);
+}
+
+export function resolveLastLanePath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), LAST_LANE_FILENAME);
+}
+
+export function resolveLastLaneLockPath(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), LAST_LANE_LOCK_FILENAME);
 }
 
 export function resolveWorkspaceOpsLockPath(

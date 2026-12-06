@@ -11,6 +11,7 @@ import {
 } from "../../config/constants.js";
 import type { DockerComposeStateConfig } from "../../config/schema.js";
 import type { ResourceMetadata } from "../../core/registry-schema.js";
+import { stripDirectiveEnv } from "../../utils/terminal.js";
 import { DriverError, formatSanitizedError } from "../errors.js";
 import type {
   DockerComposeResourceMeta,
@@ -152,7 +153,7 @@ async function defaultComposeRunner(
 ): Promise<ComposeExecResult> {
   const result = await execFileAsync(command, [...args], {
     ...(options.cwd ? { cwd: options.cwd } : {}),
-    ...(options.env ? { env: options.env } : {}),
+    env: stripDirectiveEnv(options.env ?? process.env),
     encoding: "utf8",
     timeout: options.timeoutMs ?? 120_000,
     maxBuffer: 10 * 1024 * 1024,

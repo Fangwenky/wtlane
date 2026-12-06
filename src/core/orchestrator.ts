@@ -63,6 +63,7 @@ import {
   mergeClaudeLocalWorktreeHooks,
 } from "../setup/hooks-config.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import {
   buildRepoKey,
   ensureRepoConfigsDir,
@@ -740,7 +741,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
               slotSize: config.ports.slot_size,
               portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
               baseVars,
-              hostEnv,
+              hostEnv: stripDirectiveEnv(hostEnv),
               registry: registryView,
               existingMeta,
               reservedMeta,
@@ -825,9 +826,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             homeDir: options.homeDir,
             repoKey,
             existingBootstrappedAt: originalEntry?.bootstrapped_at,
-            hookEnv: hostEnv,
+            hookEnv: stripDirectiveEnv(hostEnv),
             registry: registryOptions,
-            env: hostEnv,
+            env: stripDirectiveEnv(hostEnv),
             skipRegistryWrite: true,
             phaseAOnly: true,
           })
@@ -946,9 +947,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             portsPool: config.ports.pool,
             slotSize: config.ports.slot_size,
             portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
-            mergedEnv: rendered.mergedVars,
+            mergedEnv: stripDirectiveEnv(rendered.mergedVars),
             baseVars,
-            hostEnv,
+            hostEnv: stripDirectiveEnv(hostEnv),
             registry: registryView,
             existingMeta: target.meta,
             artifactStorage,
@@ -983,7 +984,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             configSource,
             configPath,
             repoKey,
-            env: { ...hostEnv, ...rendered.mergedVars },
+            env: stripDirectiveEnv({ ...hostEnv, ...rendered.mergedVars }),
             registryOptions,
             configDir: options.configDir,
             homeDir: options.homeDir,
@@ -1122,7 +1123,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         configSource,
         configPath,
         repoKey,
-        env: { ...hostEnv, ...committedRendered.mergedVars },
+        env: stripDirectiveEnv({ ...hostEnv, ...committedRendered.mergedVars }),
         registryOptions,
         configDir: options.configDir,
         homeDir: options.homeDir,
@@ -1272,7 +1273,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
         configSource: resolved.configSource,
         configPath: resolved.configPath,
         repoKey: resolved.repoKey,
-        env: hostEnv,
+        env: stripDirectiveEnv(hostEnv),
         registryOptions,
         configDir: options.configDir,
         homeDir: options.homeDir,
@@ -1976,11 +1977,13 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
 export interface PrepareExecOptions extends CommonWorkflowOptions {
   readonly autoUp?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
+  readonly upRunner?: (options: UpOptions) => Promise<UpResult>;
 }
 
 export interface PreparedExecContext {
   readonly worktree: WorktreeInfo;
   readonly slug: string;
+  readonly ports: Record<string, number>;
   readonly env: Record<string, string>;
   readonly childEnv: Record<string, string>;
   readonly warnings: readonly string[];
@@ -2008,7 +2011,7 @@ export async function prepareExecContext(
     homeDir: options.homeDir,
     env: hostEnv,
   });
-  const { config, configSource } = resolved;
+  let { config, configSource } = resolved;
   const hostStringEnv = extractStringEntries(hostEnv);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
@@ -2020,6 +2023,7 @@ export async function prepareExecContext(
   const isActive = Boolean(existing && existing.state !== "stopped");
 
   let slug: string;
+  let ports: Record<string, number>;
   let renderedEnv: Record<string, string>;
   let priorWarnings: readonly string[];
   let autoUpped: boolean;
@@ -2033,7 +2037,8 @@ export async function prepareExecContext(
       throw new CliError("WORKTREE_NOT_INITIALIZED", reason);
     }
 
-    const upResult = await runUp({
+    const upFn = options.upRunner ?? runUp;
+    const upResult = await upFn({
       worktreePath: worktree.path,
       configPath: options.configPath,
       configDir: options.configDir,
@@ -2046,9 +2051,21 @@ export async function prepareExecContext(
     });
 
     slug = upResult.slug;
+    ports = upResult.ports;
     renderedEnv = upResult.env;
     priorWarnings = upResult.warnings;
     autoUpped = true;
+
+    // Refresh effective config after auto-up because interactive TTY self-healing
+    // may have written a sidecar or repo wtlane.toml during upFn().
+    const refreshed = await resolveEffectiveConfig(worktree, {
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      env: hostEnv,
+    });
+    config = refreshed.config;
+    configSource = refreshed.configSource;
   } else {
     const envResult = await runEnv({
       worktreePath: worktree.path,
@@ -2063,6 +2080,7 @@ export async function prepareExecContext(
     });
 
     slug = envResult.slug;
+    ports = envResult.ports;
     renderedEnv = envResult.rendered.mergedVars;
     priorWarnings = envResult.warnings;
     autoUpped = false;
@@ -2076,10 +2094,10 @@ export async function prepareExecContext(
     ...hostStringEnv,
     ...baseVars,
   };
-  const childEnv: Record<string, string> = {
+  const childEnv: Record<string, string> = stripDirectiveEnv({
     ...hostStringEnv,
     ...renderedEnv,
-  };
+  });
 
   const execFuse = await assertPrimaryFuse({
     config,
@@ -2097,6 +2115,7 @@ export async function prepareExecContext(
   return {
     worktree,
     slug,
+    ports,
     env: renderedEnv,
     childEnv,
     warnings,

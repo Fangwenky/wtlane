@@ -26,11 +26,13 @@ export interface PrimaryFuseViolation {
 export class PrimaryFuseError extends Error {
   readonly violations: readonly PrimaryFuseViolation[];
   readonly nextSteps: readonly string[];
+  readonly configSource?: ConfigSource;
 
   constructor(
     violations: readonly PrimaryFuseViolation[],
     hint: string = PRIMARY_FUSE_REPO_HINT,
     nextSteps: readonly string[] = [],
+    configSource?: ConfigSource,
   ) {
     const details = violations.map((v) => `  - [${v.kind}] ${v.message}`).join("\n");
     super(
@@ -39,6 +41,7 @@ export class PrimaryFuseError extends Error {
     this.name = "PrimaryFuseError";
     this.violations = violations;
     this.nextSteps = nextSteps;
+    this.configSource = configSource;
   }
 }
 
@@ -737,7 +740,7 @@ export async function assertPrimaryFuse(
           "Configure isolated [state.*] drivers or [env.vars] overrides in wtlane.toml (or run `wtlane init --auto-isolate --force`)",
           "Re-run your command once isolation is configured",
         ];
-    throw new PrimaryFuseError(result.violations, hint, nextSteps);
+    throw new PrimaryFuseError(result.violations, hint, nextSteps, input.configSource);
   }
   return result;
 }

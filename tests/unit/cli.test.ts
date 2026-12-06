@@ -66,7 +66,7 @@ describe("wtlane CLI skeleton", () => {
     }
   });
 
-  it("registers all 18 expected subcommands with none left unimplemented", () => {
+  it("registers all 24 expected subcommands with none left unimplemented", () => {
     const program = createProgram();
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual([
@@ -90,6 +90,10 @@ describe("wtlane CLI skeleton", () => {
       "bootstrap",
       "ps",
       "logs",
+      "go",
+      "pr",
+      "snap",
+      "shell-init",
     ]);
     expect(UNIMPLEMENTED_SUBCOMMANDS).toEqual([]);
   });
@@ -101,11 +105,18 @@ describe("wtlane CLI skeleton", () => {
     expect(res.stderr).toBe("");
   });
 
-  it("prints top-level --help listing all 10 subcommands", async () => {
+  it("prints slim 6-verb top-level --help and lists all subcommands on --help --all", async () => {
     const res = await runCliBinary(cliBundlePath, ["--help"]);
     expect(res.code).toBe(0);
+    for (const verb of ["go", "pr", "run", "snap", "ui · top", "down"]) {
+      expect(res.stdout).toContain(verb);
+    }
+    expect(res.stdout).toContain("Run wtlane --help --all for 18 plumbing commands");
+
+    const allRes = await runCliBinary(cliBundlePath, ["--help", "--all"]);
+    expect(allRes.code).toBe(0);
     for (const sub of CLI_SUBCOMMANDS) {
-      expect(res.stdout).toContain(sub.name);
+      expect(allRes.stdout).toContain(sub.name);
     }
   });
 

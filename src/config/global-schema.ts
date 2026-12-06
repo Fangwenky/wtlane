@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
+import { hasControlChars } from "../utils/terminal.js";
 import {
   DEFAULT_HOOK_MODE,
   DEFAULT_PORT_POOL,
@@ -72,6 +73,41 @@ export const globalHooksConfigSchema = z
   })
   .strict();
 
+export const globalLanesConfigSchema = z
+  .object({
+    dir_template: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .refine((value) => !hasControlChars(value), {
+        error: "dir_template must not contain control characters",
+      })
+      .refine(
+        (value) => !value.startsWith("/") && !value.startsWith("\\") && !/^[A-Za-z]:/.test(value),
+        {
+          error: "dir_template must be a relative path under the repository parent directory",
+        },
+      )
+      .refine(
+        (value) => !value.split(/[\\/]+/).some((segment) => segment === ".." || segment === "."),
+        {
+          error: 'dir_template must not contain "." or ".." path segments',
+        },
+      )
+      .refine((value) => value.includes("{{slug}}"), {
+        error: 'dir_template must include the "{{slug}}" placeholder',
+      })
+      .optional(),
+  })
+  .strict();
+
+export const globalExecConfigSchema = z
+  .object({
+    auto_inject_port: z.boolean().default(true),
+  })
+  .strict();
+
 export const globalConfigSchema = z
   .object({
     version: z
@@ -83,6 +119,8 @@ export const globalConfigSchema = z
     proxy: globalProxyConfigSchema.prefault({}),
     zero_config: globalZeroConfigSchema.prefault({}),
     hooks: globalHooksConfigSchema.prefault({}),
+    lanes: globalLanesConfigSchema.optional(),
+    exec: globalExecConfigSchema.optional(),
   })
   .strict()
   .superRefine((config, ctx) => {
@@ -101,6 +139,8 @@ export type GlobalPortsConfig = z.infer<typeof globalPortsConfigSchema>;
 export type GlobalProxyConfig = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalZeroConfig = z.infer<typeof globalZeroConfigSchema>;
 export type GlobalHooksConfig = z.infer<typeof globalHooksConfigSchema>;
+export type GlobalLanesConfig = z.infer<typeof globalLanesConfigSchema>;
+export type GlobalExecConfig = z.infer<typeof globalExecConfigSchema>;
 export type GlobalConfig = z.infer<typeof globalConfigSchema>;
 export type GlobalConfigInput = z.input<typeof globalConfigSchema>;
 
