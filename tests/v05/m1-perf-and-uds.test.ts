@@ -1,5 +1,16 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -53,7 +64,7 @@ const tempDirs: string[] = [];
 const activeServers: http.Server[] = [];
 
 async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -133,6 +144,9 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
       const configDir = await makeTempDir("wtlane-v05-cfg-");
 
       const hookFastJsPath = path.resolve(process.cwd(), "dist", "hook-fast.js");
+      if (!existsSync(hookFastJsPath)) {
+        await execFileAsync("pnpm", ["build"], { cwd: process.cwd() });
+      }
       const installed = await installHookFastPathSh({ stateDir }, { hookFastJsPath });
       expect(installed.wrapperPath).toBe(path.join(stateDir, "bin", "wtlane-hook-fast.sh"));
 
