@@ -189,7 +189,7 @@ source <(wtlane shell-init bash)
 wtlane shell-init fish | source
 ```
 
-The wrapper creates a `0600` temp file under `$WTLANE_DIRECTIVE_FILE`, lets `wtlane go` write a strict `cd -- <path>` directive, reads and removes the file, and never passes `WTLANE_DIRECTIVE_FILE` to child processes (`wtlane exec` / `wtlane run` / `pg_dump` / `pg_restore` strip it).
+The wrapper creates a `0600` temp file under `$WTLANE_DIRECTIVE_FILE`, lets `wtlane go` write strictly the canonical target directory path, reads and removes the file, executes `builtin cd --` (or `cd --` in fish) inside the static shell wrapper, and never passes `WTLANE_DIRECTIVE_FILE` to child processes (`wtlane exec` / `wtlane run` / `pg_dump` / `pg_restore` strip it).
 
 ## Lightweight `wtlane wt` Wrapper
 

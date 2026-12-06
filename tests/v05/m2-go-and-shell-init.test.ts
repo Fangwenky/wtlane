@@ -420,6 +420,50 @@ printf 'PWD=%s\\nLANE=%s\\n' "$PWD" "$WTLANE_LANE"`,
       expect(syncOut).toBe("lane with spaces 'and' quotes");
     });
 
+    it("sources bash shell-init cleanly under non-interactive bash -u (nounset) with unset PS1/PROMPT_COMMAND", async () => {
+      const tmp = await makeTempDir("wtlane-shell-nounset-");
+      const binDir = path.join(tmp, "bin");
+      await mkdir(binDir, { recursive: true });
+      await writeFile(
+        path.join(binDir, "wtlane"),
+        `#!/bin/sh
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const { script } = renderShellInitScript({ shell: "bash" });
+      const scriptPath = path.join(tmp, "init-nounset.bash");
+      await writeFile(scriptPath, script, "utf8");
+
+      const cleanEnv: NodeJS.ProcessEnv = {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        TMPDIR: tmp,
+      };
+      // Explicitly omit PS1, PROMPT_COMMAND, WTLANE_LANE, _WTLANE_PROMPT_INSTALLED
+      const { stdout, stderr } = await execFileAsync(
+        "bash",
+        [
+          "--norc",
+          "--noprofile",
+          "-u",
+          "-c",
+          `unset PS1 PROMPT_COMMAND WTLANE_LANE _WTLANE_PROMPT_INSTALLED
+source "$1"
+wtlane
+printf 'OK|PS1=%s|PC=%s\\n' "$PS1" "$PROMPT_COMMAND"`,
+          "--",
+          scriptPath,
+        ],
+        { cwd: tmp, env: cleanEnv },
+      );
+
+      expect(stderr).not.toMatch(/unbound variable/i);
+      expect(stdout).toContain(
+        `OK|PS1=\${WTLANE_LANE:+[wt:$WTLANE_LANE] }|PC=__wtlane_sync_lane_env`,
+      );
+    });
+
     it("blocks symlink, insecure permissions, wrong UID, control chars, and non-directory targets in writeDirectiveTarget", async () => {
       const tmp = await makeTempDir("wtlane-directive-sec-");
       const validDir = await makeTempDir("wtlane-directive-target-");

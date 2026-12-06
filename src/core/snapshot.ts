@@ -1832,8 +1832,10 @@ export async function restoreLaneSnapshot(
         }
 
         // PostgreSQL `schema` restore: 2-phase atomic rename swap under pg_advisory_lock.
-        // Never pre-create `<targetSchema>`, because `pg_dump -Fc --schema <targetSchema>`
-        // emits `CREATE SCHEMA "<targetSchema>";` which would collide inside `--single-transaction`.
+        // `pg_dump -Fc --schema <targetSchema>` records the `SCHEMA` TOC entry under namespace `-`,
+        // so `pg_restore --schema <targetSchema>` filters out `CREATE SCHEMA` and restores only
+        // objects inside `<targetSchema>`. Pre-creating `<targetSchema>` in Phase 1 is therefore
+        // required on real PostgreSQL while keeping `--schema <targetSchema>` as defense-in-depth.
         if (!drv.artifact_file) {
           throw new CliError(
             "SNAPSHOT_CORRUPT",
@@ -1902,22 +1904,43 @@ export async function restoreLaneSnapshot(
 
         await withPgClient(pgClientFactory, conn.targetDbUrl, drv.state_name, async (client) => {
           await client.query("SELECT pg_advisory_lock(hashtext($1))", [targetSchema]);
-          let renamedToOld = false;
+          let renamedTargetToOld = false;
+          let createdTargetSchema = false;
           try {
-            // Phase 1: Atomically move live schema aside (do NOT pre-create targetSchema).
-            await client.query(`ALTER SCHEMA ${qSchema} RENAME TO ${qOldSchema}`);
-            renamedToOld = true;
+            // Phase 1: Check pg_namespace; move existing live schema aside if present, then CREATE SCHEMA targetSchema.
+            const existsRes = await client.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [
+              targetSchema,
+            ]);
+            const targetSchemaExists = existsRes.rows.length > 0;
+            if (targetSchemaExists) {
+              await client.query(`ALTER SCHEMA ${qSchema} RENAME TO ${qOldSchema}`);
+              renamedTargetToOld = true;
+            }
+            await client.query(`CREATE SCHEMA ${qSchema}`);
+            createdTargetSchema = true;
 
-            // Phase 2: Restore targetSchema from dump in a single transaction.
+            // Phase 2: Restore targetSchema objects from dump in a single transaction.
             await pgToolRunner("pg_restore", restoreArgs, { env: toolEnv, timeoutMs: 120_000 });
-            renamedToOld = false;
+            createdTargetSchema = false;
+            const shouldDropOldSchema = renamedTargetToOld;
+            renamedTargetToOld = false;
 
-            // Phase 3: Drop old backup schema only after restore succeeded.
-            await client.query(`DROP SCHEMA IF EXISTS ${qOldSchema} CASCADE`);
+            // Phase 3: Drop old backup schema only after restore succeeded (best-effort so cleanup errors never mask success).
+            if (shouldDropOldSchema) {
+              await client.query(`DROP SCHEMA IF EXISTS ${qOldSchema} CASCADE`).catch((dropErr) => {
+                warnings.push(
+                  `Restored schema "${targetSchema}", but failed to drop temporary backup schema "${oldSchema}": ${sanitizeDiagnosticText(
+                    dropErr instanceof Error ? dropErr.message : String(dropErr),
+                  )}`,
+                );
+              });
+            }
           } catch (error) {
-            // Rollback guarantee: remove any partial targetSchema and rename oldSchema back.
-            if (renamedToOld) {
+            // Rollback guarantee: remove any partial/empty targetSchema first, then rename oldSchema back if moved.
+            if (createdTargetSchema || renamedTargetToOld) {
               await client.query(`DROP SCHEMA IF EXISTS ${qSchema} CASCADE`).catch(() => {});
+            }
+            if (renamedTargetToOld) {
               await client.query(`ALTER SCHEMA ${qOldSchema} RENAME TO ${qSchema}`).catch(() => {});
             }
             throw error;

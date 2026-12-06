@@ -88,7 +88,7 @@ function renderPosixSyncHelper(shell: "zsh" | "bash"): string {
   const clearPsvarLeaf = shell === "zsh" ? '\n  psvar[1]=""' : "";
   return `__wtlane_sync_lane_env() {
   local _wtlane_prev_rc=$?
-  local _d="$PWD"
+  local _d="\${PWD:-}"
   local _gitdir_line=""
   local _lane=""
   while [ -n "$_d" ]; do
@@ -138,7 +138,7 @@ function renderZshScript(includePrompt: boolean): string {
     "wtlane() {",
     "  local _wtlane_dir_file _wtlane_rc _wtlane_target",
     `  _wtlane_dir_file="$(mktemp "\${TMPDIR:-/tmp}/wtlane-cd.XXXXXX")" || {`,
-    '    command wtlane "$@"',
+    `    command wtlane \${1+"$@"}`,
     "    return $?",
     "  }",
     '  chmod 600 -- "$_wtlane_dir_file" 2>/dev/null || true',
@@ -171,7 +171,7 @@ function renderZshScript(includePrompt: boolean): string {
       "__wtlane_sync_lane_env",
       `if [ -z "\${_WTLANE_PROMPT_INSTALLED:-}" ]; then`,
       "  _WTLANE_PROMPT_INSTALLED=1",
-      "  PROMPT='%(1V.[wt:%1v] .)'\"$PROMPT\"",
+      `  PROMPT='%(1V.[wt:%1v] .)'"\${PROMPT:-}"`,
       "fi",
       "",
       "# Starship alternative (run: wtlane shell-init --starship):",
@@ -194,7 +194,7 @@ function renderBashScript(includePrompt: boolean): string {
     "wtlane() {",
     "  local _wtlane_dir_file _wtlane_rc _wtlane_target _wtlane_set_int _wtlane_set_term _wtlane_set_ret",
     `  _wtlane_dir_file="$(mktemp "\${TMPDIR:-/tmp}/wtlane-cd.XXXXXX")" || {`,
-    '    command wtlane "$@"',
+    `    command wtlane \${1+"$@"}`,
     "    return $?",
     "  }",
     '  chmod 600 -- "$_wtlane_dir_file" 2>/dev/null || true',
@@ -214,7 +214,7 @@ function renderBashScript(includePrompt: boolean): string {
     '    trap \'rm -f -- "$_wtlane_dir_file"; trap - TERM; [ "$_wtlane_set_int" -eq 1 ] && trap - INT; [ "$_wtlane_set_ret" -eq 1 ] && trap - RETURN; kill -TERM $$\' TERM',
     "  fi",
     "  _wtlane_rc=0",
-    '  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane "$@" || _wtlane_rc=$?',
+    `  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane \${1+"$@"} || _wtlane_rc=$?`,
     '  _wtlane_target=""',
     '  if [ -f "$_wtlane_dir_file" ] && [ ! -L "$_wtlane_dir_file" ]; then',
     '    IFS= read -r _wtlane_target < "$_wtlane_dir_file" || true',
@@ -241,11 +241,11 @@ function renderBashScript(includePrompt: boolean): string {
       "__wtlane_sync_lane_env",
       `case "; \${PROMPT_COMMAND:-} ;" in`,
       '  (*";__wtlane_sync_lane_env;"*|*" __wtlane_sync_lane_env;"*|*";__wtlane_sync_lane_env "*|*" __wtlane_sync_lane_env "*) ;;',
-      `  (*) PROMPT_COMMAND="__wtlane_sync_lane_env\${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;`,
+      `  (*) PROMPT_COMMAND="__wtlane_sync_lane_env\${PROMPT_COMMAND:+; \${PROMPT_COMMAND}}" ;;`,
       "esac",
       `if [ -z "\${_WTLANE_PROMPT_INSTALLED:-}" ]; then`,
       "  _WTLANE_PROMPT_INSTALLED=1",
-      `  PS1='\${WTLANE_LANE:+[wt:$WTLANE_LANE] }'"$PS1"`,
+      `  PS1='\${WTLANE_LANE:+[wt:$WTLANE_LANE] }'"\${PS1:-}"`,
       "fi",
       "",
       "# Starship alternative (run: wtlane shell-init --starship):",
