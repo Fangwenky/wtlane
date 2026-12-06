@@ -7,6 +7,9 @@ const execFileAsync = promisify(execFile);
 export const SAFE_CONTROL_TOWER_URL_PATTERN =
   /^https?:\/\/(wtlane\.localhost|127\.0\.0\.1|localhost)(:\d{1,5})?\/$/;
 
+export const SAFE_LOCAL_LANE_URL_PATTERN =
+  /^https?:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.localhost|127\.0\.0\.1|localhost)(:\d{1,5})?(\/[^\s"'`<>]*)?$/i;
+
 export type BrowserExecFileFn = (
   file: string,
   args: readonly string[],
@@ -75,6 +78,48 @@ export function assertSafeControlTowerUrl(url: string): string {
   return url;
 }
 
+/**
+ * Validates a local lane preview URL (`http(s)://*.localhost[:port][/path]` or loopback)
+ * before handing it to OS browser launchers via `execFile`.
+ */
+export function isSafeLocalLaneUrl(url: string): boolean {
+  if (typeof url !== "string") {
+    return false;
+  }
+  for (let i = 0; i < url.length; i += 1) {
+    const code = url.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return false;
+    }
+  }
+  const match = SAFE_LOCAL_LANE_URL_PATTERN.exec(url);
+  if (!match) {
+    return false;
+  }
+  const portSegment = match[2];
+  if (portSegment !== undefined) {
+    const rawPort = portSegment.slice(1);
+    if (rawPort.startsWith("0")) {
+      return false;
+    }
+    const port = Number.parseInt(rawPort, 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function assertSafeLocalLaneUrl(url: string): string {
+  if (!isSafeLocalLaneUrl(url)) {
+    throw new UiUrlSecurityError(
+      url,
+      `Refusing to open disallowed local lane URL ${JSON.stringify(url)}: must be an http(s)://*.localhost or loopback URL with a valid TCP port`,
+    );
+  }
+  return url;
+}
+
 async function defaultBrowserExecFile(
   file: string,
   args: readonly string[],
@@ -99,6 +144,21 @@ export async function openBrowserSafely(
   options: OpenBrowserOptions = {},
 ): Promise<OpenBrowserResult> {
   const safeUrl = assertSafeControlTowerUrl(url);
+  return openValidatedUrl(safeUrl, options);
+}
+
+export async function openLocalLaneUrlSafely(
+  url: string,
+  options: OpenBrowserOptions = {},
+): Promise<OpenBrowserResult> {
+  const safeUrl = assertSafeLocalLaneUrl(url);
+  return openValidatedUrl(safeUrl, options);
+}
+
+async function openValidatedUrl(
+  safeUrl: string,
+  options: OpenBrowserOptions = {},
+): Promise<OpenBrowserResult> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? 3_000;

@@ -1981,6 +1981,7 @@ export interface PrepareExecOptions extends CommonWorkflowOptions {
 export interface PreparedExecContext {
   readonly worktree: WorktreeInfo;
   readonly slug: string;
+  readonly ports: Record<string, number>;
   readonly env: Record<string, string>;
   readonly childEnv: Record<string, string>;
   readonly warnings: readonly string[];
@@ -2020,6 +2021,7 @@ export async function prepareExecContext(
   const isActive = Boolean(existing && existing.state !== "stopped");
 
   let slug: string;
+  let ports: Record<string, number>;
   let renderedEnv: Record<string, string>;
   let priorWarnings: readonly string[];
   let autoUpped: boolean;
@@ -2046,6 +2048,7 @@ export async function prepareExecContext(
     });
 
     slug = upResult.slug;
+    ports = upResult.ports;
     renderedEnv = upResult.env;
     priorWarnings = upResult.warnings;
     autoUpped = true;
@@ -2063,6 +2066,7 @@ export async function prepareExecContext(
     });
 
     slug = envResult.slug;
+    ports = envResult.ports;
     renderedEnv = envResult.rendered.mergedVars;
     priorWarnings = envResult.warnings;
     autoUpped = false;
@@ -2097,6 +2101,7 @@ export async function prepareExecContext(
   return {
     worktree,
     slug,
+    ports,
     env: renderedEnv,
     childEnv,
     warnings,

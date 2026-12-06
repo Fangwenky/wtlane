@@ -164,7 +164,7 @@ export class RegistrySecurityError extends Error {
  */
 export function assertRegistrySafe(value: unknown, currentPath = "<root>"): void {
   if (typeof value === "string") {
-    if (CREDENTIAL_URI_PATTERN.test(value)) {
+    if (value.includes("://") && CREDENTIAL_URI_PATTERN.test(value)) {
       throw new RegistrySecurityError(
         currentPath,
         "Credential-bearing URI is forbidden in registry.json",

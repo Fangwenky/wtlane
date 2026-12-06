@@ -72,6 +72,37 @@ export const globalHooksConfigSchema = z
   })
   .strict();
 
+export const globalLanesConfigSchema = z
+  .object({
+    dir_template: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .refine(
+        (value) => {
+          for (let i = 0; i < value.length; i += 1) {
+            const code = value.charCodeAt(i);
+            if (code <= 0x1f || code === 0x7f) {
+              return false;
+            }
+          }
+          return true;
+        },
+        {
+          error: "dir_template must not contain control characters",
+        },
+      )
+      .optional(),
+  })
+  .strict();
+
+export const globalExecConfigSchema = z
+  .object({
+    auto_inject_port: z.boolean().default(true),
+  })
+  .strict();
+
 export const globalConfigSchema = z
   .object({
     version: z
@@ -83,6 +114,8 @@ export const globalConfigSchema = z
     proxy: globalProxyConfigSchema.prefault({}),
     zero_config: globalZeroConfigSchema.prefault({}),
     hooks: globalHooksConfigSchema.prefault({}),
+    lanes: globalLanesConfigSchema.optional(),
+    exec: globalExecConfigSchema.optional(),
   })
   .strict()
   .superRefine((config, ctx) => {
@@ -101,6 +134,8 @@ export type GlobalPortsConfig = z.infer<typeof globalPortsConfigSchema>;
 export type GlobalProxyConfig = z.infer<typeof globalProxyConfigSchema>;
 export type GlobalZeroConfig = z.infer<typeof globalZeroConfigSchema>;
 export type GlobalHooksConfig = z.infer<typeof globalHooksConfigSchema>;
+export type GlobalLanesConfig = z.infer<typeof globalLanesConfigSchema>;
+export type GlobalExecConfig = z.infer<typeof globalExecConfigSchema>;
 export type GlobalConfig = z.infer<typeof globalConfigSchema>;
 export type GlobalConfigInput = z.input<typeof globalConfigSchema>;
 

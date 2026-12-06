@@ -1,4 +1,5 @@
 import pkg from "../../package.json" with { type: "json" };
+import { matchTopLevelHelpArgv, renderTopLevelHelp } from "./help.js";
 
 const FAST_HOOK_EVENTS = new Set([
   "claude-session-start",
@@ -30,10 +31,23 @@ function isExitCodeError(error: unknown): error is { readonly exitCode: number }
 }
 
 const cmd = process.argv[2];
+const topHelp = matchTopLevelHelpArgv(process.argv);
 
 if (process.argv.length === 3 && (cmd === "-V" || cmd === "--version")) {
   // Zero third-party dependency fast path (< 70ms cold start).
   process.stdout.write(`${pkg.version}\n`);
+} else if (topHelp.matched) {
+  // Zero third-party dependency top-level --help / --help --all fast path.
+  process.stdout.write(renderTopLevelHelp({ all: topHelp.all }));
+} else if (
+  process.argv.length === 2 &&
+  (!process.stdin.isTTY ||
+    !process.stdout.isTTY ||
+    process.env.CI === "1" ||
+    process.env.CI === "true")
+) {
+  // Non-TTY / CI bare `wtlane`: gracefully degrade to slim 6-verb help without blocking stdin.
+  process.stdout.write(renderTopLevelHelp({ all: false }));
 } else if (
   cmd === "hook" &&
   process.argv.length === 4 &&

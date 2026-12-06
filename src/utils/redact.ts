@@ -500,10 +500,14 @@ export function sanitizeUrlCredentials(raw: string): string {
  * tokens, API keys, or sensitive KV pairs embedded inside arbitrary diagnostic
  * strings or error messages.
  */
+function hasCredentialUri(value: string): boolean {
+  return value.includes("://") && CREDENTIAL_URI_PATTERN.test(value);
+}
+
 export function sanitizeDiagnosticText(text: string): string {
-  const scrubbedUrls = text.replace(URI_WITH_SCHEME_PATTERN, (match) =>
-    sanitizeUrlCredentials(match),
-  );
+  const scrubbedUrls = text.includes("://")
+    ? text.replace(URI_WITH_SCHEME_PATTERN, (match) => sanitizeUrlCredentials(match))
+    : text;
   const scrubbedQuery = scrubbedUrls.replace(
     /([?&](?:password|passwd|pwd|token|secret|auth|api[_-]?key|access[_-]?token|x-amz-signature|signature|sig)=)[^&#\s"'`]+/gi,
     "$1***",
@@ -627,8 +631,10 @@ export function redactTextLine(line: string): string {
 
   let out = line;
 
-  if (CREDENTIAL_URI_PATTERN.test(out) || SENSITIVE_QUERY_PARAM_PATTERN.test(out)) {
-    out = out.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
+  if (hasCredentialUri(out) || SENSITIVE_QUERY_PARAM_PATTERN.test(out)) {
+    if (out.includes("://")) {
+      out = out.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
+    }
     out = out.replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
   }
 
@@ -785,8 +791,10 @@ export function redactEnvValue(
 
   let scrubbed = value;
 
-  if (CREDENTIAL_URI_PATTERN.test(scrubbed) || SENSITIVE_QUERY_PARAM_PATTERN.test(scrubbed)) {
-    scrubbed = scrubbed.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
+  if (hasCredentialUri(scrubbed) || SENSITIVE_QUERY_PARAM_PATTERN.test(scrubbed)) {
+    if (scrubbed.includes("://")) {
+      scrubbed = scrubbed.replace(URI_WITH_SCHEME_PATTERN, (match) => redactUriCredentials(match));
+    }
     scrubbed = scrubbed.replace(SENSITIVE_QUERY_PARAM_REPLACE_PATTERN, "$1***");
   }
 

@@ -1,0 +1,629 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+export type SupportedFramework =
+  | "next"
+  | "vite"
+  | "nuxt"
+  | "astro"
+  | "remix"
+  | "uvicorn"
+  | "flask"
+  | "django"
+  | "rails";
+
+export interface FrameworkPortInput {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly ports: Readonly<Record<string, number>>;
+  readonly preferredPort?: number;
+  readonly existingEnv?: Readonly<Record<string, string>>;
+  readonly enabled?: boolean;
+  readonly packageScripts?: Readonly<Record<string, string>>;
+}
+
+export interface FrameworkPortResult {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly extraEnv: Readonly<Record<string, string>>;
+  readonly injectedArgs: readonly string[];
+  readonly injected: boolean;
+  readonly framework?: SupportedFramework;
+  readonly skippedReason?: string;
+}
+
+const PREFERRED_PORT_SERVICE_KEYS = ["web", "app", "frontend", "http", "server", "api"] as const;
+
+const DIRECT_RUNNERS = new Set(["npx", "pnpx", "bunx"]);
+const SUBCOMMAND_RUNNERS: Readonly<Record<string, ReadonlySet<string>>> = {
+  pnpm: new Set(["exec", "dlx"]),
+  npm: new Set(["exec"]),
+  yarn: new Set(["exec", "dlx"]),
+  bun: new Set(["x"]),
+  uv: new Set(["run"]),
+  poetry: new Set(["run"]),
+  pipenv: new Set(["run"]),
+  bundle: new Set(["exec"]),
+};
+
+const PYTHON_BINS = new Set(["python", "python3", "py"]);
+
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const RESERVED_PM_COMMANDS = new Set([
+  "install",
+  "i",
+  "add",
+  "remove",
+  "rm",
+  "uninstall",
+  "update",
+  "up",
+  "upgrade",
+  "exec",
+  "dlx",
+  "x",
+  "create",
+  "init",
+  "publish",
+  "pack",
+  "audit",
+  "outdated",
+  "list",
+  "ls",
+  "why",
+  "cache",
+  "config",
+  "login",
+  "logout",
+  "whoami",
+  "version",
+  "help",
+  "prune",
+  "store",
+  "dlx",
+]);
+
+const GENERIC_PORT_FLAG_PATTERN =
+  /^(?:--port(?:=.*)?|-p(?:=\d+|\d+)?|--bind(?:=.*)?|--listen(?:=.*)?)$/i;
+const DJANGO_ADDR_PORT_PATTERN = /^(?:\d{1,5}|(?:\[[^\]]+\]|[^\s:-][^:\s]*):\d{1,5})$/;
+const SHELL_CHAIN_PATTERN = /[;&|><`$()]/;
+
+/**
+ * Picks the primary HTTP port for framework passthrough from a lane's port map.
+ */
+export function selectPrimaryLanePort(
+  ports: Readonly<Record<string, number>>,
+  preferredPort?: number,
+): number | undefined {
+  if (
+    preferredPort !== undefined &&
+    Number.isInteger(preferredPort) &&
+    preferredPort >= 1 &&
+    preferredPort <= 65535
+  ) {
+    return preferredPort;
+  }
+  for (const key of PREFERRED_PORT_SERVICE_KEYS) {
+    const candidate = ports[key];
+    if (
+      candidate !== undefined &&
+      Number.isInteger(candidate) &&
+      candidate >= 1 &&
+      candidate <= 65535
+    ) {
+      return candidate;
+    }
+  }
+  for (const candidate of Object.values(ports)) {
+    if (Number.isInteger(candidate) && candidate >= 1 && candidate <= 65535) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function baseCommandName(raw: string): string {
+  const base = path.basename(raw.trim()).toLowerCase();
+  return base.replace(/\.(?:cmd|exe|bat|ps1|mjs|cjs|js)$/i, "");
+}
+
+function hasExplicitPortFlag(
+  args: readonly string[],
+  options?: { allowShortB?: boolean },
+): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i] ?? "";
+    if (GENERIC_PORT_FLAG_PATTERN.test(token)) {
+      return true;
+    }
+    if (options?.allowShortB && (token === "-b" || token.startsWith("-b="))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasExplicitDjangoAddrPort(argsAfterRunserver: readonly string[]): boolean {
+  for (let i = 0; i < argsAfterRunserver.length; i += 1) {
+    const token = argsAfterRunserver[i] ?? "";
+    if (token === "--") {
+      continue;
+    }
+    if (token.startsWith("-")) {
+      // Skip value-bearing flags like `--settings foo` or `--pythonpath bar`
+      if (
+        !token.includes("=") &&
+        (token === "--settings" ||
+          token === "--pythonpath" ||
+          token === "--verbosity" ||
+          token === "-v")
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    if (DJANGO_ADDR_PORT_PATTERN.test(token)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface UnwrappedCommand {
+  readonly bin: string;
+  readonly rawBin: string;
+  readonly args: readonly string[];
+}
+
+function unwrapRunnerPrefix(command: string, args: readonly string[]): UnwrappedCommand {
+  let curBin = command;
+  let curArgs = [...args];
+
+  for (let depth = 0; depth < 3; depth += 1) {
+    const name = baseCommandName(curBin);
+    if (DIRECT_RUNNERS.has(name)) {
+      // Skip runner flags like `npx --yes next dev`
+      let idx = 0;
+      while (idx < curArgs.length && (curArgs[idx] ?? "").startsWith("-")) {
+        const flag = curArgs[idx] ?? "";
+        if ((flag === "-p" || flag === "--package") && idx + 1 < curArgs.length) {
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      }
+      if (idx < curArgs.length) {
+        curBin = curArgs[idx] ?? curBin;
+        curArgs = curArgs.slice(idx + 1);
+        continue;
+      }
+      break;
+    }
+
+    const subSet = SUBCOMMAND_RUNNERS[name];
+    if (subSet && curArgs.length >= 2) {
+      const first = (curArgs[0] ?? "").toLowerCase();
+      if (subSet.has(first)) {
+        let idx = 1;
+        if (curArgs[idx] === "--") {
+          idx += 1;
+        }
+        if (idx < curArgs.length) {
+          curBin = curArgs[idx] ?? curBin;
+          curArgs = curArgs.slice(idx + 1);
+          continue;
+        }
+      }
+    }
+
+    break;
+  }
+
+  return {
+    bin: baseCommandName(curBin),
+    rawBin: curBin,
+    args: curArgs,
+  };
+}
+
+interface FrameworkMatch {
+  readonly framework: SupportedFramework;
+  readonly cliArgsToInject: readonly string[];
+  readonly extraEnv: Readonly<Record<string, string>>;
+  readonly alreadySpecified: boolean;
+}
+
+function matchDirectFramework(
+  rawCommand: string,
+  rawArgs: readonly string[],
+  port: number,
+): FrameworkMatch | null {
+  const unwrapped = unwrapRunnerPrefix(rawCommand, rawArgs);
+  const { bin, rawBin, args } = unwrapped;
+  const portStr = String(port);
+
+  // 1. Python module runners: `python -m uvicorn ...`, `python -m flask run`, `python manage.py runserver`
+  if (PYTHON_BINS.has(bin) && args.length >= 1) {
+    // Skip leading python flags like `-u`, `-B`
+    let idx = 0;
+    while (idx < args.length && /^-[uBOEsS]+$/.test(args[idx] ?? "")) {
+      idx += 1;
+    }
+    const token = args[idx] ?? "";
+    if (token === "-m" && idx + 1 < args.length) {
+      const mod = (args[idx + 1] ?? "").toLowerCase();
+      const modArgs = args.slice(idx + 2);
+      if (mod === "uvicorn") {
+        return {
+          framework: "uvicorn",
+          cliArgsToInject: ["--port", portStr],
+          extraEnv: { PORT: portStr },
+          alreadySpecified: hasExplicitPortFlag(modArgs),
+        };
+      }
+      if (mod === "flask") {
+        return matchFlaskArgs(modArgs, portStr);
+      }
+      return null;
+    }
+    if (path.basename(token).toLowerCase() === "manage.py") {
+      return matchDjangoArgs(args.slice(idx + 1), portStr);
+    }
+    return null;
+  }
+
+  // Direct `./manage.py runserver`
+  if (path.basename(rawBin).toLowerCase() === "manage.py") {
+    return matchDjangoArgs(args, portStr);
+  }
+
+  // 2. Next.js: `next dev` / `next start`
+  if (bin === "next") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "dev" || sub === "start") {
+      return {
+        framework: "next",
+        cliArgsToInject: ["--port", portStr],
+        extraEnv: { PORT: portStr },
+        alreadySpecified: hasExplicitPortFlag(args.slice(1)),
+      };
+    }
+    return null;
+  }
+
+  // 3. Vite: `vite`, `vite dev`, `vite preview` (never `vite build` / `vite optimize`)
+  if (bin === "vite") {
+    const first = (args[0] ?? "").toLowerCase();
+    if (first === "build" || first === "optimize") {
+      return null;
+    }
+    const hasStrictPort = args.includes("--strictPort");
+    return {
+      framework: "vite",
+      cliArgsToInject: hasStrictPort ? ["--port", portStr] : ["--port", portStr, "--strictPort"],
+      extraEnv: { PORT: portStr, VITE_PORT: portStr },
+      alreadySpecified: hasExplicitPortFlag(args),
+    };
+  }
+
+  // 4. Nuxt: `nuxt dev` / `nuxt preview` / `nuxi dev` / `nuxi preview`
+  if (bin === "nuxt" || bin === "nuxi") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "dev" || sub === "preview") {
+      return {
+        framework: "nuxt",
+        cliArgsToInject: ["--port", portStr],
+        extraEnv: { PORT: portStr, NUXT_PORT: portStr },
+        alreadySpecified: hasExplicitPortFlag(args.slice(1)),
+      };
+    }
+    return null;
+  }
+
+  // 5. Astro: `astro dev` / `astro preview`
+  if (bin === "astro") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "dev" || sub === "preview") {
+      return {
+        framework: "astro",
+        cliArgsToInject: ["--port", portStr],
+        extraEnv: { PORT: portStr },
+        alreadySpecified: hasExplicitPortFlag(args.slice(1)),
+      };
+    }
+    return null;
+  }
+
+  // 6. Remix: `remix vite:dev` / `remix dev`
+  if (bin === "remix") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "vite:dev" || sub === "dev") {
+      return {
+        framework: "remix",
+        cliArgsToInject: ["--port", portStr],
+        extraEnv: { PORT: portStr },
+        alreadySpecified: hasExplicitPortFlag(args.slice(1)),
+      };
+    }
+    return null;
+  }
+
+  // 7. Uvicorn: `uvicorn app:app`
+  if (bin === "uvicorn") {
+    return {
+      framework: "uvicorn",
+      cliArgsToInject: ["--port", portStr],
+      extraEnv: { PORT: portStr },
+      alreadySpecified: hasExplicitPortFlag(args),
+    };
+  }
+
+  // 8. Flask: `flask run` / `flask --app app run`
+  if (bin === "flask") {
+    return matchFlaskArgs(args, portStr);
+  }
+
+  // 9. Rails: `rails server` / `rails s` / `bin/rails s`
+  if (bin === "rails") {
+    const sub = (args[0] ?? "").toLowerCase();
+    if (sub === "server" || sub === "s") {
+      return {
+        framework: "rails",
+        cliArgsToInject: ["-p", portStr],
+        extraEnv: { PORT: portStr },
+        alreadySpecified: hasExplicitPortFlag(args.slice(1)),
+      };
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function matchFlaskArgs(args: readonly string[], portStr: string): FrameworkMatch | null {
+  let runIdx = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i] ?? "";
+    if (token === "--app" || token === "-A" || token === "-e" || token === "--env-file") {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      continue;
+    }
+    if (token === "run") {
+      runIdx = i;
+    }
+    break;
+  }
+  if (runIdx === -1) {
+    return null;
+  }
+  const afterRun = args.slice(runIdx + 1);
+  return {
+    framework: "flask",
+    cliArgsToInject: ["--port", portStr],
+    extraEnv: { PORT: portStr, FLASK_RUN_PORT: portStr },
+    alreadySpecified: hasExplicitPortFlag(afterRun),
+  };
+}
+
+function matchDjangoArgs(args: readonly string[], portStr: string): FrameworkMatch | null {
+  const sub = (args[0] ?? "").toLowerCase();
+  if (sub !== "runserver") {
+    return null;
+  }
+  const afterRunserver = args.slice(1);
+  return {
+    framework: "django",
+    cliArgsToInject: [`127.0.0.1:${portStr}`],
+    extraEnv: { PORT: portStr },
+    alreadySpecified: hasExplicitDjangoAddrPort(afterRunserver),
+  };
+}
+
+function extractPackageManagerScript(
+  command: string,
+  args: readonly string[],
+): {
+  readonly pm: string;
+  readonly scriptName: string;
+  readonly userExtraArgs: readonly string[];
+} | null {
+  const pm = baseCommandName(command);
+  if (!PACKAGE_MANAGERS.has(pm) || args.length === 0) {
+    return null;
+  }
+
+  if (args[0] === "run" && args.length >= 2) {
+    const scriptName = args[1] ?? "";
+    if (!scriptName || scriptName.startsWith("-")) {
+      return null;
+    }
+    return { pm, scriptName, userExtraArgs: args.slice(2) };
+  }
+
+  if (pm !== "npm") {
+    const first = args[0] ?? "";
+    if (!first || first.startsWith("-") || RESERVED_PM_COMMANDS.has(first.toLowerCase())) {
+      return null;
+    }
+    return { pm, scriptName: first, userExtraArgs: args.slice(1) };
+  }
+
+  return null;
+}
+
+function buildSafeExtraEnv(
+  candidateEnv: Readonly<Record<string, string>>,
+  existingEnv?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(candidateEnv)) {
+    if (!existingEnv || existingEnv[key] === undefined || existingEnv[key] === "") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure, zero-dependency framework port smart passthrough resolver.
+ * Never mutates user commands that already specify an explicit port flag or
+ * unrecognized commands (e.g. Express/Fastify/Go receive safe `PORT` env only).
+ */
+export function resolveFrameworkPortPassthrough(input: FrameworkPortInput): FrameworkPortResult {
+  if (input.enabled === false) {
+    return {
+      command: input.command,
+      args: [...input.args],
+      extraEnv: {},
+      injectedArgs: [],
+      injected: false,
+      skippedReason: "disabled",
+    };
+  }
+
+  const port = selectPrimaryLanePort(input.ports, input.preferredPort);
+  if (port === undefined) {
+    return {
+      command: input.command,
+      args: [...input.args],
+      extraEnv: {},
+      injectedArgs: [],
+      injected: false,
+      skippedReason: "no_lane_port",
+    };
+  }
+
+  const portStr = String(port);
+
+  // 1. Direct framework command detection
+  const directMatch = matchDirectFramework(input.command, input.args, port);
+  if (directMatch) {
+    if (directMatch.alreadySpecified) {
+      return {
+        command: input.command,
+        args: [...input.args],
+        extraEnv: {},
+        injectedArgs: [],
+        injected: false,
+        framework: directMatch.framework,
+        skippedReason: "user_specified_port",
+      };
+    }
+
+    const extraEnv = buildSafeExtraEnv(directMatch.extraEnv, input.existingEnv);
+    return {
+      command: input.command,
+      args: [...input.args, ...directMatch.cliArgsToInject],
+      extraEnv,
+      injectedArgs: [...directMatch.cliArgsToInject],
+      injected: true,
+      framework: directMatch.framework,
+    };
+  }
+
+  // 2. Package manager script detection (`pnpm dev`, `npm run dev`, `yarn dev`, `bun run dev`)
+  const pmScript = extractPackageManagerScript(input.command, input.args);
+  if (pmScript && input.packageScripts) {
+    const scriptBody = input.packageScripts[pmScript.scriptName]?.trim();
+    if (scriptBody && !SHELL_CHAIN_PATTERN.test(scriptBody)) {
+      const tokens = scriptBody.split(/\s+/).filter((t) => t.length > 0);
+      // Skip leading `ENV=VAL` assignments in the script body
+      let startIdx = 0;
+      let scriptSetsPortEnv = false;
+      while (startIdx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[startIdx] ?? "")) {
+        if ((tokens[startIdx] ?? "").startsWith("PORT=")) {
+          scriptSetsPortEnv = true;
+        }
+        startIdx += 1;
+      }
+      const scriptBin = tokens[startIdx];
+      const scriptArgs = tokens.slice(startIdx + 1);
+      if (scriptBin) {
+        const scriptMatch = matchDirectFramework(scriptBin, scriptArgs, port);
+        if (scriptMatch) {
+          const userSpecified =
+            scriptMatch.alreadySpecified ||
+            scriptSetsPortEnv ||
+            hasExplicitPortFlag(pmScript.userExtraArgs);
+          if (userSpecified) {
+            return {
+              command: input.command,
+              args: [...input.args],
+              extraEnv: {},
+              injectedArgs: [],
+              injected: false,
+              framework: scriptMatch.framework,
+              skippedReason: "user_specified_port",
+            };
+          }
+
+          const needsDoubleDash = pmScript.pm === "npm" && !input.args.includes("--");
+          const cliToAppend = needsDoubleDash
+            ? ["--", ...scriptMatch.cliArgsToInject]
+            : [...scriptMatch.cliArgsToInject];
+          const extraEnv = buildSafeExtraEnv(scriptMatch.extraEnv, input.existingEnv);
+          return {
+            command: input.command,
+            args: [...input.args, ...cliToAppend],
+            extraEnv,
+            injectedArgs: cliToAppend,
+            injected: true,
+            framework: scriptMatch.framework,
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Fallback for Express / Fastify / Go / generic servers:
+  // never touch CLI args, only ensure `PORT` env var is available if unset.
+  const fallbackEnv = buildSafeExtraEnv({ PORT: portStr }, input.existingEnv);
+  return {
+    command: input.command,
+    args: [...input.args],
+    extraEnv: fallbackEnv,
+    injectedArgs: [],
+    injected: false,
+    skippedReason: "unmatched_command",
+  };
+}
+
+/**
+ * Async wrapper that optionally inspects `<cwd>/package.json#scripts` before
+ * resolving framework port passthrough.
+ */
+export async function applyFrameworkPortPassthrough(
+  input: Omit<FrameworkPortInput, "packageScripts"> & { readonly cwd?: string },
+): Promise<FrameworkPortResult> {
+  let packageScripts: Record<string, string> | undefined;
+
+  if (
+    input.enabled !== false &&
+    input.cwd &&
+    extractPackageManagerScript(input.command, input.args)
+  ) {
+    try {
+      const raw = await readFile(path.join(input.cwd, "package.json"), "utf8");
+      const parsed = JSON.parse(raw) as { scripts?: unknown };
+      if (parsed && typeof parsed.scripts === "object" && parsed.scripts !== null) {
+        const scripts: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed.scripts)) {
+          if (typeof v === "string") {
+            scripts[k] = v;
+          }
+        }
+        packageScripts = scripts;
+      }
+    } catch {
+      // Missing or invalid package.json: fall back cleanly to env-only passthrough.
+    }
+  }
+
+  return resolveFrameworkPortPassthrough({
+    ...input,
+    ...(packageScripts ? { packageScripts } : {}),
+  });
+}
