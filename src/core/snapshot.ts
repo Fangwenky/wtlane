@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { chmod, copyFile, lstat, open, realpath, rename, rm, stat } from "node:fs/promises";
@@ -254,33 +254,99 @@ function defaultPgClientFactory(connectionString: string): PostgresClientLike {
   };
 }
 
+function isPg17TransactionTimeoutError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /unrecognized configuration parameter\s+"transaction_timeout"/i.test(msg);
+}
+
+function stripPg17TransactionTimeoutSetting(sql: string): string {
+  // Only strip the single PG 17+ preamble `SET transaction_timeout = 0;` line emitted
+  // before schema DDL/COPY data so row contents inside COPY blocks are never altered.
+  return sql.replace(/^SET\s+transaction_timeout\s*=\s*0;[ \t]*\r?\n/m, "");
+}
+
 function defaultPgToolRunner(
   command: string,
   args: readonly string[],
   options: PgToolExecOptions,
 ): Promise<PgToolExecResult> {
   const timeoutMs = options.timeoutMs ?? 120_000;
+  const safeEnv = stripDirectiveEnv(options.env);
+  if (options.input === undefined) {
+    return new Promise<PgToolExecResult>((resolve, reject) => {
+      execFile(
+        command,
+        [...args],
+        {
+          env: safeEnv,
+          encoding: "utf8",
+          timeout: timeoutMs,
+          maxBuffer: 64 * 1024 * 1024,
+        },
+        (error, stdout, stderr) => {
+          const outStr = typeof stdout === "string" ? stdout : String(stdout ?? "");
+          const errStr = typeof stderr === "string" ? stderr : String(stderr ?? "");
+          if (error) {
+            const detail = errStr.trim() || error.message;
+            reject(new Error(`${command} failed: ${detail}`));
+            return;
+          }
+          resolve({ stdout: outStr, stderr: errStr });
+        },
+      );
+    });
+  }
+
   return new Promise<PgToolExecResult>((resolve, reject) => {
-    execFile(
-      command,
-      [...args],
-      {
-        env: stripDirectiveEnv(options.env),
-        encoding: "utf8",
-        timeout: timeoutMs,
-        maxBuffer: 20 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        const outStr = typeof stdout === "string" ? stdout : String(stdout ?? "");
-        const errStr = typeof stderr === "string" ? stderr : String(stderr ?? "");
-        if (error) {
-          const detail = errStr.trim() || error.message;
-          reject(new Error(`${command} failed: ${detail}`));
+    const child = spawn(command, [...args], {
+      env: safeEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+        reject(new Error(`${command} timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.once("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+    child.once("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(
+            new Error(
+              `${command} failed: ${stderr.trim() || stdout.trim() || `exit code ${code}`}`,
+            ),
+          );
           return;
         }
-        resolve({ stdout: outStr, stderr: errStr });
-      },
-    );
+        resolve({ stdout, stderr });
+      }
+    });
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE if child exits early; close handler reports the real error.
+    });
+    child.stdin.end(options.input, "utf8");
   });
 }
 
@@ -1920,7 +1986,46 @@ export async function restoreLaneSnapshot(
             createdTargetSchema = true;
 
             // Phase 2: Restore targetSchema objects from dump in a single transaction.
-            await pgToolRunner("pg_restore", restoreArgs, { env: toolEnv, timeoutMs: 120_000 });
+            // Cross-version compatibility: PG 17+ pg_dump/pg_restore emits `SET transaction_timeout = 0;`
+            // which PG <= 16 servers reject inside `--single-transaction`. When detected, re-render the
+            // schema-filtered archive to SQL, strip that single preamble GUC, and apply atomically via psql.
+            try {
+              await pgToolRunner("pg_restore", restoreArgs, { env: toolEnv, timeoutMs: 120_000 });
+            } catch (restoreErr) {
+              if (!isPg17TransactionTimeoutError(restoreErr)) {
+                throw restoreErr;
+              }
+              const sqlExportArgs = [
+                "--no-owner",
+                "--no-privileges",
+                "--schema",
+                targetSchema,
+                dumpPath,
+              ];
+              const exported = await pgToolRunner("pg_restore", sqlExportArgs, {
+                env: toolEnv,
+                timeoutMs: 120_000,
+              });
+              const compatSql = stripPg17TransactionTimeoutSetting(exported.stdout);
+              const psqlArgs = [
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "--single-transaction",
+                "-h",
+                conn.host,
+                "-p",
+                String(conn.port),
+                ...(conn.username.length > 0 ? ["-U", conn.username] : []),
+                "-d",
+                targetDb,
+              ];
+              await pgToolRunner("psql", psqlArgs, {
+                env: toolEnv,
+                input: compatSql,
+                timeoutMs: 120_000,
+              });
+            }
             createdTargetSchema = false;
             const shouldDropOldSchema = renamedTargetToOld;
             renamedTargetToOld = false;

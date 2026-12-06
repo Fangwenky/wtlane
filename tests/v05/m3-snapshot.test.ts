@@ -1039,6 +1039,55 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
     expect(resWithCleanupWarn.warnings.some((w) => w.includes("temporary backup schema"))).toBe(
       true,
     );
+
+    // 5. Cross-version PG 17+ client -> PG 16 server fallback strips `SET transaction_timeout = 0;` and applies atomically via psql
+    events.length = 0;
+    failRestore = false;
+    schemaExists = true;
+    failDropOld = false;
+    let capturedPsqlInput = "";
+    const crossVersionRunner: PgToolRunner = async (file, args, opts) => {
+      events.push(`${file}:${args.join(" ")}`);
+      if (file === "pg_restore" && args.includes("-d")) {
+        throw new Error(
+          'pg_restore failed: pg_restore: error: could not execute query: ERROR:  unrecognized configuration parameter "transaction_timeout"\nCommand was: SET transaction_timeout = 0;',
+        );
+      }
+      if (file === "pg_restore") {
+        return {
+          stdout: [
+            "SET statement_timeout = 0;",
+            "SET transaction_timeout = 0;",
+            "SET client_encoding = 'UTF8';",
+            "CREATE TABLE wtlane_feat_atomic.notes (id int);",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (file === "psql") {
+        capturedPsqlInput = opts.input ?? "";
+        expect(opts.env.PGPASSWORD).toBe("secret");
+        expect(opts.env.WTLANE_DIRECTIVE_FILE).toBeUndefined();
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const crossRes = await restoreLaneSnapshot({
+      worktreePath: linkedWt,
+      target: "schema-good",
+      skipSafetySnapshot: true,
+      env: { ...env, WTLANE_DIRECTIVE_FILE: "/tmp/should-not-leak" },
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner: crossVersionRunner,
+    });
+    expect(crossRes.restored.name).toBe("schema-good");
+    expect(events.some((e) => e.startsWith("psql:") && e.includes("--single-transaction"))).toBe(
+      true,
+    );
+    expect(capturedPsqlInput).not.toContain("SET transaction_timeout = 0;");
+    expect(capturedPsqlInput).toContain("CREATE TABLE wtlane_feat_atomic.notes");
   });
 
   it("P0-2: restoring oldest auto-1 when max_auto_snapshots=3 preserves auto-1, saves pre_restore, and prunes only oldest non-protected auto-2", async () => {
