@@ -2000,6 +2000,8 @@ export async function restoreLaneSnapshot(
                 "--no-privileges",
                 "--schema",
                 targetSchema,
+                "-f",
+                "-",
                 dumpPath,
               ];
               const exported = await pgToolRunner("pg_restore", sqlExportArgs, {

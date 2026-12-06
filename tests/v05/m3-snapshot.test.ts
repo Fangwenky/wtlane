@@ -1054,6 +1054,8 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
         );
       }
       if (file === "pg_restore") {
+        expect(args).toContain("-f");
+        expect(args).toContain("-");
         return {
           stdout: [
             "SET statement_timeout = 0;",
