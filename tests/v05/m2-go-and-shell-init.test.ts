@@ -164,14 +164,14 @@ describe("v0.5.0 M2 — wtlane go & wtlane shell-init security and workflows", (
           leafSlug: "feat-ok",
           dirTemplate: "../../outside/{{slug}}",
         }),
-      ).rejects.toThrow(/escapes/i);
+      ).rejects.toThrow(/escapes|path segments are forbidden/i);
     });
   });
 
   describe("wtlane go end-to-end creation, `-` switch, `-x` anti-injection, and 4–6 line receipt", () => {
     it("creates sibling worktree, switches with `go -`, writes directive file, and renders clean 4-6 line receipt", async () => {
       const { mainRepo, stateDir, configDir } = await createGitRepo();
-      const directiveFile = path.join(stateDir, "cd.directive");
+      const directiveFile = path.join(stateDir, "wtlane-cd.go1");
       await writeFile(directiveFile, "", { mode: 0o600 });
       await chmod(directiveFile, 0o600);
 
@@ -210,27 +210,36 @@ describe("v0.5.0 M2 — wtlane go & wtlane shell-init security and workflows", (
       expect(receipt).toMatch(/ready in \d+(?:\.\d+)?(?:ms|s)/);
 
       // Re-running `go feat-auth` is idempotent and reuses the existing worktree
+      const envReuse: NodeJS.ProcessEnv = { ...env };
+      delete envReuse[WTLANE_DIRECTIVE_FILE_ENV];
       const resReuse = await runGo({
         target: "feat-auth",
         cwd: mainRepo,
-        env,
-        registry: { stateDir, env },
+        env: envReuse,
+        registry: { stateDir, env: envReuse },
         upRunner: (opts) => runUp({ ...opts, proxyManager: noopProxy }),
       });
       expect(resReuse.createdWorktree).toBe(false);
       expect(resReuse.worktreePath).toBe(res1.worktreePath);
 
-      // `wtlane go -` from feat-auth switches back to mainRepo
+      // `wtlane go -` from feat-auth switches back to mainRepo (fresh empty directive file per invocation)
+      const directiveFile2 = path.join(stateDir, "wtlane-cd.go2");
+      await writeFile(directiveFile2, "", { mode: 0o600 });
+      await chmod(directiveFile2, 0o600);
+      const env2: NodeJS.ProcessEnv = {
+        ...env,
+        [WTLANE_DIRECTIVE_FILE_ENV]: directiveFile2,
+      };
       const resPrev = await runGo({
         target: "-",
         cwd: res1.worktreePath,
-        env,
-        registry: { stateDir, env },
+        env: env2,
+        registry: { stateDir, env: env2 },
         upRunner: (opts) => runUp({ ...opts, proxyManager: noopProxy }),
       });
       expect(resPrev.switchedToPrevious).toBe(true);
       expect(resPrev.worktreePath).toBe(mainRepo);
-      expect((await readFile(directiveFile, "utf8")).trim()).toBe(mainRepo);
+      expect((await readFile(directiveFile2, "utf8")).trim()).toBe(mainRepo);
     });
 
     it("executes `-x <cmd...>` via direct spawn(bin, args, { shell: false }) with zero shell injection", async () => {
@@ -325,7 +334,7 @@ describe("v0.5.0 M2 — wtlane go & wtlane shell-init security and workflows", (
         expect(script).not.toMatch(/\beval\b/);
         expect(script).toContain("mktemp");
         expect(script).toContain("WTLANE_DIRECTIVE_FILE");
-        expect(script).toContain('rm -f "$_wtlane_dir_file"');
+        expect(script).toContain('rm -f -- "$_wtlane_dir_file"');
         expect(script).toContain('cd -- "$_wtlane_target"');
         expect(script).toContain("WTLANE_LANE");
         if (shell !== "fish") {
@@ -346,7 +355,11 @@ describe("v0.5.0 M2 — wtlane go & wtlane shell-init security and workflows", (
       const tmp = await makeTempDir("wtlane-shell-exec-");
       const specialLane = path.join(tmp, "lane with spaces 'and' quotes");
       await mkdir(specialLane, { recursive: true });
-      await writeFile(path.join(specialLane, ".git"), "gitdir: /tmp/fake\n", "utf8");
+      await writeFile(
+        path.join(specialLane, ".git"),
+        "gitdir: /tmp/repo/.git/worktrees/special\n",
+        "utf8",
+      );
 
       const binDir = path.join(tmp, "bin");
       await mkdir(binDir, { recursive: true });
@@ -410,19 +423,19 @@ printf 'PWD=%s\\nLANE=%s\\n' "$PWD" "$WTLANE_LANE"`,
     it("blocks symlink, insecure permissions, wrong UID, control chars, and non-directory targets in writeDirectiveTarget", async () => {
       const tmp = await makeTempDir("wtlane-directive-sec-");
       const validDir = await makeTempDir("wtlane-directive-target-");
-      const realFile = path.join(tmp, "real.cd");
+      const realFile = path.join(tmp, "wtlane-cd.real01");
       await writeFile(realFile, "", { mode: 0o600 });
       await chmod(realFile, 0o600);
 
       // 1. Symlink directive file -> rejected
-      const symFile = path.join(tmp, "sym.cd");
+      const symFile = path.join(tmp, "wtlane-cd.sym01");
       await symlink(realFile, symFile);
       await expect(writeDirectiveTarget(validDir, { directiveFile: symFile })).rejects.toThrow(
         /symbolic link/i,
       );
 
       // 2. Group/world readable permissions (0644) -> rejected
-      const looseFile = path.join(tmp, "loose.cd");
+      const looseFile = path.join(tmp, "wtlane-cd.loose1");
       await writeFile(looseFile, "", { mode: 0o644 });
       await chmod(looseFile, 0o644);
       await expect(writeDirectiveTarget(validDir, { directiveFile: looseFile })).rejects.toThrow(

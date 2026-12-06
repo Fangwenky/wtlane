@@ -1,20 +1,24 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { existsSync, constants as fsConstants } from "node:fs";
+import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { CliError } from "../cli/output.js";
 import { writeDirectiveTarget } from "../cli/shell-init.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
+import { hasControlChars, sanitizeTerminalText, stripDirectiveEnv } from "../utils/terminal.js";
 import {
   ensureStateDir,
   resolveGlobalConfigPath,
+  resolveLastLaneLockPath,
   resolveLastLanePath,
   type StatePathOptions,
 } from "../utils/xdg.js";
+import { withFileLock } from "./lock.js";
 import { runUp, type UpOptions, type UpResult } from "./orchestrator.js";
+import { runInteractivePassthroughProcess } from "./process-manager.js";
 import type { RegistryOptions } from "./registry.js";
 import {
   canonicalizePath,
@@ -78,24 +82,14 @@ export interface GoResult {
   readonly warnings: readonly string[];
 }
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
 }
 
 /**
  * Strictly validates a git branch name for `wtlane go <branch>` to prevent
- * flag injection (`-evil`), path traversal (`..`), control chars, and invalid
- * git refnames (`HEAD`, `@`, `foo.lock`, etc.).
+ * flag injection (`-evil`), path traversal (`..`), control chars (C0/DEL/C1),
+ * `refs/` prefixes, and invalid git refnames (`HEAD`, `@`, `foo.lock`, etc.).
  */
 export function validateLaneBranchName(rawBranch: string): string {
   const branch = rawBranch;
@@ -111,7 +105,7 @@ export function validateLaneBranchName(rawBranch: string): string {
   if (hasControlChars(branch)) {
     throw new CliError(
       "INVALID_BRANCH_NAME",
-      "Branch name must not contain NUL or ASCII control characters.",
+      "Branch name must not contain NUL or ASCII/C1 control characters.",
     );
   }
   if (branch.startsWith("-")) {
@@ -120,10 +114,10 @@ export function validateLaneBranchName(rawBranch: string): string {
       `Invalid branch name "${branch}": branch names must not start with "-".`,
     );
   }
-  if (branch === "HEAD" || branch === "@") {
+  if (branch === "HEAD" || branch === "@" || branch.startsWith("refs/")) {
     throw new CliError(
       "INVALID_BRANCH_NAME",
-      `Invalid branch name "${branch}": reserved git ref name is not allowed.`,
+      `Invalid branch name "${branch}": reserved git ref name or "refs/" prefix is not allowed.`,
     );
   }
   if (
@@ -171,9 +165,107 @@ function isStrictChildPath(parentRealDir: string, candidatePath: string): boolea
   );
 }
 
+function isSameOrInsidePath(baseRealDir: string, candidatePath: string): boolean {
+  return candidatePath === baseRealDir || isStrictChildPath(baseRealDir, candidatePath);
+}
+
+function validateDirTemplateRuntime(template: string): void {
+  if (hasControlChars(template)) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      "Configured [lanes].dir_template contains control characters.",
+    );
+  }
+  if (template.startsWith("/") || template.startsWith("\\") || /^[A-Za-z]:/.test(template)) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing [lanes].dir_template "${template}": must be a relative path under the repository parent directory.`,
+    );
+  }
+  const segments = template.split(/[\\/]+/);
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing [lanes].dir_template "${template}": "." and ".." path segments are forbidden.`,
+    );
+  }
+  if (!template.includes("{{slug}}")) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing [lanes].dir_template "${template}": template must include "{{slug}}".`,
+    );
+  }
+}
+
+/**
+ * Verifies every existing path segment strictly below `primaryParent` down to
+ * `candidatePath` via `lstat`, rejecting any intermediate or leaf symbolic link
+ * or non-directory intermediate component, and confirming `realpath` stays strictly
+ * inside `primaryParent`.
+ */
+async function assertNoSymlinkSegmentsUnderParent(
+  primaryParent: string,
+  candidatePath: string,
+): Promise<void> {
+  const rel = path.relative(primaryParent, candidatePath);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(rel)
+  ) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing lane path "${candidatePath}": escapes repository parent directory "${primaryParent}".`,
+    );
+  }
+
+  const segments = rel.split(path.sep).filter((seg) => seg.length > 0);
+  let cursor = primaryParent;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg) continue;
+    cursor = path.join(cursor, seg);
+    const isLeaf = i === segments.length - 1;
+    let st: Awaited<ReturnType<typeof lstat>>;
+    try {
+      st = await lstat(cursor);
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        // Remaining segments do not exist yet; safe.
+        break;
+      }
+      throw error;
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new CliError(
+        "PATH_SECURITY_ERROR",
+        `Refusing lane path "${candidatePath}": ${isLeaf ? "target" : "intermediate directory"} "${cursor}" is a symbolic link.`,
+      );
+    }
+    if (!isLeaf && !st.isDirectory()) {
+      throw new CliError(
+        "PATH_SECURITY_ERROR",
+        `Refusing lane path "${candidatePath}": intermediate path "${cursor}" exists and is not a directory.`,
+      );
+    }
+
+    const realCursor = await realpath(cursor);
+    if (!isStrictChildPath(primaryParent, realCursor)) {
+      throw new CliError(
+        "PATH_SECURITY_ERROR",
+        `Refusing lane path "${candidatePath}": "${cursor}" resolves to "${realCursor}" outside "${primaryParent}".`,
+      );
+    }
+  }
+}
+
 /**
  * Derives a safe sibling worktree directory under `<primaryParent>/<repoName>.lanes/<leaf>`
- * (or custom `[lanes].dir_template`), strictly preventing path traversal and symlink escape.
+ * (or custom `[lanes].dir_template`), strictly preventing path traversal, intermediate
+ * symlink escape, and nesting inside the primary worktree.
  */
 export async function deriveSafeLanePath(options: {
   readonly primaryWorktreePath: string;
@@ -190,119 +282,83 @@ export async function deriveSafeLanePath(options: {
       .slice(0, 64) || "repo";
   const safeLeaf = toDnsSafeSlug(options.leafSlug, MAX_SLUG_LENGTH);
 
-  let lanesDir: string;
   let targetPath: string;
-
   if (options.dirTemplate && options.dirTemplate.trim().length > 0) {
     const template = options.dirTemplate.trim();
-    if (hasControlChars(template)) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        "Configured [lanes].dir_template contains control characters.",
-      );
-    }
+    validateDirTemplateRuntime(template);
     const expanded = template.replaceAll("{{repo}}", safeRepoName).replaceAll("{{slug}}", safeLeaf);
     if (hasControlChars(expanded)) {
       throw new CliError("PATH_SECURITY_ERROR", "Expanded lane path contains control characters.");
     }
-    const resolvedTarget = path.resolve(primaryParent, expanded);
-    if (!isStrictChildPath(primaryParent, resolvedTarget)) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lane path "${resolvedTarget}": escapes repository parent directory "${primaryParent}".`,
-      );
-    }
-    targetPath = resolvedTarget;
-    lanesDir = path.dirname(resolvedTarget);
+    targetPath = path.resolve(primaryParent, expanded);
   } else {
-    lanesDir = path.resolve(primaryParent, `${safeRepoName}.lanes`);
-    targetPath = path.resolve(lanesDir, safeLeaf);
+    targetPath = path.resolve(primaryParent, `${safeRepoName}.lanes`, safeLeaf);
   }
 
-  // Verify lanesDir does not traverse outside primaryParent and is not a symlink.
-  if (lanesDir !== primaryParent && !isStrictChildPath(primaryParent, lanesDir)) {
+  if (!isStrictChildPath(primaryParent, targetPath)) {
     throw new CliError(
       "PATH_SECURITY_ERROR",
-      `Refusing lanes directory "${lanesDir}": escapes repository parent "${primaryParent}".`,
+      `Refusing lane path "${targetPath}": escapes repository parent directory "${primaryParent}".`,
     );
   }
 
-  try {
-    const lanesStat = await lstat(lanesDir);
-    if (lanesStat.isSymbolicLink()) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lanes directory "${lanesDir}": symbolic links are not allowed.`,
-      );
-    }
-    if (!lanesStat.isDirectory()) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lanes directory "${lanesDir}": path exists and is not a directory.`,
-      );
-    }
-    const realLanesDir = await realpath(lanesDir);
-    if (realLanesDir !== primaryParent && !isStrictChildPath(primaryParent, realLanesDir)) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lanes directory "${lanesDir}": resolves to "${realLanesDir}" outside "${primaryParent}".`,
-      );
-    }
-    lanesDir = realLanesDir;
-    targetPath = path.resolve(lanesDir, path.basename(targetPath));
-  } catch (error) {
-    if (error instanceof CliError) {
-      throw error;
-    }
-    if (!(isErrnoException(error) && error.code === "ENOENT")) {
-      throw error;
-    }
-  }
-
-  if (!isStrictChildPath(lanesDir, targetPath) || path.dirname(targetPath) !== lanesDir) {
+  // Never allow targetPath to equal or nest inside the primary worktree directory.
+  if (isSameOrInsidePath(canonicalPrimary, targetPath)) {
     throw new CliError(
       "PATH_SECURITY_ERROR",
-      `Refusing lane target "${targetPath}": escapes lanes directory "${lanesDir}".`,
+      `Refusing lane path "${targetPath}": lane directory must not equal or nest inside primary worktree "${canonicalPrimary}".`,
     );
   }
 
-  try {
-    const targetStat = await lstat(targetPath);
-    if (targetStat.isSymbolicLink()) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lane target "${targetPath}": symbolic links are not allowed.`,
-      );
-    }
-    const realTarget = await realpath(targetPath);
-    if (path.dirname(realTarget) !== lanesDir) {
-      throw new CliError(
-        "PATH_SECURITY_ERROR",
-        `Refusing lane target "${targetPath}": resolves to "${realTarget}" outside "${lanesDir}".`,
-      );
-    }
-    targetPath = realTarget;
-  } catch (error) {
-    if (error instanceof CliError) {
-      throw error;
-    }
-    if (!(isErrnoException(error) && error.code === "ENOENT")) {
-      throw error;
-    }
+  // Walk EVERY existing segment from primaryParent down to targetPath rejecting symlinks.
+  await assertNoSymlinkSegmentsUnderParent(primaryParent, targetPath);
+
+  const canonicalTarget = await canonicalizePath(targetPath);
+  if (!isStrictChildPath(primaryParent, canonicalTarget)) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing lane path "${targetPath}": canonical path "${canonicalTarget}" escapes "${primaryParent}".`,
+    );
+  }
+  if (isSameOrInsidePath(canonicalPrimary, canonicalTarget)) {
+    throw new CliError(
+      "PATH_SECURITY_ERROR",
+      `Refusing lane path "${targetPath}": canonical path "${canonicalTarget}" nests inside primary worktree "${canonicalPrimary}".`,
+    );
   }
 
-  return { lanesDir, targetPath };
+  const lanesDir = path.dirname(canonicalTarget);
+  return { lanesDir, targetPath: canonicalTarget };
 }
 
 /**
- * Reads per-repository last-lane switch history from `$WTLANE_STATE_DIR/last-lane.json`.
+ * Safely reads per-repository last-lane switch history from `$WTLANE_STATE_DIR/last-lane.json`
+ * using `lstat` + `O_NOFOLLOW` to reject symlinked history files.
  */
 export async function readLastLaneHistory(
   options: StatePathOptions = {},
 ): Promise<LastLaneHistory> {
   const filePath = resolveLastLanePath(options);
   try {
-    const raw = await readFile(filePath, "utf8");
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { version: 1, repos: {} };
+    }
+    const flags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+    const handle = await open(filePath, flags);
+    let raw: string;
+    try {
+      const fdStat = await handle.stat();
+      if (!fdStat.isFile()) {
+        return { version: 1, repos: {} };
+      }
+      raw = await handle.readFile({ encoding: "utf8" });
+    } finally {
+      await handle.close();
+    }
+
     const parsed = JSON.parse(raw) as {
       version?: unknown;
       repos?: Record<string, { current?: unknown; previous?: unknown; updated_at?: unknown }>;
@@ -330,7 +386,8 @@ export async function readLastLaneHistory(
 }
 
 /**
- * Records a lane transition (`fromPath -> toPath`) in `$WTLANE_STATE_DIR/last-lane.json`.
+ * Records a lane transition (`fromPath -> toPath`) under file lock in
+ * `$WTLANE_STATE_DIR/last-lane.json`.
  */
 export async function recordLaneSwitch(
   gitCommonDir: string,
@@ -343,26 +400,82 @@ export async function recordLaneSwitch(
     canonicalizePath(fromPath),
     canonicalizePath(toPath),
   ]);
-  const history = await readLastLaneHistory(options);
-  const existing = history.repos[realCommon];
-  const nextPrevious =
-    realFrom !== realTo ? realFrom : existing?.previous !== realTo ? existing?.previous : undefined;
+  const filePath = resolveLastLanePath(options);
+  await ensureStateDir(path.dirname(filePath));
 
-  const nextHistory: LastLaneHistory = {
-    version: 1,
-    repos: {
-      ...history.repos,
-      [realCommon]: {
-        current: realTo,
-        ...(nextPrevious ? { previous: nextPrevious } : {}),
-        updated_at: new Date().toISOString(),
+  await withFileLock(resolveLastLaneLockPath(options), async () => {
+    const history = await readLastLaneHistory(options);
+    const existing = history.repos[realCommon];
+    const nextPrevious =
+      realFrom !== realTo
+        ? realFrom
+        : existing?.previous !== realTo
+          ? existing?.previous
+          : undefined;
+
+    const nextHistory: LastLaneHistory = {
+      version: 1,
+      repos: {
+        ...history.repos,
+        [realCommon]: {
+          current: realTo,
+          ...(nextPrevious ? { previous: nextPrevious } : {}),
+          updated_at: new Date().toISOString(),
+        },
       },
-    },
-  };
+    };
 
-  await ensureStateDir(path.dirname(resolveLastLanePath(options)));
-  await writeFileAtomic(resolveLastLanePath(options), `${JSON.stringify(nextHistory, null, 2)}\n`, {
-    mode: 0o600,
+    await writeFileAtomic(filePath, `${JSON.stringify(nextHistory, null, 2)}\n`, {
+      mode: 0o600,
+    });
+  });
+}
+
+/**
+ * Clears references to a removed lane path from `$WTLANE_STATE_DIR/last-lane.json`
+ * (used by `wtlane pr --done` so `wtlane go -` never points at a deleted PR worktree).
+ */
+export async function removeLaneFromHistory(
+  gitCommonDir: string,
+  removedPath: string,
+  fallbackPath: string,
+  options: StatePathOptions = {},
+): Promise<void> {
+  const [realCommon, realRemoved, realFallback] = await Promise.all([
+    canonicalizePath(gitCommonDir),
+    canonicalizePath(removedPath),
+    canonicalizePath(fallbackPath),
+  ]);
+  const filePath = resolveLastLanePath(options);
+  await ensureStateDir(path.dirname(filePath));
+
+  await withFileLock(resolveLastLaneLockPath(options), async () => {
+    const history = await readLastLaneHistory(options);
+    const existing = history.repos[realCommon];
+    if (!existing) {
+      return;
+    }
+    const nextCurrent = existing.current === realRemoved ? realFallback : existing.current;
+    const nextPrevious =
+      existing.previous === realRemoved || existing.previous === nextCurrent
+        ? undefined
+        : existing.previous;
+
+    const nextHistory: LastLaneHistory = {
+      version: 1,
+      repos: {
+        ...history.repos,
+        [realCommon]: {
+          current: nextCurrent,
+          ...(nextPrevious ? { previous: nextPrevious } : {}),
+          updated_at: new Date().toISOString(),
+        },
+      },
+    };
+
+    await writeFileAtomic(filePath, `${JSON.stringify(nextHistory, null, 2)}\n`, {
+      mode: 0o600,
+    });
   });
 }
 
@@ -507,34 +620,23 @@ export function parseGoExecTokens(rawTokens: readonly string[]): {
 }
 
 /**
- * Spawns a command directly via `spawn(bin, args, { shell: false })` in the
- * target lane directory with isolated environment variables (zero shell injection).
+ * Spawns a command directly via `runInteractivePassthroughProcess` (`shell: false`,
+ * `WTLANE_DIRECTIVE_FILE` stripped, full `SIGINT`/`SIGTERM` forwarding, listener
+ * cleanup, and standard `128 + os.constants.signals[signal]` exit code mapping).
  */
 export function spawnDirectNoShell(options: {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly writeStderr?: (chunk: string) => void;
 }): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(options.command, [...options.args], {
-      cwd: options.cwd,
-      env: options.env,
-      stdio: "inherit",
-      shell: false,
-    });
-    child.on("error", (err) => {
-      reject(
-        new CliError("EXEC_SPAWN_FAILED", `Failed to launch "${options.command}": ${err.message}`),
-      );
-    });
-    child.on("close", (code, signal) => {
-      if (signal) {
-        resolve(128);
-      } else {
-        resolve(code ?? 0);
-      }
-    });
+  return runInteractivePassthroughProcess({
+    command: options.command,
+    args: options.args,
+    cwd: options.cwd,
+    env: stripDirectiveEnv(options.env),
+    ...(options.writeStderr ? { writeStderr: options.writeStderr } : {}),
   });
 }
 
@@ -587,31 +689,33 @@ export function formatGoReceipt(
   const underline = (text: string): string => (color ? `\x1b[4m${text}\x1b[0m` : text);
   const bold = (text: string): string => (color ? `\x1b[1m${text}\x1b[0m` : text);
 
+  const safeSlug = sanitizeTerminalText(result.slug);
+  const safePath = sanitizeTerminalText(result.worktreePath);
   const lines: string[] = [];
-  lines.push(
-    `${okGlyph} ${bold(result.slug)} ready in ${formatElapsedDuration(result.durationMs)}`,
-  );
+  lines.push(`${okGlyph} ${bold(safeSlug)} ready in ${formatElapsedDuration(result.durationMs)}`);
 
   const routeEntries = result.upResult ? Object.values(result.upResult.routes) : [];
   const primaryRoute =
     routeEntries.find((r) => r.name === "web" || r.service === "web") ?? routeEntries[0];
   if (primaryRoute) {
-    lines.push(`  ${dim("url  ")}  ${underline(primaryRoute.url)}`);
+    lines.push(`  ${dim("url  ")}  ${underline(sanitizeTerminalText(primaryRoute.url))}`);
   }
 
   const dbSummary = summarizeDbResources(result.upResult);
   if (dbSummary) {
-    lines.push(`  ${dim("db   ")}  ${dbSummary}`);
+    lines.push(`  ${dim("db   ")}  ${sanitizeTerminalText(dbSummary)}`);
   }
 
   const portEntries = result.upResult ? Object.entries(result.upResult.ports) : [];
   if (portEntries.length > 0) {
-    const portText = portEntries.map(([k, v]) => `${k} ${v}`).join(" · ");
+    const portText = portEntries.map(([k, v]) => `${sanitizeTerminalText(k)} ${v}`).join(" · ");
     lines.push(`  ${dim("ports")}  ${portText}`);
   }
 
   if (options.execDisplay) {
-    lines.push(`  ${dim("next ")}  opening ${options.execDisplay} in ${result.worktreePath}`);
+    lines.push(
+      `  ${dim("next ")}  opening ${sanitizeTerminalText(options.execDisplay)} in ${safePath}`,
+    );
   } else {
     lines.push(`  ${dim("next ")}  wtlane run <cmd>`);
   }
@@ -622,7 +726,8 @@ export function formatGoReceipt(
 /**
  * Single primary entry point `wtlane go <branch|->`:
  * creates or switches to the branch's isolated worktree lane, runs idempotent
- * `wtlane up`, updates `last-lane.json`, and writes `WTLANE_DIRECTIVE_FILE`.
+ * `wtlane up` (rolling back newly created worktree/branch on failure), updates
+ * `last-lane.json`, and writes `WTLANE_DIRECTIVE_FILE`.
  */
 export async function runGo(options: GoOptions): Promise<GoResult> {
   const startedAt = Date.now();
@@ -644,6 +749,7 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
   let targetBranch: string;
   let targetWorktreePath: string;
   let createdWorktree = false;
+  let createdBranch = false;
 
   options.onProgress?.("worktree", "running");
 
@@ -665,7 +771,9 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
 
     const canonicalCandidate = await canonicalizePath(candidatePath);
     const worktrees = await listGitWorktrees(currentWorktree.primaryWorktreePath);
-    const matched = worktrees.find((wt) => wt.path === canonicalCandidate && !wt.bare);
+    const matched = worktrees.find(
+      (wt) => wt.path === canonicalCandidate && !wt.bare && !wt.prunable,
+    );
     if (!matched) {
       options.onProgress?.("worktree", "failed");
       throw new CliError(
@@ -680,25 +788,28 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
   } else {
     targetBranch = validateLaneBranchName(options.target);
     const worktrees = await listGitWorktrees(currentWorktree.primaryWorktreePath);
-    const existingByBranch = worktrees.find((wt) => wt.branch === targetBranch && !wt.bare);
+    const existingByBranch = worktrees.find(
+      (wt) => wt.branch === targetBranch && !wt.bare && !wt.prunable,
+    );
 
     if (existingByBranch) {
       targetWorktreePath = existingByBranch.path;
       options.onProgress?.("worktree", "done");
     } else {
+      // Do not silently swallow invalid global config TOML syntax errors (ENOENT already returns defaults).
       const globalCfg = await loadGlobalConfig(
         resolveGlobalConfigPath({
           env,
           ...(options.homeDir ? { homeDir: options.homeDir } : {}),
           ...(options.configDir ? { configDir: options.configDir } : {}),
         }),
-      ).catch(() => null);
+      );
 
       const baseSlug = toDnsSafeSlug(targetBranch, MAX_SLUG_LENGTH);
       let resolved = await deriveSafeLanePath({
         primaryWorktreePath: currentWorktree.primaryWorktreePath,
         leafSlug: baseSlug,
-        dirTemplate: globalCfg?.config.lanes?.dir_template,
+        dirTemplate: globalCfg.config.lanes?.dir_template,
       });
 
       // Avoid colliding with an existing directory belonging to a different branch.
@@ -708,7 +819,7 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
         resolved = await deriveSafeLanePath({
           primaryWorktreePath: currentWorktree.primaryWorktreePath,
           leafSlug: disambiguatedSlug,
-          dirTemplate: globalCfg?.config.lanes?.dir_template,
+          dirTemplate: globalCfg.config.lanes?.dir_template,
         });
       }
 
@@ -750,6 +861,7 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
 
       targetWorktreePath = await canonicalizePath(resolved.targetPath);
       createdWorktree = true;
+      createdBranch = !hasLocalBranch;
       options.onProgress?.("worktree", "done");
     }
   }
@@ -781,6 +893,21 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
       options.onProgress?.("ports", "done");
     } catch (error) {
       options.onProgress?.("db", "failed");
+      // Roll back ONLY worktree/branch newly created during this invocation.
+      if (createdWorktree) {
+        await execGit(
+          ["worktree", "remove", "--force", "--", targetWorktreePath],
+          currentWorktree.primaryWorktreePath,
+          env,
+        ).catch(() => {});
+      }
+      if (createdBranch) {
+        await execGit(
+          ["branch", "-D", "--", targetBranch],
+          currentWorktree.primaryWorktreePath,
+          env,
+        ).catch(() => {});
+      }
       throw error;
     }
   } else {

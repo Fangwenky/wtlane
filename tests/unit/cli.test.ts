@@ -111,7 +111,7 @@ describe("wtlane CLI skeleton", () => {
     for (const verb of ["go", "pr", "run", "snap", "ui · top", "down"]) {
       expect(res.stdout).toContain(verb);
     }
-    expect(res.stdout).toContain("Run wtlane --help --all for 14 plumbing commands");
+    expect(res.stdout).toContain("Run wtlane --help --all for 18 plumbing commands");
 
     const allRes = await runCliBinary(cliBundlePath, ["--help", "--all"]);
     expect(allRes.code).toBe(0);

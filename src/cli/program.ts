@@ -291,6 +291,29 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     }
   };
 
+  const resolveAutoInjectPortEnabled = async (
+    portInjectFlag: boolean | undefined,
+  ): Promise<boolean> => {
+    if (portInjectFlag === false) {
+      return false;
+    }
+    try {
+      const [{ loadGlobalConfig }, { resolveGlobalConfigPath }] = await Promise.all([
+        import("../config/global-schema.js"),
+        import("../utils/xdg.js"),
+      ]);
+      const loadedGlobal = await loadGlobalConfig(
+        resolveGlobalConfigPath({
+          env: baseEnv,
+          ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+        }),
+      );
+      return loadedGlobal.config.exec?.auto_inject_port !== false;
+    } catch {
+      return true;
+    }
+  };
+
   const handleCommandError = (
     commandName: string,
     asJson: boolean,
@@ -917,6 +940,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("--config <path>", "Explicit path to a wtlane.toml configuration file")
     .option("--no-auto-up", "Fail if the worktree has not been initialized with wtlane up")
     .option("--no-port-inject", "Disable automatic framework port argument/env passthrough")
+    .option("--service <name>", "Target port service name for framework port passthrough")
+    .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
     .option(
       "--unsafe-allow-primary-state",
       "Allow executing even if linked worktree points to primary database state",
@@ -947,6 +972,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           config?: string;
           autoUp?: boolean;
           portInject?: boolean;
+          service?: string;
+          nonInteractive?: boolean;
           unsafeAllowPrimaryState?: boolean;
           interactive?: boolean;
           managed?: boolean;
@@ -983,10 +1010,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               startManagedDaemonProcess,
             },
             { applyFrameworkPortPassthrough },
+            { runUpWithPrimaryDbSelfHeal },
           ] = await Promise.all([
             import("../core/orchestrator.js"),
             import("../core/process-manager.js"),
             import("../core/framework-port.js"),
+            import("./self-heal.js"),
           ]);
 
           const execMode = resolveExecMode({
@@ -1006,38 +1035,29 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
             env: baseEnv,
             autoUp: cmdOpts.autoUp !== false,
             unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+            upRunner: (upOpts) =>
+              runUpWithPrimaryDbSelfHeal(upOpts, {
+                isTTY: options.isTTY,
+                nonInteractive: Boolean(cmdOpts.nonInteractive),
+                asJson,
+                env: baseEnv,
+                ...(options.stdin ? { stdin: options.stdin } : {}),
+                writeStderr,
+                ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+              }),
           });
 
           emitWarnings(prepared.warnings);
 
           const execCwd = cmdOpts.worktree ? prepared.worktree.path : baseCwd;
-
-          let autoInjectEnabled = cmdOpts.portInject !== false;
-          if (autoInjectEnabled) {
-            try {
-              const [{ loadGlobalConfig }, { resolveGlobalConfigPath }] = await Promise.all([
-                import("../config/global-schema.js"),
-                import("../utils/xdg.js"),
-              ]);
-              const loadedGlobal = await loadGlobalConfig(
-                resolveGlobalConfigPath({
-                  env: baseEnv,
-                  ...(options.homeDir ? { homeDir: options.homeDir } : {}),
-                }),
-              );
-              if (loadedGlobal.config.exec?.auto_inject_port === false) {
-                autoInjectEnabled = false;
-              }
-            } catch {
-              // Keep default enabled when global config cannot be read
-            }
-          }
+          const autoInjectEnabled = await resolveAutoInjectPortEnabled(cmdOpts.portInject);
 
           const portPass = await applyFrameworkPortPassthrough({
             command,
             args,
             ports: prepared.ports,
-            existingEnv: prepared.env,
+            ...(cmdOpts.service ? { serviceName: cmdOpts.service } : {}),
+            existingEnv: prepared.childEnv,
             cwd: execCwd,
             enabled: autoInjectEnabled,
           });
@@ -2801,6 +2821,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     .option("-x, --exec <cmd...>", "Launch a command/agent directly inside the lane (no shell)")
     .option("--no-up", "Skip running wtlane up after creating/switching to the worktree")
     .option("--no-proxy", "Skip starting/registering proxy routes")
+    .option("--no-port-inject", "Disable automatic framework port passthrough for -x")
+    .option("--service <name>", "Target port service name for -x framework port passthrough")
     .option("--skip-bootstrap", "Skip automatic worktree bootstrap")
     .option("--non-interactive", "Disable interactive prompts (strictly fail-closed on DB fuse)")
     .option("--unsafe-allow-primary-state", "Allow bypassing Primary-State Fuse")
@@ -2812,6 +2834,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           exec?: string[];
           up?: boolean;
           proxy?: boolean;
+          portInject?: boolean;
+          service?: string;
           skipBootstrap?: boolean;
           nonInteractive?: boolean;
           unsafeAllowPrimaryState?: boolean;
@@ -2826,7 +2850,12 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           const [
             { formatGoReceipt, parseGoExecTokens, runGo, spawnDirectNoShell },
             { isColorEnabled, runUpWithPrimaryDbSelfHeal },
-          ] = await Promise.all([import("../core/go.js"), import("./self-heal.js")]);
+            { sanitizeTerminalText, stripDirectiveEnv },
+          ] = await Promise.all([
+            import("../core/go.js"),
+            import("./self-heal.js"),
+            import("../utils/terminal.js"),
+          ]);
 
           const parsedExec = rawExecTokens ? parseGoExecTokens(rawExecTokens) : null;
           const isTTY = options.isTTY ?? Boolean(process.stderr.isTTY);
@@ -2854,10 +2883,26 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               if (s === "failed") return `${name} ${color ? "\x1b[31m✗\x1b[0m" : "x"}`;
               return name;
             };
-            const label = branch === "-" ? "previous" : branch;
+            const label = sanitizeTerminalText(branch === "-" ? "previous" : branch);
             const line = `${color ? "\x1b[2m" : ""}${label}   ${fmt("worktree")}   ${fmt("deps")}   ${fmt("db")}   ${fmt("ports")}${color ? "\x1b[0m" : ""}`;
             writeStderr(`\r\x1b[K${line}`);
             drewProgress = true;
+          };
+
+          const selfHealUpRunner = (upOpts: Parameters<typeof runUpWithPrimaryDbSelfHeal>[0]) => {
+            if (drewProgress) {
+              writeStderr("\r\x1b[K");
+              drewProgress = false;
+            }
+            return runUpWithPrimaryDbSelfHeal(upOpts, {
+              isTTY: options.isTTY,
+              nonInteractive: Boolean(cmdOpts.nonInteractive),
+              asJson,
+              env: baseEnv,
+              ...(options.stdin ? { stdin: options.stdin } : {}),
+              writeStderr,
+              ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
+            });
           };
 
           let result: Awaited<ReturnType<typeof runGo>>;
@@ -2874,21 +2919,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               nonInteractive: Boolean(cmdOpts.nonInteractive),
               unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
               onProgress: renderProgress,
-              upRunner: (upOpts) => {
-                if (drewProgress) {
-                  writeStderr("\r\x1b[K");
-                  drewProgress = false;
-                }
-                return runUpWithPrimaryDbSelfHeal(upOpts, {
-                  isTTY: options.isTTY,
-                  nonInteractive: Boolean(cmdOpts.nonInteractive),
-                  asJson,
-                  env: baseEnv,
-                  ...(options.stdin ? { stdin: options.stdin } : {}),
-                  writeStderr,
-                  ...(options.selfHealPromptFn ? { promptFn: options.selfHealPromptFn } : {}),
-                });
-              },
+              upRunner: selfHealUpRunner,
             });
           } finally {
             if (drewProgress) {
@@ -2937,26 +2968,43 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
           }
 
           if (parsedExec) {
-            const { applyFrameworkPortPassthrough } = await import("../core/framework-port.js");
-            const lanePorts = result.upResult?.ports ?? {};
-            const laneEnv = result.upResult?.env ?? {};
+            // P0-1: Always enforce Primary-State Fuse on the merged childEnv via prepareExecContext
+            // (even under `--no-up -x`) and strip `WTLANE_DIRECTIVE_FILE` before spawning.
+            const [{ prepareExecContext }, { applyFrameworkPortPassthrough }] = await Promise.all([
+              import("../core/orchestrator.js"),
+              import("../core/framework-port.js"),
+            ]);
+            const prepared = await prepareExecContext({
+              worktreePath: result.worktreePath,
+              registry: registryOpts,
+              env: baseEnv,
+              homeDir: options.homeDir,
+              autoUp: cmdOpts.up !== false,
+              unsafeAllowPrimaryState: Boolean(cmdOpts.unsafeAllowPrimaryState),
+              upRunner: selfHealUpRunner,
+            });
+            emitWarnings(prepared.warnings);
+
+            const autoInjectEnabled = await resolveAutoInjectPortEnabled(cmdOpts.portInject);
             const portPass = await applyFrameworkPortPassthrough({
               command: parsedExec.command,
               args: parsedExec.args,
-              ports: lanePorts,
-              existingEnv: laneEnv,
+              ports: prepared.ports,
+              ...(cmdOpts.service ? { serviceName: cmdOpts.service } : {}),
+              existingEnv: prepared.childEnv,
               cwd: result.worktreePath,
+              enabled: autoInjectEnabled,
             });
-            const childEnv: NodeJS.ProcessEnv = {
-              ...baseEnv,
-              ...laneEnv,
+            const childEnv: NodeJS.ProcessEnv = stripDirectiveEnv({
+              ...prepared.childEnv,
               ...portPass.extraEnv,
-            };
+            });
             const exitCode = await spawnDirectNoShell({
               command: parsedExec.command,
               args: portPass.args,
               cwd: result.worktreePath,
               env: childEnv,
+              writeStderr,
             });
             setExitCode(exitCode);
             return;
@@ -3172,7 +3220,8 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
     parseOptions?: Parameters<Command["parseAsync"]>[1],
   ) => {
     capturedGoExecTokens = null;
-    const rawArgs = argv ? argv.slice(2) : process.argv.slice(2);
+    const effectiveArgv = argv ?? process.argv;
+    const rawArgs = effectiveArgv.slice(2);
 
     if (rawArgs.length === 0) {
       try {
@@ -3228,23 +3277,27 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
       return program;
     }
 
-    if (argv && argv[2] === "go") {
-      const rest = argv.slice(3);
-      const hasHelpBeforeExec = rest.some(
-        (tok, idx) =>
-          (tok === "--help" || tok === "-h") &&
-          !rest.slice(0, idx).some((prev) => prev === "-x" || prev === "--exec"),
+    if (effectiveArgv[2] === "go") {
+      const rest = effectiveArgv.slice(3);
+      const execIdx = rest.findIndex(
+        (tok) => tok === "-x" || tok === "--exec" || tok.startsWith("--exec="),
       );
-      if (!hasHelpBeforeExec) {
-        const execIdx = rest.findIndex((tok) => tok === "-x" || tok === "--exec");
-        if (execIdx !== -1) {
+      const hasHelpBeforeExec = rest
+        .slice(0, execIdx === -1 ? rest.length : execIdx)
+        .some((tok) => tok === "--help" || tok === "-h");
+      if (!hasHelpBeforeExec && execIdx !== -1) {
+        const execTok = rest[execIdx] ?? "";
+        if (execTok.startsWith("--exec=")) {
+          const inlineCmd = execTok.slice("--exec=".length);
+          capturedGoExecTokens = [inlineCmd, ...rest.slice(execIdx + 1)];
+        } else {
           capturedGoExecTokens = rest.slice(execIdx + 1);
-          const trimmedArgv = [...argv.slice(0, 3), ...rest.slice(0, execIdx)];
-          return originalParseAsync(trimmedArgv, parseOptions);
         }
+        const trimmedArgv = [...effectiveArgv.slice(0, 3), ...rest.slice(0, execIdx)];
+        return originalParseAsync(trimmedArgv, parseOptions);
       }
     }
-    return originalParseAsync(argv, parseOptions);
+    return originalParseAsync(effectiveArgv, parseOptions);
   };
 
   return program;

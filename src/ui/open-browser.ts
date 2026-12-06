@@ -1,14 +1,19 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CliError } from "../cli/output.js";
+import { hasControlChars } from "../utils/terminal.js";
 
 const execFileAsync = promisify(execFile);
 
 export const SAFE_CONTROL_TOWER_URL_PATTERN =
   /^https?:\/\/(wtlane\.localhost|127\.0\.0\.1|localhost)(:\d{1,5})?\/$/;
 
-export const SAFE_LOCAL_LANE_URL_PATTERN =
-  /^https?:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.localhost|127\.0\.0\.1|localhost)(:\d{1,5})?(\/[^\s"'`<>]*)?$/i;
+const SAFE_LOCAL_PATH_PATTERN = /^(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)?$/;
+const SAFE_DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export interface LocalLaneUrlValidationOptions {
+  readonly allowedDomains?: readonly string[];
+}
 
 export type BrowserExecFileFn = (
   file: string,
@@ -78,43 +83,90 @@ export function assertSafeControlTowerUrl(url: string): string {
   return url;
 }
 
+function isValidDnsHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > 253) {
+    return false;
+  }
+  return hostname.split(".").every((label) => SAFE_DNS_LABEL_PATTERN.test(label));
+}
+
 /**
- * Validates a local lane preview URL (`http(s)://*.localhost[:port][/path]` or loopback)
+ * Validates a local lane preview URL (`http(s)://*.localhost[:port][/path]`,
+ * loopback `127.0.0.1`/`localhost`, or custom configured `[proxy].domain`)
  * before handing it to OS browser launchers via `execFile`.
  */
-export function isSafeLocalLaneUrl(url: string): boolean {
-  if (typeof url !== "string") {
+export function isSafeLocalLaneUrl(
+  url: string,
+  options: LocalLaneUrlValidationOptions = {},
+): boolean {
+  if (typeof url !== "string" || url.length === 0 || hasControlChars(url)) {
     return false;
   }
-  for (let i = 0; i < url.length; i += 1) {
-    const code = url.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return false;
-    }
-  }
-  const match = SAFE_LOCAL_LANE_URL_PATTERN.exec(url);
-  if (!match) {
+  if (/[\s"'`<>\\]/.test(url)) {
     return false;
   }
-  const portSegment = match[2];
-  if (portSegment !== undefined) {
-    const rawPort = portSegment.slice(1);
-    if (rawPort.startsWith("0")) {
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return false;
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  const domains = new Set<string>(["localhost"]);
+  for (const d of options.allowedDomains ?? []) {
+    const norm = d
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+|\.+$/g, "");
+    if (norm.length > 0 && isValidDnsHostname(norm)) {
+      domains.add(norm);
+    }
+  }
+
+  let hostAllowed = hostname === "127.0.0.1" || hostname === "localhost";
+  if (!hostAllowed && isValidDnsHostname(hostname)) {
+    for (const domain of domains) {
+      if (hostname === domain || hostname.endsWith(`.${domain}`)) {
+        hostAllowed = true;
+        break;
+      }
+    }
+  }
+  if (!hostAllowed) {
+    return false;
+  }
+
+  if (parsed.port !== "") {
+    if (!/^[1-9]\d{0,4}$/.test(parsed.port)) {
       return false;
     }
-    const port = Number.parseInt(rawPort, 10);
+    const port = Number.parseInt(parsed.port, 10);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return false;
     }
   }
-  return true;
+
+  const pathPart = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  return SAFE_LOCAL_PATH_PATTERN.test(pathPart);
 }
 
-export function assertSafeLocalLaneUrl(url: string): string {
-  if (!isSafeLocalLaneUrl(url)) {
+export function assertSafeLocalLaneUrl(
+  url: string,
+  options: LocalLaneUrlValidationOptions = {},
+): string {
+  if (!isSafeLocalLaneUrl(url, options)) {
     throw new UiUrlSecurityError(
       url,
-      `Refusing to open disallowed local lane URL ${JSON.stringify(url)}: must be an http(s)://*.localhost or loopback URL with a valid TCP port`,
+      `Refusing to open disallowed local lane URL ${JSON.stringify(url)}: must be an http(s)://*.localhost (or configured proxy domain) or loopback URL with a valid TCP port`,
     );
   }
   return url;
@@ -149,9 +201,9 @@ export async function openBrowserSafely(
 
 export async function openLocalLaneUrlSafely(
   url: string,
-  options: OpenBrowserOptions = {},
+  options: OpenBrowserOptions & LocalLaneUrlValidationOptions = {},
 ): Promise<OpenBrowserResult> {
-  const safeUrl = assertSafeLocalLaneUrl(url);
+  const safeUrl = assertSafeLocalLaneUrl(url, { allowedDomains: options.allowedDomains });
   return openValidatedUrl(safeUrl, options);
 }
 

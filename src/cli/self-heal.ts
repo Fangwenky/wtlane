@@ -1,6 +1,7 @@
 import { runInit, runUp, type UpOptions, type UpResult } from "../core/orchestrator.js";
 import { PrimaryFuseError } from "../core/primary-fuse.js";
 import { detectWorktree } from "../core/worktree.js";
+import { sanitizeTerminalText } from "../utils/terminal.js";
 import { CliError } from "./output.js";
 
 export type SelfHealDecision = "yes" | "no" | "always";
@@ -11,8 +12,8 @@ export interface StdinPromptLike {
   setRawMode?: (mode: boolean) => void;
   resume?: () => void;
   pause?: () => void;
-  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface SelfHealOptions {
@@ -27,6 +28,14 @@ export interface SelfHealOptions {
   readonly initRunner?: typeof runInit;
 }
 
+export function isTruthyEnvFlag(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
 export function isColorEnabled(options: {
   readonly isTTY?: boolean;
   readonly env?: NodeJS.ProcessEnv;
@@ -35,7 +44,7 @@ export function isColorEnabled(options: {
   if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") {
     return false;
   }
-  if (env.TERM === "dumb") {
+  if (env.TERM?.trim().toLowerCase() === "dumb") {
     return false;
   }
   return Boolean(options.isTTY);
@@ -51,18 +60,18 @@ export function isInteractiveTerminal(options: {
   if (options.nonInteractive || options.asJson) {
     return false;
   }
-  if (env.CI === "1" || env.CI === "true" || env.WTLANE_NON_INTERACTIVE === "1") {
+  if (isTruthyEnvFlag(env.CI) || isTruthyEnvFlag(env.WTLANE_NON_INTERACTIVE)) {
     return false;
   }
   if (options.isTTY !== undefined) {
     return options.isTTY;
   }
-  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  return Boolean(process.stdin.isTTY && process.stderr.isTTY);
 }
 
 /**
  * Formats the single-key interactive DB isolation prompt (Designer spec §12).
- * Always uses sanitized violation targets — never leaks plaintext credentials.
+ * Always uses sanitized violation targets and strips all ANSI/C0/C1 sequences.
  */
 export function formatPrimaryDbSelfHealPrompt(
   slug: string,
@@ -70,36 +79,48 @@ export function formatPrimaryDbSelfHealPrompt(
   color: boolean,
 ): string {
   const first = error.violations[0];
-  const keyLabel = first?.candidateKey ?? "DATABASE_URL";
-  const targetLabel = first?.target ?? "primary database";
+  const safeSlug = sanitizeTerminalText(slug);
+  const keyLabel = sanitizeTerminalText(first?.candidateKey ?? "DATABASE_URL");
+  const targetLabel = sanitizeTerminalText(first?.target ?? "primary database");
   const arrow = color ? "→" : "->";
   const qGlyph = color ? "\x1b[33m?\x1b[0m" : "?";
   const boldY = color ? "\x1b[1mY\x1b[0m" : "Y";
   const dim = (t: string): string => (color ? `\x1b[2m${t}\x1b[0m` : t);
 
-  const line1 = `${qGlyph} ${slug} reads ${keyLabel} ${arrow} ${targetLabel} ${dim("(your primary DB)")}`;
+  const line1 = `${qGlyph} ${safeSlug} reads ${keyLabel} ${arrow} ${targetLabel} ${dim("(your primary DB)")}`;
   const line2 = `  Give this lane its own copy?  y yes · n share it (writes blocked by fuse) · a always in this repo  [${boldY}/n/a] `;
   return `${line1}\n${line2}`;
 }
 
+/**
+ * Parses a single-key (or cooked-line) self-heal decision.
+ * Rejects Space/Tab so accidental whitespace NEVER confirms DB config writes,
+ * and treats Ctrl+C (`\x03`), Ctrl+D / EOF (`\x04`), and Esc (`\x1b`) as `"no"`.
+ */
 export function parseSelfHealKey(rawChunk: string): SelfHealDecision | null {
-  if (rawChunk === "\r" || rawChunk === "\n" || rawChunk === "y" || rawChunk === "Y") {
+  if (rawChunk === "\r" || rawChunk === "\n" || rawChunk === "\r\n") {
     return "yes";
   }
-  if (rawChunk === "a" || rawChunk === "A") {
-    return "always";
-  }
-  if (rawChunk === "n" || rawChunk === "N" || rawChunk === "\x1b" || rawChunk === "\x03") {
+  if (rawChunk === "\x1b" || rawChunk === "\x03" || rawChunk === "\x04") {
     return "no";
   }
-  const trimmed = rawChunk.trim().toLowerCase();
-  if (trimmed === "" || trimmed === "y" || trimmed === "yes") {
+  // Reject space/tab-only inputs so accidental whitespace does not confirm.
+  if (/^[ \t]+$/.test(rawChunk)) {
+    return null;
+  }
+  // Strip trailing CR/LF only (preserving leading/trailing spaces to reject `" \n"`).
+  const withoutEol = rawChunk.replace(/(?:\r\n|\r|\n)$/, "");
+  if (withoutEol.length === 0) {
     return "yes";
   }
-  if (trimmed === "a" || trimmed === "always") {
+  const lower = withoutEol.toLowerCase();
+  if (lower === "y" || lower === "yes") {
+    return "yes";
+  }
+  if (lower === "a" || lower === "always") {
     return "always";
   }
-  if (trimmed === "n" || trimmed === "no") {
+  if (lower === "n" || lower === "no") {
     return "no";
   }
   return null;
@@ -116,8 +137,16 @@ async function defaultReadSingleKeyDecision(
   const canSetRaw = typeof stdin.setRawMode === "function" && Boolean(stdin.isTTY);
 
   return new Promise<SelfHealDecision>((resolve) => {
+    let settled = false;
+
     const cleanup = (): void => {
       stdin.off("data", onData);
+      stdin.off("end", onAbort);
+      stdin.off("close", onAbort);
+      stdin.off("error", onAbort);
+      process.off("SIGINT", onAbort);
+      process.off("SIGTERM", onAbort);
+      process.off("SIGHUP", onAbort);
       if (canSetRaw) {
         try {
           stdin.setRawMode?.(prevRaw);
@@ -128,37 +157,73 @@ async function defaultReadSingleKeyDecision(
       stdin.pause?.();
     };
 
-    const onData = (chunk: Buffer | string): void => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      const decision = parseSelfHealKey(text);
-      if (decision !== null) {
+    const finish = (decision: SelfHealDecision, echo: boolean): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
         cleanup();
-        writeStderr(`${decision === "yes" ? "y" : decision === "always" ? "a" : "n"}\n`);
+      } finally {
+        if (echo) {
+          writeStderr(`${decision === "yes" ? "y" : decision === "always" ? "a" : "n"}\n`);
+        } else {
+          writeStderr("\n");
+        }
         resolve(decision);
       }
     };
 
-    if (canSetRaw) {
-      try {
-        stdin.setRawMode?.(true);
-      } catch {
-        // Fallback to cooked mode if raw mode unavailable
+    const onAbort = (): void => {
+      finish("no", false);
+    };
+
+    const onData = (chunk: unknown): void => {
+      const text =
+        typeof chunk === "string"
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString("utf8")
+            : String(chunk ?? "");
+      const decision = parseSelfHealKey(text);
+      if (decision !== null) {
+        finish(decision, true);
       }
+    };
+
+    try {
+      if (canSetRaw) {
+        try {
+          stdin.setRawMode?.(true);
+        } catch {
+          // Fallback to cooked mode if raw mode unavailable
+        }
+      }
+      stdin.resume?.();
+      stdin.on("data", onData);
+      stdin.on("end", onAbort);
+      stdin.on("close", onAbort);
+      stdin.on("error", onAbort);
+      process.on("SIGINT", onAbort);
+      process.on("SIGTERM", onAbort);
+      process.on("SIGHUP", onAbort);
+    } catch {
+      finish("no", false);
     }
-    stdin.resume?.();
-    stdin.on("data", onData);
   });
 }
 
 function isEligibleForZeroConfigAutoIsolate(error: PrimaryFuseError): boolean {
-  return error.nextSteps.some((step) => step.includes("wtlane init --global --auto-isolate"));
+  // Strictly allow self-healing ONLY for genuine zero-config sessions; never overwrite
+  // an existing sidecar or repository wtlane.toml configuration.
+  return error.configSource === "zero-config";
 }
 
 /**
  * Runs `runUp()` and, when a linked worktree trips `PrimaryFuseError` in
- * zero-config mode on an interactive TTY, offers one-key `[Y/n/a]` self-healing
- * auto-isolation. In non-TTY / CI / `--non-interactive` / `--json`, strictly
- * stays fail-closed with a single copyable recovery command.
+ * `zero-config` mode on an interactive TTY, offers one-key `[Y/n/a]` self-healing
+ * auto-isolation. In non-TTY / CI / `--non-interactive` / `--json` (or when a
+ * sidecar/repo config already exists), strictly stays fail-closed.
  */
 export async function runUpWithPrimaryDbSelfHeal(
   upOptions: UpOptions,
@@ -218,31 +283,34 @@ export async function runUpWithPrimaryDbSelfHeal(
         writeStderr("  Created wtlane.toml with auto-isolated state drivers. Continuing...\n");
       } catch (initErr) {
         if (initErr instanceof CliError && initErr.code === "FILE_EXISTS") {
-          await initFn({
-            cwd: worktree.primaryWorktreePath,
-            global: true,
-            autoIsolate: true,
-            force: true,
-            env,
-            configDir: upOptions.configDir,
-            homeDir: upOptions.homeDir,
-          });
-          writeStderr("  Updated sidecar auto-isolation config. Continuing...\n");
-        } else {
-          throw initErr;
+          writeStderr(
+            "  Existing wtlane.toml found; refusing to overwrite automatically. Edit it or run wtlane init --auto-isolate --force.\n",
+          );
+          throw error;
         }
+        throw initErr;
       }
     } else {
-      await initFn({
-        cwd: worktree.primaryWorktreePath,
-        global: true,
-        autoIsolate: true,
-        force: true,
-        env,
-        configDir: upOptions.configDir,
-        homeDir: upOptions.homeDir,
-      });
-      writeStderr("  Created zero-pollution sidecar auto-isolation config. Continuing...\n");
+      try {
+        await initFn({
+          cwd: worktree.primaryWorktreePath,
+          global: true,
+          autoIsolate: true,
+          force: false,
+          env,
+          configDir: upOptions.configDir,
+          homeDir: upOptions.homeDir,
+        });
+        writeStderr("  Created zero-pollution sidecar auto-isolation config. Continuing...\n");
+      } catch (initErr) {
+        if (initErr instanceof CliError && initErr.code === "FILE_EXISTS") {
+          writeStderr(
+            "  Existing sidecar config found; refusing to overwrite automatically. Run wtlane init --global --auto-isolate --force to regenerate.\n",
+          );
+          throw error;
+        }
+        throw initErr;
+      }
     }
 
     return await upFn(upOptions);

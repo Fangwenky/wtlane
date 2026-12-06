@@ -8,6 +8,7 @@ import {
   listGitWorktrees,
   toDnsSafeSlug,
 } from "../core/worktree.js";
+import { sanitizeTerminalText } from "../utils/terminal.js";
 import type { StatePathOptions } from "../utils/xdg.js";
 import { isColorEnabled } from "./self-heal.js";
 import { writeDirectiveTarget } from "./shell-init.js";
@@ -23,6 +24,7 @@ const ANSI_SHOW_CURSOR = "\x1b[?25h";
 const ANSI_CLEAR_TO_END = "\x1b[J";
 
 const DEFAULT_MAX_VISIBLE = 8;
+const DEFAULT_TERMINAL_WIDTH = 80;
 
 export type PickerLaneStatus = "active" | "stopped" | "crashed" | "unregistered";
 
@@ -59,8 +61,8 @@ export interface PickerStdinLike {
   setRawMode?: (mode: boolean) => void;
   resume?: () => void;
   pause?: () => void;
-  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
-  off(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  off(event: string, listener: (...args: unknown[]) => void): unknown;
 }
 
 export interface RunLanePickerOptions {
@@ -71,6 +73,7 @@ export interface RunLanePickerOptions {
   readonly stdin?: PickerStdinLike;
   readonly writeStderr?: (chunk: string) => void;
   readonly isTTY?: boolean;
+  readonly columns?: number;
   readonly itemsOverride?: readonly PickerLaneItem[];
   readonly repoNameOverride?: string;
 }
@@ -84,15 +87,47 @@ function style(text: string, code: string, color: boolean): string {
   return color ? `${code}${text}${ANSI_RESET}` : text;
 }
 
-function stripControlChars(input: string): string {
-  let out = "";
-  for (let i = 0; i < input.length; i += 1) {
-    const code = input.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      out += input[i];
-    }
+/**
+ * Truncates an ANSI-styled line to `maxVisibleWidth` printable columns so inline
+ * redraws never wrap onto extra physical terminal rows and leave ghost lines.
+ */
+function truncateStyledLine(line: string, maxVisibleWidth: number, color: boolean): string {
+  if (maxVisibleWidth <= 0) {
+    return "";
   }
-  return out;
+  const plainLen = sanitizeTerminalText(line).length;
+  if (plainLen <= maxVisibleWidth) {
+    return line;
+  }
+
+  const limit = maxVisibleWidth > 1 ? maxVisibleWidth - 1 : 1;
+  let out = "";
+  let visible = 0;
+  let i = 0;
+  let sawAnsi = false;
+
+  while (i < line.length && visible < limit) {
+    if (line.charCodeAt(i) === 0x1b && line.charCodeAt(i + 1) === 0x5b) {
+      let j = i + 2;
+      while (j < line.length) {
+        const c = line.charCodeAt(j);
+        j += 1;
+        if (c >= 0x40 && c <= 0x7e) {
+          break;
+        }
+      }
+      out += line.slice(i, j);
+      sawAnsi = true;
+      i = j;
+      continue;
+    }
+    out += line[i] ?? "";
+    visible += 1;
+    i += 1;
+  }
+
+  const ellipsis = maxVisibleWidth > 1 ? (color ? "…" : ".") : "";
+  return sawAnsi ? `${out}${ellipsis}${ANSI_RESET}` : `${out}${ellipsis}`;
 }
 
 /**
@@ -149,8 +184,8 @@ export function reducePickerKey(state: PickerState, rawKey: string): PickerState
     return state;
   }
 
-  // Ctrl+C or bare Esc -> cancel cleanly
-  if (rawKey === "\x03" || rawKey === "\x1b") {
+  // Ctrl+C, Ctrl+D (EOF), or bare Esc -> cancel cleanly
+  if (rawKey === "\x03" || rawKey === "\x04" || rawKey === "\x1b") {
     return {
       ...state,
       done: true,
@@ -218,13 +253,13 @@ export function reducePickerKey(state: PickerState, rawKey: string): PickerState
     };
   }
 
-  // Ignore other ANSI escape sequences (Left/Right/Home/End/etc.)
+  // Ignore other ANSI escape sequences (Delete/PageUp/mouse CSI, SS3, Alt+key)
   if (rawKey.startsWith("\x1b")) {
     return state;
   }
 
   // Printable text -> instant fuzzy/substring filter
-  const printable = stripControlChars(rawKey);
+  const printable = sanitizeTerminalText(rawKey);
   if (printable.length === 0) {
     return state;
   }
@@ -259,31 +294,43 @@ function padPlain(text: string, width: number): string {
 
 /**
  * Renders the inline picker lines using strictly ANSI 16-color SGR codes with
- * ZERO background fills (safe on both light and dark terminals) and complete
- * `NO_COLOR` support.
+ * ZERO background fills (safe on both light and dark terminals), complete
+ * `NO_COLOR` support, full terminal-escape sanitization, and width truncation.
  */
 export function renderPickerLines(
   state: PickerState,
-  options: { readonly color?: boolean; readonly maxVisible?: number } = {},
+  options: { readonly color?: boolean; readonly maxVisible?: number; readonly width?: number } = {},
 ): string[] {
   const color = Boolean(options.color);
   const maxVisible = Math.max(1, options.maxVisible ?? DEFAULT_MAX_VISIBLE);
+  const maxWidth = options.width && options.width > 10 ? options.width : DEFAULT_TERMINAL_WIDTH;
   const lines: string[] = [];
 
   const laneCountLabel = `${state.items.length} lane${state.items.length === 1 ? "" : "s"}`;
+  const safeFilter = sanitizeTerminalText(state.filter);
   const rightHint =
-    state.filter.length > 0
-      ? `filter: ${state.filter}`
+    safeFilter.length > 0
+      ? `filter: ${safeFilter}`
       : color
         ? "type to filter · ↑↓ move · ⏎ go · Esc quit"
         : "type to filter | up/down move | Enter go | Esc quit";
 
   lines.push(
-    `${style(stripControlChars(state.repoName), ANSI_BOLD, color)} ${style(`· ${laneCountLabel}`, ANSI_DIM, color)}   ${style(rightHint, ANSI_DIM, color)}`,
+    truncateStyledLine(
+      `${style(sanitizeTerminalText(state.repoName), ANSI_BOLD, color)} ${style(`· ${laneCountLabel}`, ANSI_DIM, color)}   ${style(rightHint, ANSI_DIM, color)}`,
+      maxWidth,
+      color,
+    ),
   );
 
   if (state.filtered.length === 0) {
-    lines.push(style(`  no lanes matching "${state.filter}"`, ANSI_DIM, color));
+    lines.push(
+      truncateStyledLine(
+        style(`  no lanes matching "${safeFilter}"`, ANSI_DIM, color),
+        maxWidth,
+        color,
+      ),
+    );
     return lines;
   }
 
@@ -308,34 +355,46 @@ export function renderPickerLines(
     const cursor = isSelected ? (color ? style("›", ANSI_YELLOW, true) : ">") : " ";
     const glyph = formatGlyph(item.status, color);
 
-    const slugText = padPlain(stripControlChars(item.slug), 18);
+    const slugText = padPlain(sanitizeTerminalText(item.slug), 18);
     const slugCol = isSelected ? style(slugText, ANSI_BOLD, color) : slugText;
 
     const portRaw = item.primaryPort !== null ? `:${item.primaryPort}` : "-";
     const portCol = style(padPlain(portRaw, 7), ANSI_DIM, color);
 
-    const hostRaw = item.routeHost ?? (item.status === "crashed" ? "crashed" : "-");
+    const hostSafe = sanitizeTerminalText(
+      item.routeHost ?? (item.status === "crashed" ? "crashed" : "-"),
+    );
     const hostCol =
       item.status === "crashed"
-        ? style(padPlain(hostRaw, 24), ANSI_RED, color)
-        : padPlain(stripControlChars(hostRaw), 24);
+        ? style(padPlain(hostSafe, 24), ANSI_RED, color)
+        : padPlain(hostSafe, 24);
 
     const branchRaw =
-      item.branch && item.branch !== item.slug ? stripControlChars(item.branch) : "";
-    const tagRaw = item.tag ?? (item.isCurrent ? "current" : item.isPrimary ? "primary" : "");
+      item.branch && item.branch !== item.slug ? sanitizeTerminalText(item.branch) : "";
+    const tagRaw = sanitizeTerminalText(
+      item.tag ?? (item.isCurrent ? "current" : item.isPrimary ? "primary" : ""),
+    );
     const tailParts = [branchRaw, tagRaw].filter((p) => p.length > 0);
     const tailCol = tailParts.length > 0 ? style(tailParts.join(" · "), ANSI_DIM, color) : "";
 
     lines.push(
-      `${cursor} ${glyph} ${slugCol} ${portCol} ${hostCol}${tailCol ? ` ${tailCol}` : ""}`,
+      truncateStyledLine(
+        `${cursor} ${glyph} ${slugCol} ${portCol} ${hostCol}${tailCol ? ` ${tailCol}` : ""}`,
+        maxWidth,
+        color,
+      ),
     );
   }
 
   if (state.filtered.length > maxVisible) {
     lines.push(
-      style(
-        `  showing ${start + 1}-${start + visible.length} of ${state.filtered.length}`,
-        ANSI_DIM,
+      truncateStyledLine(
+        style(
+          `  showing ${start + 1}-${start + visible.length} of ${state.filtered.length}`,
+          ANSI_DIM,
+          color,
+        ),
+        maxWidth,
         color,
       ),
     );
@@ -349,8 +408,8 @@ export function renderPickerLines(
  */
 export function formatPickerSelectionLine(lane: PickerLaneItem, color: boolean): string {
   const arrow = color ? style("→", ANSI_GREEN, true) : "->";
-  const slug = style(stripControlChars(lane.slug), ANSI_BOLD, color);
-  const dir = style(stripControlChars(lane.worktreePath), ANSI_DIM, color);
+  const slug = style(sanitizeTerminalText(lane.slug), ANSI_BOLD, color);
+  const dir = style(sanitizeTerminalText(lane.worktreePath), ANSI_DIM, color);
   return `${arrow} ${slug}  ${dir}\n`;
 }
 
@@ -386,7 +445,7 @@ export async function collectRepoPickerLanes(options: {
   const items: PickerLaneItem[] = [];
 
   for (const wt of worktrees) {
-    if (wt.bare) {
+    if (wt.bare || wt.prunable) {
       continue;
     }
     const workspaceId = computeWorkspaceId(currentWt.gitCommonDir, wt.path);
@@ -449,21 +508,48 @@ export async function collectRepoPickerLanes(options: {
 }
 
 /**
- * Splits a raw stdin chunk into individual logical keypress tokens so escape
- * sequences (`\x1b[A`, `\x1b[B`) stay intact while pasted characters are processed.
+ * Splits a raw stdin chunk into individual logical keypress tokens:
+ * - Full CSI sequences (`\x1b[` + parameter bytes `0x30..0x3f` + intermediate `0x20..0x2f`
+ *   + final byte `0x40..0x7e`, covering arrows, Delete `\x1b[3~`, PageUp `\x1b[5~`,
+ *   and SGR mouse `\x1b[<64;10;20M`) are consumed intact so no trailing bytes leak into filter.
+ * - SS3 sequences (`\x1bO` + 1 char) are consumed intact.
+ * - Alt+key (`\x1b` followed by another character in the same chunk) stays grouped (`\x1b<ch>`)
+ *   to distinguish it from bare Esc (`\x1b`).
  */
 export function splitInputToKeys(chunk: string): string[] {
   const keys: string[] = [];
   let i = 0;
   while (i < chunk.length) {
-    if (chunk[i] === "\x1b") {
-      if (i + 2 < chunk.length && (chunk[i + 1] === "[" || chunk[i + 1] === "O")) {
+    if (chunk.charCodeAt(i) === 0x1b) {
+      if (i + 1 >= chunk.length) {
+        keys.push("\x1b");
+        i += 1;
+        continue;
+      }
+      const next = chunk.charCodeAt(i + 1);
+      if (next === 0x5b) {
+        // CSI: ESC [ <param 0x30..0x3f>* <intermediate 0x20..0x2f>* <final 0x40..0x7e>
+        let j = i + 2;
+        while (j < chunk.length) {
+          const c = chunk.charCodeAt(j);
+          j += 1;
+          if (c >= 0x40 && c <= 0x7e) {
+            break;
+          }
+        }
+        keys.push(chunk.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (next === 0x4f && i + 2 < chunk.length) {
+        // SS3: ESC O <final>
         keys.push(chunk.slice(i, i + 3));
         i += 3;
         continue;
       }
-      keys.push("\x1b");
-      i += 1;
+      // Alt+key (or 2-byte ESC sequence): keep ESC paired with following char so it does not act as bare Esc
+      keys.push(chunk.slice(i, i + 2));
+      i += 2;
       continue;
     }
     keys.push(chunk[i] ?? "");
@@ -474,17 +560,23 @@ export function splitInputToKeys(chunk: string): string[] {
 
 /**
  * Runs the interactive inline TTY lane picker, clears its inline render area on
- * exit, restores terminal raw mode and cursor, writes `WTLANE_DIRECTIVE_FILE`
- * when a lane is chosen, and outputs a single restrained 1-line receipt.
+ * exit (including EOF, error, or termination signals), restores terminal raw mode
+ * and cursor, writes `WTLANE_DIRECTIVE_FILE` when a lane is chosen, and outputs
+ * a single restrained 1-line receipt.
  */
 export async function runInteractiveLanePicker(
   options: RunLanePickerOptions = {},
 ): Promise<RunLanePickerResult> {
+  const stdin = options.stdin ?? process.stdin;
+  if (!stdin.isTTY) {
+    return { outcome: { kind: "cancel" }, directiveWritten: false };
+  }
+
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const env = options.env ?? process.env;
-  const stdin = options.stdin ?? process.stdin;
   const writeStderr = options.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
   const color = isColorEnabled({ isTTY: options.isTTY ?? Boolean(stdin.isTTY), env });
+  const terminalWidth = options.columns ?? process.stderr.columns ?? DEFAULT_TERMINAL_WIDTH;
 
   let repoName = options.repoNameOverride ?? "wtlane";
   let items: readonly PickerLaneItem[];
@@ -526,7 +618,7 @@ export async function runInteractiveLanePicker(
 
   const draw = (): void => {
     clearRenderedArea();
-    const lines = renderPickerLines(state, { color });
+    const lines = renderPickerLines(state, { color, width: terminalWidth });
     renderedLineCount = lines.length;
     writeStderr(lines.join("\n"));
   };
@@ -535,10 +627,27 @@ export async function runInteractiveLanePicker(
   const canSetRaw = typeof stdin.setRawMode === "function" && Boolean(stdin.isTTY);
 
   const outcome = await new Promise<PickerOutcome>((resolve) => {
+    let cleanedUp = false;
+    let settled = false;
+
     const cleanup = (): void => {
+      if (cleanedUp) {
+        return;
+      }
+      cleanedUp = true;
       stdin.off("data", onData);
-      clearRenderedArea();
-      writeStderr(ANSI_SHOW_CURSOR);
+      stdin.off("end", onAbort);
+      stdin.off("close", onAbort);
+      stdin.off("error", onAbort);
+      process.off("SIGINT", onAbort);
+      process.off("SIGTERM", onAbort);
+      process.off("SIGHUP", onAbort);
+      try {
+        clearRenderedArea();
+        writeStderr(ANSI_SHOW_CURSOR);
+      } catch {
+        // Ignore stderr write errors during abort
+      }
       if (canSetRaw) {
         try {
           stdin.setRawMode?.(prevRaw);
@@ -549,31 +658,64 @@ export async function runInteractiveLanePicker(
       stdin.pause?.();
     };
 
-    const onData = (chunk: Buffer | string): void => {
-      const raw = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      for (const key of splitInputToKeys(raw)) {
-        state = reducePickerKey(state, key);
-        if (state.done && state.outcome) {
-          const finalOutcome = state.outcome;
-          cleanup();
-          resolve(finalOutcome);
-          return;
+    const finish = (result: PickerOutcome): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        cleanup();
+      } finally {
+        resolve(result);
+      }
+    };
+
+    const onAbort = (): void => {
+      finish({ kind: "cancel" });
+    };
+
+    const onData = (chunk: unknown): void => {
+      try {
+        const raw =
+          typeof chunk === "string"
+            ? chunk
+            : Buffer.isBuffer(chunk)
+              ? chunk.toString("utf8")
+              : String(chunk ?? "");
+        for (const key of splitInputToKeys(raw)) {
+          state = reducePickerKey(state, key);
+          if (state.done && state.outcome) {
+            finish(state.outcome);
+            return;
+          }
+        }
+        draw();
+      } catch {
+        finish({ kind: "cancel" });
+      }
+    };
+
+    try {
+      writeStderr(ANSI_HIDE_CURSOR);
+      if (canSetRaw) {
+        try {
+          stdin.setRawMode?.(true);
+        } catch {
+          // Continue cleanly if raw mode cannot be enabled
         }
       }
       draw();
-    };
-
-    writeStderr(ANSI_HIDE_CURSOR);
-    if (canSetRaw) {
-      try {
-        stdin.setRawMode?.(true);
-      } catch {
-        // Continue cleanly if raw mode cannot be enabled
-      }
+      stdin.resume?.();
+      stdin.on("data", onData);
+      stdin.on("end", onAbort);
+      stdin.on("close", onAbort);
+      stdin.on("error", onAbort);
+      process.on("SIGINT", onAbort);
+      process.on("SIGTERM", onAbort);
+      process.on("SIGHUP", onAbort);
+    } catch {
+      finish({ kind: "cancel" });
     }
-    draw();
-    stdin.resume?.();
-    stdin.on("data", onData);
   });
 
   if (outcome.kind === "select") {

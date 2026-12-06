@@ -357,7 +357,7 @@ describe("v0.5.0 M2 — 6-verb slim --help, bare picker, and redact fast-pruning
     it("restores raw mode and cursor, clears picker area, prints 1-line receipt, and writes WTLANE_DIRECTIVE_FILE", async () => {
       const tmp = await makeTempDir("wtlane-picker-tty-");
       const targetLaneDir = await makeTempDir("wtlane-picker-lane-");
-      const directivePath = path.join(tmp, "directive.cd");
+      const directivePath = path.join(tmp, "wtlane-cd.picker1");
       await writeFile(directivePath, "", { mode: 0o600 });
       await chmod(directivePath, 0o600);
 

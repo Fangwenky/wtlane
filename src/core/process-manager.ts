@@ -6,6 +6,7 @@ import path from "node:path";
 import { CliError } from "../cli/output.js";
 import { resolveDaemonSpawnSpec } from "../proxy/builtin.js";
 import { redactCommandDisplay } from "../utils/redact.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import {
   assertValidProcId,
   assertValidWorkspaceId,
@@ -132,7 +133,7 @@ export function isWhitelistedInteractiveCommand(
 export function buildManagedChildEnv(
   baseEnv: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const env: Record<string, string> = { ...baseEnv };
+  const env: Record<string, string> = stripDirectiveEnv({ ...baseEnv });
   const hasNoColor = typeof env.NO_COLOR === "string" && env.NO_COLOR.length > 0;
   if (!hasNoColor) {
     if (env.FORCE_COLOR === undefined) {
@@ -168,9 +169,10 @@ export function runInteractivePassthroughProcess(
   return new Promise((resolve) => {
     const child = spawn(options.command, [...options.args], {
       cwd: options.cwd,
-      env: options.env,
+      env: stripDirectiveEnv(options.env),
       detached: false,
       stdio: "inherit",
+      shell: false,
     });
 
     const forwardSigint = (): void => {

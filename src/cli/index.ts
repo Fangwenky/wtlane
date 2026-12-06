@@ -30,6 +30,14 @@ function isExitCodeError(error: unknown): error is { readonly exitCode: number }
   );
 }
 
+function isNonInteractiveFlag(value: string | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
+}
+
 const cmd = process.argv[2];
 const topHelp = matchTopLevelHelpArgv(process.argv);
 
@@ -42,9 +50,9 @@ if (process.argv.length === 3 && (cmd === "-V" || cmd === "--version")) {
 } else if (
   process.argv.length === 2 &&
   (!process.stdin.isTTY ||
-    !process.stdout.isTTY ||
-    process.env.CI === "1" ||
-    process.env.CI === "true")
+    !process.stderr.isTTY ||
+    isNonInteractiveFlag(process.env.CI) ||
+    isNonInteractiveFlag(process.env.WTLANE_NON_INTERACTIVE))
 ) {
   // Non-TTY / CI bare `wtlane`: gracefully degrade to slim 6-verb help without blocking stdin.
   process.stdout.write(renderTopLevelHelp({ all: false }));

@@ -1,10 +1,13 @@
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { hasControlChars } from "../utils/terminal.js";
 import { CliError } from "./output.js";
 
 export const WTLANE_DIRECTIVE_FILE_ENV = "WTLANE_DIRECTIVE_FILE" as const;
 export const WTLANE_LANE_ENV = "WTLANE_LANE" as const;
+export const DIRECTIVE_BASENAME_PATTERN = /^wtlane-cd\.[A-Za-z0-9._-]+$/;
 
 export const SUPPORTED_SHELL_INIT_TARGETS = ["zsh", "bash", "fish"] as const;
 export type ShellInitTarget = (typeof SUPPORTED_SHELL_INIT_TARGETS)[number];
@@ -21,6 +24,7 @@ export interface WriteDirectiveOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly directiveFile?: string;
   readonly expectedUid?: number;
+  readonly allowedTempDirs?: readonly string[];
 }
 
 export interface WriteDirectiveResult {
@@ -35,18 +39,18 @@ format = "[\\\\[wt:$env_value\\\\]]($style) "
 style = "dimmed"
 `;
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
+}
+
+function isSameOrInsideDir(candidateRealPath: string, rootRealDir: string): boolean {
+  if (candidateRealPath === rootRealDir) {
+    return true;
+  }
+  const rel = path.relative(rootRealDir, candidateRealPath);
+  return (
+    rel.length > 0 && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+  );
 }
 
 /**
@@ -78,17 +82,40 @@ export function resolveShellInitTarget(options: ShellInitOptions = {}): ShellIni
   return platform === "darwin" ? "zsh" : "bash";
 }
 
-function renderPosixSyncHelper(): string {
+function renderPosixSyncHelper(shell: "zsh" | "bash"): string {
+  const setPsvar = shell === "zsh" ? '\n          psvar[1]="$_lane"' : "";
+  const clearPsvar = shell === "zsh" ? '\n      psvar[1]=""' : "";
+  const clearPsvarLeaf = shell === "zsh" ? '\n  psvar[1]=""' : "";
   return `__wtlane_sync_lane_env() {
+  local _wtlane_prev_rc=$?
   local _d="$PWD"
+  local _gitdir_line=""
+  local _lane=""
   while [ -n "$_d" ]; do
     if [ -f "$_d/.git" ]; then
-      export WTLANE_LANE="\${_d##*/}"
-      return 0
+      IFS= read -r _gitdir_line < "$_d/.git" 2>/dev/null || _gitdir_line=""
+      case "$_gitdir_line" in
+        (*"/worktrees/"*)
+          _lane="\${_d##*/}"
+          case "$_lane" in
+            (*[[:cntrl:]]*) _lane="" ;;
+          esac
+          if [ -n "$_lane" ]; then
+            export WTLANE_LANE="$_lane"${setPsvar}
+          else
+            unset WTLANE_LANE${clearPsvar}
+          fi
+          return "$_wtlane_prev_rc"
+          ;;
+        (*)
+          unset WTLANE_LANE${clearPsvar}
+          return "$_wtlane_prev_rc"
+          ;;
+      esac
     fi
     if [ -d "$_d/.git" ]; then
-      unset WTLANE_LANE
-      return 0
+      unset WTLANE_LANE${clearPsvar}
+      return "$_wtlane_prev_rc"
     fi
     if [ "$_d" = "/" ]; then
       break
@@ -96,7 +123,8 @@ function renderPosixSyncHelper(): string {
     _d="\${_d%/*}"
     [ -z "$_d" ] && _d="/"
   done
-  unset WTLANE_LANE
+  unset WTLANE_LANE${clearPsvarLeaf}
+  return "$_wtlane_prev_rc"
 }`;
 }
 
@@ -105,7 +133,7 @@ function renderZshScript(includePrompt: boolean): string {
     "# wtlane shell integration for zsh (directive file protocol)",
     "# Add to ~/.zshrc:  source <(wtlane shell-init zsh)",
     "",
-    renderPosixSyncHelper(),
+    renderPosixSyncHelper("zsh"),
     "",
     "wtlane() {",
     "  local _wtlane_dir_file _wtlane_rc _wtlane_target",
@@ -113,16 +141,17 @@ function renderZshScript(includePrompt: boolean): string {
     '    command wtlane "$@"',
     "    return $?",
     "  }",
-    '  chmod 600 "$_wtlane_dir_file" 2>/dev/null || true',
-    "  trap 'rm -f \"$_wtlane_dir_file\"' INT TERM",
-    '  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane "$@"',
-    "  _wtlane_rc=$?",
+    '  chmod 600 -- "$_wtlane_dir_file" 2>/dev/null || true',
+    "  _wtlane_rc=0",
     '  _wtlane_target=""',
-    '  if [ -f "$_wtlane_dir_file" ] && [ ! -L "$_wtlane_dir_file" ]; then',
-    '    IFS= read -r _wtlane_target < "$_wtlane_dir_file" || true',
-    "  fi",
-    '  rm -f "$_wtlane_dir_file"',
-    "  trap - INT TERM",
+    "  {",
+    '    WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane "$@" || _wtlane_rc=$?',
+    '    if [ -f "$_wtlane_dir_file" ] && [ ! -L "$_wtlane_dir_file" ]; then',
+    '      IFS= read -r _wtlane_target < "$_wtlane_dir_file" || true',
+    "    fi",
+    "  } always {",
+    '    rm -f -- "$_wtlane_dir_file"',
+    "  }",
     '  case "$_wtlane_target" in',
     '    (*[[:cntrl:]]*) _wtlane_target="" ;;',
     "  esac",
@@ -137,13 +166,12 @@ function renderZshScript(includePrompt: boolean): string {
   if (includePrompt) {
     lines.push(
       "",
-      "# Zero-fork prompt badge (only shown inside linked worktree lanes)",
+      "# Zero-fork prompt badge via psvar[1] (safe against % escapes)",
       "autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook chpwd __wtlane_sync_lane_env || true",
       "__wtlane_sync_lane_env",
-      "setopt PROMPT_SUBST 2>/dev/null || true",
-      `if [ -z "\${WTLANE_PROMPT_INSTALLED:-}" ]; then`,
-      "  export WTLANE_PROMPT_INSTALLED=1",
-      `  PROMPT='\${WTLANE_LANE:+[wt:$WTLANE_LANE] }'"$PROMPT"`,
+      `if [ -z "\${_WTLANE_PROMPT_INSTALLED:-}" ]; then`,
+      "  _WTLANE_PROMPT_INSTALLED=1",
+      "  PROMPT='%(1V.[wt:%1v] .)'\"$PROMPT\"",
       "fi",
       "",
       "# Starship alternative (run: wtlane shell-init --starship):",
@@ -161,24 +189,36 @@ function renderBashScript(includePrompt: boolean): string {
     "# wtlane shell integration for bash (directive file protocol)",
     "# Add to ~/.bashrc:  source <(wtlane shell-init bash)",
     "",
-    renderPosixSyncHelper(),
+    renderPosixSyncHelper("bash"),
     "",
     "wtlane() {",
-    "  local _wtlane_dir_file _wtlane_rc _wtlane_target",
+    "  local _wtlane_dir_file _wtlane_rc _wtlane_target _wtlane_set_int _wtlane_set_term",
     `  _wtlane_dir_file="$(mktemp "\${TMPDIR:-/tmp}/wtlane-cd.XXXXXX")" || {`,
     '    command wtlane "$@"',
     "    return $?",
     "  }",
-    '  chmod 600 "$_wtlane_dir_file" 2>/dev/null || true',
-    "  trap 'rm -f \"$_wtlane_dir_file\"' INT TERM",
-    '  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane "$@"',
-    "  _wtlane_rc=$?",
+    '  chmod 600 -- "$_wtlane_dir_file" 2>/dev/null || true',
+    "  _wtlane_set_int=0",
+    "  _wtlane_set_term=0",
+    '  if [ -z "$(trap -p INT)" ]; then',
+    "    _wtlane_set_int=1",
+    "    trap 'rm -f -- \"$_wtlane_dir_file\"; trap - INT; kill -INT $$' INT",
+    "  fi",
+    '  if [ -z "$(trap -p TERM)" ]; then',
+    "    _wtlane_set_term=1",
+    "    trap 'rm -f -- \"$_wtlane_dir_file\"; trap - TERM; kill -TERM $$' TERM",
+    "  fi",
+    "  trap 'rm -f -- \"$_wtlane_dir_file\"; trap - RETURN' RETURN",
+    "  _wtlane_rc=0",
+    '  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane "$@" || _wtlane_rc=$?',
     '  _wtlane_target=""',
     '  if [ -f "$_wtlane_dir_file" ] && [ ! -L "$_wtlane_dir_file" ]; then',
     '    IFS= read -r _wtlane_target < "$_wtlane_dir_file" || true',
     "  fi",
-    '  rm -f "$_wtlane_dir_file"',
-    "  trap - INT TERM",
+    '  rm -f -- "$_wtlane_dir_file"',
+    '  [ "$_wtlane_set_int" -eq 1 ] && trap - INT',
+    '  [ "$_wtlane_set_term" -eq 1 ] && trap - TERM',
+    "  trap - RETURN",
     '  case "$_wtlane_target" in',
     '    (*[[:cntrl:]]*) _wtlane_target="" ;;',
     "  esac",
@@ -195,12 +235,12 @@ function renderBashScript(includePrompt: boolean): string {
       "",
       "# Zero-fork prompt badge (only shown inside linked worktree lanes)",
       "__wtlane_sync_lane_env",
-      `case ";\${PROMPT_COMMAND:-};" in`,
-      '  (*";__wtlane_sync_lane_env;"*) ;;',
+      `case "; \${PROMPT_COMMAND:-} ;" in`,
+      '  (*";__wtlane_sync_lane_env;"*|*" __wtlane_sync_lane_env;"*|*";__wtlane_sync_lane_env "*|*" __wtlane_sync_lane_env "*) ;;',
       `  (*) PROMPT_COMMAND="__wtlane_sync_lane_env\${PROMPT_COMMAND:+; $PROMPT_COMMAND}" ;;`,
       "esac",
-      `if [ -z "\${WTLANE_PROMPT_INSTALLED:-}" ]; then`,
-      "  export WTLANE_PROMPT_INSTALLED=1",
+      `if [ -z "\${_WTLANE_PROMPT_INSTALLED:-}" ]; then`,
+      "  _WTLANE_PROMPT_INSTALLED=1",
       `  PS1='\${WTLANE_LANE:+[wt:$WTLANE_LANE] }'"$PS1"`,
       "fi",
       "",
@@ -220,15 +260,27 @@ function renderFishScript(includePrompt: boolean): string {
     "# Add to ~/.config/fish/config.fish:  wtlane shell-init fish | source",
     "",
     "function __wtlane_sync_lane_env --on-variable PWD",
+    "  set -l _wtlane_prev_rc $status",
     "  set -l _d $PWD",
     '  while test -n "$_d"',
     '    if test -f "$_d/.git"',
-    '      set -gx WTLANE_LANE (string replace -r "^.*/" "" -- "$_d")',
-    "      return 0",
+    '      set -l _gitdir_line ""',
+    '      read _gitdir_line < "$_d/.git" 2>/dev/null',
+    '      if string match -q -- "*/worktrees/*" "$_gitdir_line"',
+    '        set -l _lane (string replace -r "^.*/" "" -- "$_d")',
+    '        if test -n "$_lane"; and not string match -qr "[\\x00-\\x1f\\x7f]" -- "$_lane"',
+    '          set -gx WTLANE_LANE "$_lane"',
+    "        else",
+    "          set -e WTLANE_LANE",
+    "        end",
+    "      else",
+    "        set -e WTLANE_LANE",
+    "      end",
+    "      return $_wtlane_prev_rc",
     "    end",
     '    if test -d "$_d/.git"',
     "      set -e WTLANE_LANE",
-    "      return 0",
+    "      return $_wtlane_prev_rc",
     "    end",
     '    if test "$_d" = "/"',
     "      break",
@@ -239,6 +291,7 @@ function renderFishScript(includePrompt: boolean): string {
     "    end",
     "  end",
     "  set -e WTLANE_LANE",
+    "  return $_wtlane_prev_rc",
     "end",
     "",
     "function wtlane --wraps=wtlane",
@@ -251,19 +304,28 @@ function renderFishScript(includePrompt: boolean): string {
     "    command wtlane $argv",
     "    return $status",
     "  end",
-    '  chmod 600 "$_wtlane_dir_file" 2>/dev/null',
+    '  chmod 600 -- "$_wtlane_dir_file" 2>/dev/null',
+    '  set -g __wtlane_active_dir_file "$_wtlane_dir_file"',
+    "  function __wtlane_sig_cleanup --on-signal SIGINT --on-signal SIGTERM",
+    '    if set -q __wtlane_active_dir_file; and test -n "$__wtlane_active_dir_file"',
+    '      rm -f -- "$__wtlane_active_dir_file"',
+    "      set -e __wtlane_active_dir_file",
+    "    end",
+    "  end",
     '  WTLANE_DIRECTIVE_FILE="$_wtlane_dir_file" command wtlane $argv',
     "  set -l _wtlane_rc $status",
     '  set -l _wtlane_target ""',
     '  if test -f "$_wtlane_dir_file" -a ! -L "$_wtlane_dir_file"',
-    '    read -l _wtlane_target < "$_wtlane_dir_file"',
+    '    read _wtlane_target < "$_wtlane_dir_file"',
     "  end",
-    '  rm -f "$_wtlane_dir_file"',
+    '  rm -f -- "$_wtlane_dir_file"',
+    "  set -e __wtlane_active_dir_file",
+    "  functions -e __wtlane_sig_cleanup",
     '  if string match -qr "[\\x00-\\x1f\\x7f]" -- "$_wtlane_target"',
     '    set _wtlane_target ""',
     "  end",
     '  if test $_wtlane_rc -eq 0 -a -n "$_wtlane_target" -a -d "$_wtlane_target"',
-    '    cd -- "$_wtlane_target"',
+    '    cd -- "$_wtlane_target"; or return $status',
     "    __wtlane_sync_lane_env",
     "  end",
     "  return $_wtlane_rc",
@@ -306,14 +368,36 @@ export function renderShellInitScript(options: ShellInitOptions = {}): {
   return { shell, script };
 }
 
+async function resolveAllowedTempRoots(
+  env: NodeJS.ProcessEnv,
+  explicit?: readonly string[],
+): Promise<string[]> {
+  const rawCandidates = [...(explicit ?? []), env.TMPDIR?.trim() ?? "", os.tmpdir(), "/tmp"].filter(
+    (d) => d.length > 0,
+  );
+
+  const realRoots = new Set<string>();
+  for (const candidate of rawCandidates) {
+    try {
+      realRoots.add(await realpath(path.resolve(candidate)));
+    } catch {
+      // Ignore non-existent temp root candidate
+    }
+  }
+  return Array.from(realRoots);
+}
+
 /**
  * Safely writes a canonical existing directory path to `WTLANE_DIRECTIVE_FILE`.
  * Security invariants:
- * - Directive file must exist as a regular non-symlink file owned by current UID
- *   with permissions strictly <= 0o600 (`(mode & 0o077) === 0`).
- * - Opened with `O_NOFOLLOW` and re-verified via `fstat()` to eliminate TOCTOU races.
- * - Target path must contain no NUL/CR/LF/control chars and resolve via `realpath()`
- *   to an existing directory on disk.
+ * - Directive path must be absolute, have basename matching `/^wtlane-cd\.[A-Za-z0-9._-]+$/`,
+ *   and reside strictly inside a canonical temporary directory (`TMPDIR` / `os.tmpdir()`).
+ * - Directive file must exist as an empty (`size === 0`) regular non-symlink file
+ *   owned by current UID with permissions strictly <= 0o600 (`(mode & 0o077) === 0`).
+ * - Opened with `O_WRONLY | O_NOFOLLOW` (NEVER `O_TRUNC`) and re-verified via
+ *   `fstat()` BEFORE writing, ensuring non-empty sensitive files can never be truncated.
+ * - Target path must contain no C0/DEL/C1 control chars (`0x00-0x1f`, `0x7f-0x9f`)
+ *   and resolve via `realpath()` to an existing directory on disk.
  */
 export async function writeDirectiveTarget(
   targetDir: string,
@@ -333,6 +417,40 @@ export async function writeDirectiveTarget(
     );
   }
 
+  if (!path.isAbsolute(directiveFile)) {
+    throw new CliError(
+      "DIRECTIVE_FILE_SECURITY_ERROR",
+      `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": path must be absolute`,
+    );
+  }
+
+  const baseName = path.basename(directiveFile);
+  if (!DIRECTIVE_BASENAME_PATTERN.test(baseName)) {
+    throw new CliError(
+      "DIRECTIVE_FILE_SECURITY_ERROR",
+      `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": filename must match ${DIRECTIVE_BASENAME_PATTERN.toString()}`,
+    );
+  }
+
+  let realParentDir: string;
+  try {
+    realParentDir = await realpath(path.dirname(directiveFile));
+  } catch (error) {
+    const code = isErrnoException(error) ? error.code : undefined;
+    throw new CliError(
+      "DIRECTIVE_FILE_SECURITY_ERROR",
+      `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": parent directory cannot be resolved (${code ?? "unknown error"})`,
+    );
+  }
+
+  const allowedTempRoots = await resolveAllowedTempRoots(env, options.allowedTempDirs);
+  if (!allowedTempRoots.some((root) => isSameOrInsideDir(realParentDir, root))) {
+    throw new CliError(
+      "DIRECTIVE_FILE_SECURITY_ERROR",
+      `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": directory "${realParentDir}" is outside allowed temporary directories`,
+    );
+  }
+
   if (!targetDir || hasControlChars(targetDir)) {
     throw new CliError(
       "DIRECTIVE_FILE_SECURITY_ERROR",
@@ -340,7 +458,6 @@ export async function writeDirectiveTarget(
     );
   }
 
-  // Verify targetDir exists and is a real directory before touching directive file.
   let targetStat: Awaited<ReturnType<typeof stat>>;
   try {
     targetStat = await stat(targetDir);
@@ -404,10 +521,16 @@ export async function writeDirectiveTarget(
       `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": insecure permissions (${(preStat.mode & 0o777).toString(8)}); expected 0600`,
     );
   }
+  if (preStat.size !== 0) {
+    throw new CliError(
+      "DIRECTIVE_FILE_SECURITY_ERROR",
+      `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": directive file must be empty (size=${preStat.size})`,
+    );
+  }
 
+  // Strictly NO O_TRUNC here: open read/write-protected handle first, verify fstat(), THEN write.
   const flags =
     fsConstants.O_WRONLY |
-    fsConstants.O_TRUNC |
     (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
 
   let handle: Awaited<ReturnType<typeof open>>;
@@ -441,7 +564,14 @@ export async function writeDirectiveTarget(
         `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": insecure descriptor permissions (${(fdStat.mode & 0o777).toString(8)})`,
       );
     }
-    await handle.writeFile(`${canonicalTarget}\n`, { encoding: "utf8" });
+    if (fdStat.size !== 0) {
+      throw new CliError(
+        "DIRECTIVE_FILE_SECURITY_ERROR",
+        `Refusing to write WTLANE_DIRECTIVE_FILE "${directiveFile}": opened descriptor is not empty (size=${fdStat.size})`,
+      );
+    }
+    const payload = Buffer.from(`${canonicalTarget}\n`, "utf8");
+    await handle.write(payload, 0, payload.length, 0);
   } finally {
     await handle.close();
   }

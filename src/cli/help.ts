@@ -86,7 +86,7 @@ export const HELP_EXAMPLES: readonly {
   { command: "wtlane doctor --fix", comment: "something off? repair it" },
 ] as const;
 
-export const HELP_PLUMBING_FOOTER = "Run wtlane --help --all for 14 plumbing commands" as const;
+export const HELP_PLUMBING_FOOTER = `Run wtlane --help --all for ${PLUMBING_HELP_ROWS.length} plumbing commands`;
 
 const ANSI_RESET = "\x1b[0m";
 const ANSI_BOLD = "\x1b[1m";

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { parse as parseToml, TomlError } from "smol-toml";
 import { z } from "zod";
+import { hasControlChars } from "../utils/terminal.js";
 import {
   DEFAULT_HOOK_MODE,
   DEFAULT_PORT_POOL,
@@ -79,20 +80,24 @@ export const globalLanesConfigSchema = z
       .trim()
       .min(1)
       .max(256)
+      .refine((value) => !hasControlChars(value), {
+        error: "dir_template must not contain control characters",
+      })
       .refine(
-        (value) => {
-          for (let i = 0; i < value.length; i += 1) {
-            const code = value.charCodeAt(i);
-            if (code <= 0x1f || code === 0x7f) {
-              return false;
-            }
-          }
-          return true;
-        },
+        (value) => !value.startsWith("/") && !value.startsWith("\\") && !/^[A-Za-z]:/.test(value),
         {
-          error: "dir_template must not contain control characters",
+          error: "dir_template must be a relative path under the repository parent directory",
         },
       )
+      .refine(
+        (value) => !value.split(/[\\/]+/).some((segment) => segment === ".." || segment === "."),
+        {
+          error: 'dir_template must not contain "." or ".." path segments',
+        },
+      )
+      .refine((value) => value.includes("{{slug}}"), {
+        error: 'dir_template must include the "{{slug}}" placeholder',
+      })
       .optional(),
   })
   .strict();

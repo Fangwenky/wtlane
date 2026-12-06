@@ -63,6 +63,7 @@ import {
   mergeClaudeLocalWorktreeHooks,
 } from "../setup/hooks-config.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import {
   buildRepoKey,
   ensureRepoConfigsDir,
@@ -1976,6 +1977,7 @@ export async function runEnv(options: EnvOptions = {}): Promise<EnvResult> {
 export interface PrepareExecOptions extends CommonWorkflowOptions {
   readonly autoUp?: boolean;
   readonly unsafeAllowPrimaryState?: boolean;
+  readonly upRunner?: (options: UpOptions) => Promise<UpResult>;
 }
 
 export interface PreparedExecContext {
@@ -2035,7 +2037,8 @@ export async function prepareExecContext(
       throw new CliError("WORKTREE_NOT_INITIALIZED", reason);
     }
 
-    const upResult = await runUp({
+    const upFn = options.upRunner ?? runUp;
+    const upResult = await upFn({
       worktreePath: worktree.path,
       configPath: options.configPath,
       configDir: options.configDir,
@@ -2080,10 +2083,10 @@ export async function prepareExecContext(
     ...hostStringEnv,
     ...baseVars,
   };
-  const childEnv: Record<string, string> = {
+  const childEnv: Record<string, string> = stripDirectiveEnv({
     ...hostStringEnv,
     ...renderedEnv,
-  };
+  });
 
   const execFuse = await assertPrimaryFuse({
     config,
