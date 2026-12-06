@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -13,7 +14,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   dockerComposeStateSchema,
   postgresStateSchema,
@@ -21,6 +22,7 @@ import {
 } from "../../src/config/schema.js";
 import { appendWorkspaceAuditEvent, readWorkspaceAuditEvents } from "../../src/core/audit.js";
 import { correlateLaneErrors } from "../../src/core/error-correlator.js";
+import { withFileLock } from "../../src/core/lock.js";
 import { readTailLines } from "../../src/core/log-rotator.js";
 import { withWorkspaceOpsLock } from "../../src/core/ops-lock.js";
 import { runUp } from "../../src/core/orchestrator.js";
@@ -64,6 +66,28 @@ const execFileAsync = promisify(execFile);
 const tempDirs: string[] = [];
 const activeServers: http.Server[] = [];
 const cleanupWorkspaces: Array<{ workspaceId: string; stateDir: string }> = [];
+
+async function ensureDistBuilt(): Promise<void> {
+  const required = [
+    path.resolve("dist/cli.js"),
+    path.resolve("dist/hook-fast.js"),
+    path.resolve("dist/proxy-daemon.js"),
+    path.resolve("dist/proc-daemon.js"),
+  ];
+  if (required.every((p) => existsSync(p))) {
+    return;
+  }
+  await withFileLock(
+    path.join(os.tmpdir(), "wtlane-vitest-dist-build.lock"),
+    async () => {
+      if (required.every((p) => existsSync(p))) {
+        return;
+      }
+      await execFileAsync("pnpm", ["build"], { cwd: process.cwd(), timeout: 60_000 });
+    },
+    { timeoutMs: 60_000 },
+  );
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -112,6 +136,9 @@ afterEach(async () => {
 });
 
 describe("PR #33 Reviewer Round 1 — 3 P0 + 10 P1 + 6 P2 Regressions", () => {
+  beforeAll(async () => {
+    await ensureDistBuilt();
+  }, 60_000);
   describe("P0-1: SQLite read-locked COPYFILE_FICLONE_FORCE, -journal/WAL refusal & sidecar cleanup", () => {
     it("refuses Tier 0 when -journal exists or WAL is uncheckpointed, uses read-locked Tier 0 when clean, and removes stale target sidecars", async () => {
       const { root, mainRepo, linkedWt } = await initGitRepoWithLinkedWorktree("wtl-r1-sqlite-");
@@ -307,6 +334,7 @@ describe("PR #33 Reviewer Round 1 — 3 P0 + 10 P1 + 6 P2 Regressions", () => {
             err += d.toString("utf8");
           });
           child.on("close", (code) => resolve({ code, stdout: out, stderr: err }));
+          child.stdin.on("error", () => {});
           child.stdin.end(
             JSON.stringify({
               tool_name: "Bash",

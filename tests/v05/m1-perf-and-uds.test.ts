@@ -21,6 +21,7 @@ import {
   postgresStateSchema,
   sqliteStateSchema,
 } from "../../src/config/schema.js";
+import { withFileLock } from "../../src/core/lock.js";
 import { runUp } from "../../src/core/orchestrator.js";
 import {
   assertHiddenTemplateDbAllowed,
@@ -145,7 +146,15 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
 
       const hookFastJsPath = path.resolve(process.cwd(), "dist", "hook-fast.js");
       if (!existsSync(hookFastJsPath)) {
-        await execFileAsync("pnpm", ["build"], { cwd: process.cwd() });
+        await withFileLock(
+          path.join(os.tmpdir(), "wtlane-vitest-dist-build.lock"),
+          async () => {
+            if (!existsSync(hookFastJsPath)) {
+              await execFileAsync("pnpm", ["build"], { cwd: process.cwd(), timeout: 60_000 });
+            }
+          },
+          { timeoutMs: 60_000 },
+        );
       }
       const installed = await installHookFastPathSh({ stateDir }, { hookFastJsPath });
       expect(installed.wrapperPath).toBe(path.join(stateDir, "bin", "wtlane-hook-fast.sh"));
