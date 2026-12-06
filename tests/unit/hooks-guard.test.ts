@@ -357,11 +357,15 @@ describe("v0.4.0 M3: Hook guard mode & multi-agent adapters", () => {
     // Codex trust hint emitted
     expect(res.warnings).toContain(CODEX_HOOKS_TRUST_HINT);
 
+    const expectedWrapper = path.join(fx.stateDir, "bin", "wtlane-hook-fast.sh");
+
     // Codex ~/.codex/hooks.json written
     const codexHooks = JSON.parse(
       await readFile(path.join(fx.homeDir, ".codex", "hooks.json"), "utf8"),
     );
-    expect(codexHooks.hooks.PreToolUse[0].hooks[0].command).toBe("wtlane hook codex-pre-tool");
+    expect(codexHooks.hooks.PreToolUse[0].hooks[0].command).toBe(
+      `${expectedWrapper} codex-pre-tool`,
+    );
 
     // Gemini ~/.gemini/settings.json preserves selectedAuthType & mcpServers while adding BeforeTool
     const geminiSettings = JSON.parse(
@@ -370,7 +374,7 @@ describe("v0.4.0 M3: Hook guard mode & multi-agent adapters", () => {
     expect(geminiSettings.selectedAuthType).toBe("oauth");
     expect(geminiSettings.mcpServers.wtlane).toEqual({ command: "wtlane", args: ["mcp"] });
     expect(geminiSettings.hooks.BeforeTool[0].hooks[0].command).toBe(
-      "wtlane hook gemini-before-tool",
+      `${expectedWrapper} gemini-before-tool`,
     );
 
     // Antigravity ~/.gemini/antigravity-cli/hooks.json written with wtlane node
@@ -378,7 +382,9 @@ describe("v0.4.0 M3: Hook guard mode & multi-agent adapters", () => {
       await readFile(path.join(fx.homeDir, ".gemini", "antigravity-cli", "hooks.json"), "utf8"),
     );
     expect(agyHooks.hooks.PreToolUse[0].name).toBe("wtlane");
-    expect(agyHooks.hooks.PreToolUse[0].hooks[0].command).toBe("wtlane hook antigravity-pre-tool");
+    expect(agyHooks.hooks.PreToolUse[0].hooks[0].command).toBe(
+      `${expectedWrapper} antigravity-pre-tool`,
+    );
 
     // Status reports hooks installed for all three
     const status = await runSetupStatus({

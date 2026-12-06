@@ -100,7 +100,9 @@ describe("bundled agentskills.io SKILL.md", () => {
     const raw = await readFile(resolveBundledSkillPath(), "utf8");
     const { body } = parseSkillMarkdown(raw);
 
-    const definedMcpTools = new Set(getMcpToolDefinitions(true).map((tool) => tool.name));
+    const definedMcpTools = new Set(
+      getMcpToolDefinitions({ allowUp: true, allowOps: true }).map((tool) => tool.name),
+    );
     const mentionedMcpTools = new Set(
       Array.from(body.matchAll(/\b(wtlane_[a-z0-9_]+)\b/g), (m) => m[1] ?? ""),
     );

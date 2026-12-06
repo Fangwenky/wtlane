@@ -563,70 +563,93 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
   };
 
   try {
-    // Step 2: Select ProxyBackend and ensure proxy is started on demand (before state drivers).
+    // 3-Way Concurrent DAG (unlocked external I/O):
+    //   Branch 1: proxyManager.prepare()
+    //   Branch 2: State Drivers (independent PG/SQLite/Redis/Compose via Promise.allSettled)
+    //   Branch 3: Bootstrap Phase A (non-.env files + CoW node_modules; post_create runs after deliverEnvFile)
+    // All 3 branches run concurrently; any failure records newlyCreated resources first and
+    // triggers full safe rollback via rollbackAfterFailure().
     const hasConfiguredRoutes = Object.keys(config.routes).length > 0;
     const effectiveProxyOff = Boolean(options.noProxy) || config.proxy.mode === "off";
-    let proxyResolution: PreparedProxyResolution;
-    if (effectiveProxyOff || !hasConfiguredRoutes) {
-      proxyResolution = {
-        mode: options.noProxy ? "off" : config.proxy.mode,
-        backend: proxyManager.off,
-        kind: "off",
-        running: false,
-        protocol: "http",
-        port: config.proxy.port,
-      };
-    } else {
-      proxyResolution = await proxyManager.prepare(config.proxy, proxyCtx, {
-        noProxy: Boolean(options.noProxy),
-      });
-    }
 
-    // Step 3: Unlocked State Drivers provisioning.
-    // Primary worktree keeps its original databases, SQLite files, Redis DB 0,
-    // and primary Compose stack untouched — skip isolation provisioning/cloning.
-    if (worktree.isPrimary) {
-      if (options.resetState && stateEntries.length > 0) {
-        driverWarnings.push(
-          "Skipped --reset-state on primary worktree: primary databases, SQLite files, Redis DB 0, and primary Docker Compose state are preserved untouched.",
-        );
-      }
-      for (const [stateName, stateConfig] of stateEntries) {
-        const driver = driverRegistry.get(stateConfig.driver, stateName);
-        const driverCtx: DriverContext = {
-          projectName: config.project.name,
-          workspaceId: worktree.workspaceId,
-          slug,
-          slot: allocation.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: true,
-          ports: allocation.ports,
-          portsPool: config.ports.pool,
-          slotSize: config.ports.slot_size,
-          portEnvVars: buildPortEnvVars(config, allocation.ports),
-          baseVars,
-          hostEnv,
-          registry: registryView,
-          artifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-        };
-        try {
-          stateTemplateVars[stateName] = await driver.resolveTemplateVars(
-            stateName,
-            stateConfig,
-            undefined,
-            driverCtx,
+    const branchProxyPromise: Promise<PreparedProxyResolution> =
+      effectiveProxyOff || !hasConfiguredRoutes
+        ? Promise.resolve<PreparedProxyResolution>({
+            mode: options.noProxy ? "off" : config.proxy.mode,
+            backend: proxyManager.off,
+            kind: "off",
+            running: false,
+            protocol: "http",
+            port: config.proxy.port,
+          })
+        : proxyManager.prepare(config.proxy, proxyCtx, {
+            noProxy: Boolean(options.noProxy),
+          });
+
+    const branchDriversPromise: Promise<void> = (async () => {
+      // Primary worktree keeps its original databases, SQLite files, Redis DB 0,
+      // and primary Compose stack untouched — skip isolation provisioning/cloning.
+      if (worktree.isPrimary) {
+        if (options.resetState && stateEntries.length > 0) {
+          driverWarnings.push(
+            "Skipped --reset-state on primary worktree: primary databases, SQLite files, Redis DB 0, and primary Docker Compose state are preserved untouched.",
           );
-        } catch (error) {
-          if (error instanceof DriverError && error.code === "PG_URL_MISSING") {
-            continue;
-          }
-          throw error;
         }
+        const primarySettled = await Promise.allSettled(
+          stateEntries.map(async ([stateName, stateConfig]) => {
+            const driver = driverRegistry.get(stateConfig.driver, stateName);
+            const driverCtx: DriverContext = {
+              projectName: config.project.name,
+              workspaceId: worktree.workspaceId,
+              slug,
+              slot: reservedAllocation.slot,
+              worktreePath: worktree.path,
+              primaryWorktreePath: worktree.primaryWorktreePath,
+              repoCommonDir: worktree.gitCommonDir,
+              isPrimary: true,
+              ports: reservedAllocation.ports,
+              portsPool: config.ports.pool,
+              slotSize: config.ports.slot_size,
+              portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+              baseVars,
+              hostEnv,
+              registry: registryView,
+              artifactStorage,
+              ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+            };
+            try {
+              const vars = await driver.resolveTemplateVars(
+                stateName,
+                stateConfig,
+                undefined,
+                driverCtx,
+              );
+              return { stateName, vars };
+            } catch (error) {
+              if (error instanceof DriverError && error.code === "PG_URL_MISSING") {
+                return { stateName, vars: undefined };
+              }
+              throw error;
+            }
+          }),
+        );
+
+        let firstPrimaryError: unknown;
+        for (const outcome of primarySettled) {
+          if (outcome.status === "fulfilled") {
+            if (outcome.value.vars !== undefined) {
+              stateTemplateVars[outcome.value.stateName] = outcome.value.vars;
+            }
+          } else if (firstPrimaryError === undefined) {
+            firstPrimaryError = outcome.reason;
+          }
+        }
+        if (firstPrimaryError !== undefined) {
+          throw firstPrimaryError;
+        }
+        return;
       }
-    } else {
+
       // Evaluate repository trust gate before running repository-declared migrate_cmd / seed_cmd.
       const repoTrust = await evaluateRepoTrust({
         config,
@@ -651,70 +674,127 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         );
       }
 
-      for (const [stateName, stateConfig] of stateEntries) {
-        const driver = driverRegistry.get(stateConfig.driver, stateName);
-        const existingMeta = preExistingResources[stateName];
-        const existingKind = existingMeta?.kind ?? existingMeta?.driver;
-        const reservedMeta = reservedRedisMeta[stateName];
+      const driverSettled = await Promise.allSettled(
+        stateEntries.map(async ([stateName, stateConfig]) => {
+          const driver = driverRegistry.get(stateConfig.driver, stateName);
+          const existingMeta = preExistingResources[stateName];
+          const existingKind = existingMeta?.kind ?? existingMeta?.driver;
+          const reservedMeta = reservedRedisMeta[stateName];
 
-        const driverCtx: DriverContext = {
-          projectName: config.project.name,
-          workspaceId: worktree.workspaceId,
-          slug,
-          slot: allocation.slot,
-          worktreePath: worktree.path,
-          primaryWorktreePath: worktree.primaryWorktreePath,
-          repoCommonDir: worktree.gitCommonDir,
-          isPrimary: worktree.isPrimary,
-          ports: allocation.ports,
-          portsPool: config.ports.pool,
-          slotSize: config.ports.slot_size,
-          portEnvVars: buildPortEnvVars(config, allocation.ports),
-          baseVars,
-          hostEnv,
-          registry: registryView,
-          existingMeta,
-          reservedMeta,
-          forceTerminate: Boolean(options.forceTerminate),
-          ...(skipLifecycleCommands ? { skipLifecycleCommands: true } : {}),
-          artifactStorage,
-          ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
-        };
+          const driverCtx: DriverContext = {
+            projectName: config.project.name,
+            workspaceId: worktree.workspaceId,
+            slug,
+            slot: reservedAllocation.slot,
+            worktreePath: worktree.path,
+            primaryWorktreePath: worktree.primaryWorktreePath,
+            repoCommonDir: worktree.gitCommonDir,
+            isPrimary: worktree.isPrimary,
+            ports: reservedAllocation.ports,
+            portsPool: config.ports.pool,
+            slotSize: config.ports.slot_size,
+            portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
+            baseVars,
+            hostEnv,
+            registry: registryView,
+            existingMeta,
+            reservedMeta,
+            forceTerminate: Boolean(options.forceTerminate),
+            resetState: Boolean(options.resetState),
+            ...(skipLifecycleCommands ? { skipLifecycleCommands: true } : {}),
+            artifactStorage,
+            ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+          };
 
-        const provisionResult =
-          options.resetState && existingMeta && existingKind === stateConfig.driver
-            ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
-            : await driver.provision(stateName, stateConfig, driverCtx);
+          const provisionResult =
+            options.resetState && existingMeta && existingKind === stateConfig.driver
+              ? await driver.reset(stateName, stateConfig, existingMeta, driverCtx)
+              : await driver.provision(stateName, stateConfig, driverCtx);
 
-        provisionedResources[stateName] = provisionResult.meta;
-        stateTemplateVars[stateName] = provisionResult.templateVars;
-        if (provisionResult.warnings?.length) {
-          driverWarnings.push(...provisionResult.warnings);
+          return { stateName, stateConfig, provisionResult };
+        }),
+      );
+
+      // Record ALL fulfilled resources (including newlyCreated for rollback) BEFORE throwing any sibling error.
+      let firstDriverError: unknown;
+      for (const outcome of driverSettled) {
+        if (outcome.status === "fulfilled") {
+          const { stateName, stateConfig, provisionResult } = outcome.value;
+          provisionedResources[stateName] = provisionResult.meta;
+          stateTemplateVars[stateName] = provisionResult.templateVars;
+          if (provisionResult.warnings?.length) {
+            driverWarnings.push(...provisionResult.warnings);
+          }
+          if (provisionResult.lifecycleCommands?.length) {
+            executedLifecycleCommands.push(...provisionResult.lifecycleCommands);
+          }
+          if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
+            newlyCreated.push({
+              name: stateName,
+              config: stateConfig,
+              meta: provisionResult.meta,
+            });
+          }
+        } else if (firstDriverError === undefined) {
+          firstDriverError = outcome.reason;
         }
-        if (provisionResult.lifecycleCommands?.length) {
-          executedLifecycleCommands.push(...provisionResult.lifecycleCommands);
-        }
-        if (provisionResult.created && !preExistingResourceKeys.has(stateName)) {
-          newlyCreated.push({
-            name: stateName,
-            config: stateConfig,
-            meta: provisionResult.meta,
-          });
-        }
-
-        registryView = withWorkspaceResourcesInView(
-          registryView,
-          worktree,
-          slug,
-          allocation.slot,
-          allocation.ports,
-          {
-            ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
-            ...provisionedResources,
-          },
-        );
       }
+
+      registryView = withWorkspaceResourcesInView(
+        registryView,
+        worktree,
+        slug,
+        reservedAllocation.slot,
+        reservedAllocation.ports,
+        {
+          ...(registryView.workspaces[worktree.workspaceId]?.resources ?? {}),
+          ...provisionedResources,
+        },
+      );
+
+      if (firstDriverError !== undefined) {
+        throw firstDriverError;
+      }
+    })();
+
+    const shouldBootstrap =
+      !worktree.isPrimary && !options.skipBootstrap && !originalEntry?.bootstrapped_at;
+    const branchBootstrapPhaseAPromise: Promise<BootstrapResult | undefined> = shouldBootstrap
+      ? runBootstrap({
+          worktree,
+          config,
+          configSource,
+          resolvedConfigPath: configPath,
+          configDir: options.configDir,
+          homeDir: options.homeDir,
+          repoKey,
+          existingBootstrappedAt: originalEntry?.bootstrapped_at,
+          hookEnv: hostEnv,
+          registry: registryOptions,
+          env: hostEnv,
+          skipRegistryWrite: true,
+          phaseAOnly: true,
+        })
+      : Promise.resolve(undefined);
+
+    const [proxySettled, driversSettled, bootstrapPhaseASettled] = await Promise.allSettled([
+      branchProxyPromise,
+      branchDriversPromise,
+      branchBootstrapPhaseAPromise,
+    ]);
+
+    if (proxySettled.status === "rejected") {
+      throw proxySettled.reason;
     }
+    if (driversSettled.status === "rejected") {
+      throw driversSettled.reason;
+    }
+    if (bootstrapPhaseASettled.status === "rejected") {
+      throw bootstrapPhaseASettled.reason;
+    }
+
+    const proxyResolution = proxySettled.value;
+    const bootstrapPhaseAResult = bootstrapPhaseASettled.value;
 
     // Step 4: Compute unified routes (`{{routes.<name>.{url,host,hostname,protocol}}}`) & render env.
     const wtContext = buildWorktreeTemplateContext(worktree, slug, allocation.slot);
@@ -783,29 +863,50 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     // Step 6: Deliver env file and register portless routes (builtin reloads after Phase 2 commit).
     const delivery = await deliverEnvFile(worktree.path, config, rendered);
 
-    // Step 6b: First-time worktree bootstrap (skipped on primary, if already bootstrapped, or with --skip-bootstrap).
-    let bootstrapResult: BootstrapResult | undefined;
+    // Step 6b: Finalize first-time worktree bootstrap (Phase A already ran concurrently in DAG;
+    // execute optional trusted `post_create` hook now that isolated `.env` is delivered).
+    let bootstrapResult: BootstrapResult | undefined = bootstrapPhaseAResult;
     let effectiveBootstrappedAt = originalEntry?.bootstrapped_at;
-    if (!worktree.isPrimary && !options.skipBootstrap && !effectiveBootstrappedAt) {
-      bootstrapResult = await runBootstrap({
-        worktree,
-        config,
-        configSource,
-        resolvedConfigPath: configPath,
-        configDir: options.configDir,
-        homeDir: options.homeDir,
-        repoKey,
-        existingBootstrappedAt: effectiveBootstrappedAt,
-        hookEnv: { ...hostEnv, ...rendered.mergedVars },
-        registry: registryOptions,
-        env: hostEnv,
-        skipRegistryWrite: true,
-      });
-      if (bootstrapResult.warnings.length > 0) {
-        driverWarnings.push(...bootstrapResult.warnings);
+    if (bootstrapPhaseAResult) {
+      const bootstrapWarnings = [...bootstrapPhaseAResult.warnings];
+      let postCreate: BootstrapHookExecution | undefined;
+      if (config.bootstrap?.post_create) {
+        const hookRes = await executeTrustedBootstrapHook({
+          step: "post_create",
+          command: config.bootstrap.post_create,
+          worktree,
+          config,
+          configSource,
+          configPath,
+          repoKey,
+          env: { ...hostEnv, ...rendered.mergedVars },
+          registryOptions,
+          configDir: options.configDir,
+          homeDir: options.homeDir,
+        });
+        postCreate = hookRes.execution;
+        bootstrapWarnings.push(...hookRes.warnings);
       }
-      if (bootstrapResult.bootstrappedAt) {
-        effectiveBootstrappedAt = bootstrapResult.bootstrappedAt;
+      const postCreateBlockedByTrust = Boolean(
+        postCreate &&
+          !postCreate.executed &&
+          (postCreate.skippedReason === "untrusted" || postCreate.skippedReason === "changed"),
+      );
+      const finalBootstrappedAt = postCreateBlockedByTrust
+        ? null
+        : (bootstrapPhaseAResult.bootstrappedAt ?? new Date().toISOString());
+
+      bootstrapResult = {
+        ...bootstrapPhaseAResult,
+        ...(postCreate ? { postCreate } : {}),
+        bootstrappedAt: finalBootstrappedAt,
+        warnings: bootstrapWarnings,
+      };
+      if (bootstrapWarnings.length > 0) {
+        driverWarnings.push(...bootstrapWarnings);
+      }
+      if (finalBootstrappedAt) {
+        effectiveBootstrappedAt = finalBootstrappedAt;
       }
     }
 

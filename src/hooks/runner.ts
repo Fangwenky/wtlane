@@ -1,8 +1,42 @@
-import type { HookMode } from "../config/constants.js";
-import { loadGlobalConfig } from "../config/global-schema.js";
-import { resolveGlobalConfigPath } from "../utils/xdg.js";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import {
+  DEFAULT_HOOK_MODE,
+  GLOBAL_CONFIG_FILENAME,
+  HOOK_MODES,
+  type HookMode,
+  WTLANE_CONFIG_DIR_ENV,
+  WTLANE_NAME,
+  XDG_CONFIG_HOME_ENV,
+} from "../config/constants.js";
 import { detectLinkedWorktreeFast } from "./detect.js";
 import { type HookCommandSeverity, matchRiskyUnwrappedCommand } from "./matcher.js";
+
+async function resolveGlobalConfigPathLite(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly homeDir?: string;
+  readonly configDir?: string;
+}): Promise<string> {
+  const explicit = options.configDir?.trim();
+  if (explicit) {
+    return path.join(path.resolve(explicit), GLOBAL_CONFIG_FILENAME);
+  }
+  const env = options.env ?? process.env;
+  const wtlaneConfigDir = env[WTLANE_CONFIG_DIR_ENV]?.trim();
+  if (wtlaneConfigDir) {
+    return path.join(path.resolve(wtlaneConfigDir), GLOBAL_CONFIG_FILENAME);
+  }
+  const xdgConfigHome = env[XDG_CONFIG_HOME_ENV]?.trim();
+  if (xdgConfigHome) {
+    return path.join(path.resolve(xdgConfigHome, WTLANE_NAME), GLOBAL_CONFIG_FILENAME);
+  }
+  const homeDir =
+    options.homeDir ??
+    env.HOME?.trim() ??
+    env.USERPROFILE?.trim() ??
+    (await import("node:os")).default.homedir();
+  return path.join(path.resolve(homeDir, ".config", WTLANE_NAME), GLOBAL_CONFIG_FILENAME);
+}
 
 export const HOOK_EVENTS = [
   "claude-session-start",
@@ -86,20 +120,137 @@ async function readProcessStdinSafe(timeoutMs = 1500): Promise<string> {
   });
 }
 
+function isValidHookMode(value: string): value is HookMode {
+  return (HOOK_MODES as readonly string[]).includes(value);
+}
+
+function stripTomlComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inDouble) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (ch === "#" && !inSingle && !inDouble) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+/**
+ * Zero-dependency TOML `[hooks].mode` reader used on the hook hot path so
+ * `dist/hook-fast.js` never imports `zod` or `smol-toml`.
+ *
+ * - Missing file -> `DEFAULT_HOOK_MODE` ("guard")
+ * - Valid `[hooks].mode` -> parsed mode
+ * - Valid TOML without `[hooks].mode` -> `DEFAULT_HOOK_MODE` ("guard")
+ * - Malformed syntax or invalid mode value -> fail-open `"advise"`
+ */
+export function parseHookModeFromGlobalToml(content: string): HookMode {
+  const lines = content.split(/\r?\n/);
+  let currentSection = "";
+  let foundMode: string | undefined;
+
+  for (const rawLine of lines) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line.length === 0) {
+      continue;
+    }
+
+    // Section header: [hooks], [proxy], [[...]], etc.
+    if (line.startsWith("[")) {
+      const sectionMatch = /^\[\s*([A-Za-z0-9_.-]+)\s*\]$/.exec(line);
+      if (!sectionMatch?.[1]) {
+        if (/^\[\[/.test(line)) {
+          currentSection = "__array_table__";
+          continue;
+        }
+        // Malformed section header -> fail-open to advise.
+        return "advise";
+      }
+      currentSection = sectionMatch[1];
+      continue;
+    }
+
+    // Key = value assignment
+    const eqIdx = line.indexOf("=");
+    if (eqIdx === -1) {
+      // Malformed TOML line -> fail-open to advise.
+      return "advise";
+    }
+
+    const key = line.slice(0, eqIdx).trim();
+    const rawVal = line.slice(eqIdx + 1).trim();
+
+    if (currentSection === "" && key === "hooks" && rawVal.startsWith("{")) {
+      const inlineMatch = /\bmode\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(rawVal);
+      if (inlineMatch) {
+        foundMode = (inlineMatch[1] ?? inlineMatch[2] ?? "").trim();
+      }
+      continue;
+    }
+
+    if (currentSection === "hooks" && key === "mode") {
+      const strMatch = /^(?:"([^"]*)"|'([^']*)')$/.exec(rawVal);
+      if (!strMatch) {
+        return "advise";
+      }
+      foundMode = (strMatch[1] ?? strMatch[2] ?? "").trim();
+      continue;
+    }
+
+    if (currentSection === "" && key === "hooks.mode") {
+      const strMatch = /^(?:"([^"]*)"|'([^']*)')$/.exec(rawVal);
+      if (!strMatch) {
+        return "advise";
+      }
+      foundMode = (strMatch[1] ?? strMatch[2] ?? "").trim();
+    }
+  }
+
+  if (foundMode === undefined) {
+    return DEFAULT_HOOK_MODE;
+  }
+  return isValidHookMode(foundMode) ? foundMode : "advise";
+}
+
 async function resolveHookModeSafe(options: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDir?: string;
   readonly configDir?: string;
 }): Promise<HookMode> {
   try {
-    const configPath = resolveGlobalConfigPath({
+    const configPath = await resolveGlobalConfigPathLite({
       env: options.env,
       homeDir: options.homeDir,
       configDir: options.configDir,
     });
-    const loaded = await loadGlobalConfig(configPath);
-    return loaded.config.hooks.mode;
-  } catch {
+    const content = readFileSync(configPath, "utf8");
+    return parseHookModeFromGlobalToml(content);
+  } catch (error) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+    if (code === "ENOENT") {
+      return DEFAULT_HOOK_MODE;
+    }
     // Fail-open to non-blocking advise mode on any config parse/read issue.
     return "advise";
   }

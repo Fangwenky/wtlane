@@ -31,6 +31,7 @@ export {
   type ComposeExecOptions,
   type ComposeExecResult,
   type ComposeSemver,
+  computeComposeOverrideSha256,
   DockerComposeDriver,
   type DockerComposeDriverOptions,
   isComposeResetSupported,

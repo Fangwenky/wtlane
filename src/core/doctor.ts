@@ -2113,64 +2113,86 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       cwd: worktree.path,
     };
 
-    // 1. Git & ignore protection + orphan records
-    checks.push(
-      ...(await runGitChecks({
-        worktree,
-        config,
-        configSource,
-        artifactStorage,
-        configError,
-        fix,
-        registryOptions,
-        hostEnv,
-        proxyManager,
-      })),
-    );
-
-    // 2. Docker Compose static scan
-    checks.push(
-      ...(await runComposeChecks(worktree, config, artifactStorage, workspaceArtifactDir)),
-    );
-
-    // 3. Hardcoded port scan in scripts
-    checks.push(...(await runScriptsChecks(worktree)));
-
-    // 4. Drivers connectivity & permissions
-    checks.push(
-      ...(await runDriverChecks({
-        worktree,
-        config,
-        artifactStorage,
-        workspaceArtifactDir,
-        hostEnv,
-        pgClientFactory,
-        redisClientFactory,
-        dockerRunner,
-        probeNodeSqlite,
-        probeSqliteCli,
-      })),
-    );
-
-    // 5. Proxy & portless readiness
     const proxyConfig: ProxyConfig = config?.proxy ?? {
       mode: DEFAULT_PROXY_MODE,
       port: DEFAULT_PROXY_PORT,
       domain: DEFAULT_PROXY_DOMAIN,
     };
+
+    // Execute all 6 diagnostic categories concurrently while preserving exact deterministic
+    // output ordering: git -> compose -> scripts -> drivers -> proxy -> network.
+    // Note: when `--fix` is enabled, `.gitignore` mutation lives solely in `runGitChecks`;
+    // run the 5 read-only categories in parallel with the read-only git scan, or apply `--fix`
+    // right after read-only checks complete so no check observes a half-written `.gitignore`.
+    const runOtherFive = () =>
+      Promise.all([
+        runComposeChecks(worktree, config, artifactStorage, workspaceArtifactDir),
+        runScriptsChecks(worktree),
+        runDriverChecks({
+          worktree,
+          config,
+          artifactStorage,
+          workspaceArtifactDir,
+          hostEnv,
+          pgClientFactory,
+          redisClientFactory,
+          dockerRunner,
+          probeNodeSqlite,
+          probeSqliteCli,
+        }),
+        runProxyChecks({
+          proxyConfig,
+          proxyManager,
+          proxyCtx: proxyCtxForGit,
+          hostEnv,
+          cwd: worktree.path,
+          probePortlessVersion,
+          probePortAvailable,
+        }),
+        runNetworkChecks({
+          lookupLocalhost,
+          probeLoopbackBind,
+        }),
+      ]);
+
+    const gitCheckParams = {
+      worktree,
+      config,
+      configSource,
+      artifactStorage,
+      configError,
+      fix,
+      registryOptions,
+      hostEnv,
+      proxyManager,
+    };
+
+    let gitChecks: DoctorCheck[];
+    let composeChecks: DoctorCheck[];
+    let scriptsChecks: DoctorCheck[];
+    let driverChecks: DoctorCheck[];
+    let proxyChecks: DoctorCheck[];
+    let networkChecks: DoctorCheck[];
+
+    if (fix) {
+      [composeChecks, scriptsChecks, driverChecks, proxyChecks, networkChecks] =
+        await runOtherFive();
+      gitChecks = await runGitChecks(gitCheckParams);
+    } else {
+      [gitChecks, [composeChecks, scriptsChecks, driverChecks, proxyChecks, networkChecks]] =
+        await Promise.all([runGitChecks(gitCheckParams), runOtherFive()]);
+    }
+
     checks.push(
-      ...(await runProxyChecks({
-        proxyConfig,
-        proxyManager,
-        proxyCtx: proxyCtxForGit,
-        hostEnv,
-        cwd: worktree.path,
-        probePortlessVersion,
-        probePortAvailable,
-      })),
+      ...gitChecks,
+      ...composeChecks,
+      ...scriptsChecks,
+      ...driverChecks,
+      ...proxyChecks,
+      ...networkChecks,
     );
   } else {
-    // Still run proxy & network diagnostics outside a git repo.
+    // Still run proxy & network diagnostics concurrently outside a git repo.
     const proxyConfig: ProxyConfig = {
       mode: DEFAULT_PROXY_MODE,
       port: DEFAULT_PROXY_PORT,
@@ -2181,8 +2203,8 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
       env: hostEnv,
       cwd,
     };
-    checks.push(
-      ...(await runProxyChecks({
+    const [proxyChecks, networkChecks] = await Promise.all([
+      runProxyChecks({
         proxyConfig,
         proxyManager,
         proxyCtx,
@@ -2190,17 +2212,14 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         cwd,
         probePortlessVersion,
         probePortAvailable,
-      })),
-    );
+      }),
+      runNetworkChecks({
+        lookupLocalhost,
+        probeLoopbackBind,
+      }),
+    ]);
+    checks.push(...proxyChecks, ...networkChecks);
   }
-
-  // 6. Network & dual-stack loopback
-  checks.push(
-    ...(await runNetworkChecks({
-      lookupLocalhost,
-      probeLoopbackBind,
-    })),
-  );
 
   const summary = summarizeChecks(checks);
 

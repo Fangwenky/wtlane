@@ -365,8 +365,20 @@ export async function resolveDaemonSpawnSpec(
   const currentFile = fileURLToPath(import.meta.url);
   const currentDir = path.dirname(currentFile);
 
-  // 1. Built package or bundle with sibling `proxy-daemon.js`
+  // 1. Built package or bundle with sibling `proc-daemon.js` / `proxy-daemon.js`
   if (currentFile.endsWith(".js") || currentFile.endsWith(".mjs")) {
+    const isProcDaemon =
+      daemonArgs.length >= 2 && daemonArgs[0] === "--mode" && daemonArgs[1] === "proc-daemon";
+    if (isProcDaemon) {
+      const siblingProcDaemon = path.join(currentDir, "proc-daemon.js");
+      if (await fileExists(siblingProcDaemon)) {
+        return {
+          command: process.execPath,
+          args: [siblingProcDaemon],
+        };
+      }
+    }
+
     const siblingDaemon = path.join(currentDir, "proxy-daemon.js");
     if (await fileExists(siblingDaemon)) {
       return {

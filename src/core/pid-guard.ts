@@ -503,6 +503,98 @@ export async function listMacOsProcessGroupMembers(
   }
 }
 
+const DEFAULT_LINUX_PAGE_SIZE_BYTES = 4096;
+
+/**
+ * Parses Linux `/proc/<pid>/statm` (`size resident shared ...`) and returns
+ * resident set size (RSS) in bytes, or `null` if unparseable.
+ */
+export function parseLinuxStatmRssBytes(
+  raw: string,
+  pageSizeBytes: number = DEFAULT_LINUX_PAGE_SIZE_BYTES,
+): number | null {
+  const parts = raw.trim().split(/\s+/);
+  if (parts.length < 2) {
+    return null;
+  }
+  const residentPages = Number.parseInt(parts[1] ?? "", 10);
+  if (!Number.isFinite(residentPages) || residentPages < 0) {
+    return null;
+  }
+  return residentPages * pageSizeBytes;
+}
+
+/**
+ * Measures the total Resident Set Size (RSS) in bytes across all live members
+ * of a process group (`pgid`):
+ * - Linux: sums `/proc/<pid>/statm` resident pages × 4096 across group members.
+ * - macOS: sums `ps -g <pgid> -o rss=` (KiB) × 1024.
+ * Returns `null` if the process group cannot be inspected or has no live members.
+ */
+export async function measurePgidRssBytes(
+  pgid: number,
+  ops: Pick<PidGuardOps, "platform" | "readFileFn" | "readdirFn" | "execFileFn"> = {},
+): Promise<number | null> {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1) {
+    return null;
+  }
+  const platform = ops.platform ?? process.platform;
+
+  if (platform === "linux") {
+    const readFileFn = ops.readFileFn ?? defaultReadFile;
+    const members = await listLinuxProcessGroupMembers(pgid, ops);
+    if (members.length === 0) {
+      return null;
+    }
+    let total = 0;
+    let counted = 0;
+    await Promise.all(
+      members.map(async (member) => {
+        try {
+          const statm = await readFileFn(`/proc/${member.pid}/statm`);
+          const rss = parseLinuxStatmRssBytes(statm);
+          if (rss !== null) {
+            total += rss;
+            counted += 1;
+          }
+        } catch {
+          // Member may have exited between /proc scan and statm read.
+        }
+      }),
+    );
+    return counted > 0 ? total : null;
+  }
+
+  if (platform === "darwin") {
+    const execFileFn = ops.execFileFn ?? defaultExecFile;
+    try {
+      const { stdout } = await execFileFn("ps", ["-g", String(pgid), "-o", "rss="], {
+        env: buildMacOsPsEnv(),
+        encoding: "utf8",
+        timeout: 3_000,
+      });
+      let totalKiB = 0;
+      let counted = 0;
+      for (const line of stdout.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          continue;
+        }
+        const kib = Number.parseInt(trimmed, 10);
+        if (Number.isFinite(kib) && kib >= 0) {
+          totalKiB += kib;
+          counted += 1;
+        }
+      }
+      return counted > 0 ? totalKiB * 1024 : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
 let cachedSelfPgid: number | null | undefined;
 
 /**

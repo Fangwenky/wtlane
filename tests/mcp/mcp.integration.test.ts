@@ -401,6 +401,10 @@ port_ref = "web"
         "wtlane_env",
         "wtlane_routes",
         "wtlane_doctor",
+        "wtlane_ps",
+        "wtlane_logs",
+        "wtlane_traffic",
+        "wtlane_recent_errors",
       ]);
       for (const tool of tools) {
         expect(tool.annotations).toEqual({
@@ -558,7 +562,16 @@ port_ref = "web"
         ((afterOversizedList.result as { tools: Array<{ name: string }> }).tools ?? []).map(
           (t) => t.name,
         ),
-      ).toEqual(["wtlane_status", "wtlane_env", "wtlane_routes", "wtlane_doctor"]);
+      ).toEqual([
+        "wtlane_status",
+        "wtlane_env",
+        "wtlane_routes",
+        "wtlane_doctor",
+        "wtlane_ps",
+        "wtlane_logs",
+        "wtlane_traffic",
+        "wtlane_recent_errors",
+      ]);
     } finally {
       const closed = await client.close();
       expect(closed.code).toBe(0);
@@ -727,6 +740,10 @@ port_ref = "web"
         "wtlane_env",
         "wtlane_routes",
         "wtlane_doctor",
+        "wtlane_ps",
+        "wtlane_logs",
+        "wtlane_traffic",
+        "wtlane_recent_errors",
       ]);
       for (const tool of tools) {
         expect(tool.inputSchema.properties).toHaveProperty("cwd");
@@ -1187,6 +1204,10 @@ port_ref = "web"
         "wtlane_env",
         "wtlane_routes",
         "wtlane_doctor",
+        "wtlane_ps",
+        "wtlane_logs",
+        "wtlane_traffic",
+        "wtlane_recent_errors",
         "wtlane_ensure",
       ]);
 

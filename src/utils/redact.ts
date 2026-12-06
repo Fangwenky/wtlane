@@ -99,6 +99,11 @@ const SENSITIVE_CLI_FLAG_NAMES = new Set([
   "--private-key",
 ]);
 
+const SENSITIVE_CLI_FLAG_SPACE_REPLACE_PATTERN = new RegExp(
+  `((?:^|\\s)--(?:password|passwd|pass|token|api-key|apikey|secret|client-secret|access-token|auth|authorization|bearer|private-key)\\s+)(?!\\[REDACTED\\])(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;'"\`\\)\\]}${ESC}]+)`,
+  "gi",
+);
+
 function normalizeKeyForSensitivityCheck(key: string): string {
   return key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -247,6 +252,7 @@ function redactNonUriSecretsInLine(input: string): string {
   });
 
   out = out.replace(KNOWN_SECRET_TOKEN_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
+  out = out.replace(SENSITIVE_CLI_FLAG_SPACE_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
 
   out = out.replace(
     SENSITIVE_KV_LINE_PATTERN,
@@ -531,4 +537,59 @@ export function redactCommandDisplay(command: string, args: readonly string[]): 
   }
 
   return parts.join(" ");
+}
+
+/**
+ * Detects whether a command + argument vector contains inline credentials,
+ * sensitive CLI flags (`--password`, `--token`, `--api-key`, `--secret`, etc.),
+ * sensitive `KEY=VALUE` pairs, credential-bearing URIs, Bearer/Basic headers,
+ * known API token prefixes, or PEM private keys.
+ *
+ * Used by process ledger persistence to ensure processes launched with inline
+ * secrets are marked `restartable: false` and NEVER persist `restart_spec`
+ * in plaintext on disk.
+ */
+export function hasInlineSecretInCommandArgs(command: string, args: readonly string[]): boolean {
+  const tokens = [command, ...args];
+  const rawJoined = tokens.join(" ");
+
+  if (redactCommandDisplay(command, args) !== rawJoined) {
+    return true;
+  }
+
+  if (redactTextLine(rawJoined) !== rawJoined) {
+    return true;
+  }
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    const lower = arg.toLowerCase();
+    if (SENSITIVE_CLI_FLAG_NAMES.has(lower)) {
+      return true;
+    }
+
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx > 0) {
+      const lhs = arg.slice(0, eqIdx).replace(/^-+/, "");
+      const rhs = arg.slice(eqIdx + 1);
+      if (isSensitiveEnvKey(lhs) && rhs.length > 0) {
+        return true;
+      }
+    } else if (arg.startsWith("--") && arg.length > 2) {
+      const flagKey = arg.slice(2);
+      if (isSensitiveEnvKey(flagKey)) {
+        return true;
+      }
+    }
+
+    if (redactEnvValue("VALUE", arg).redacted) {
+      return true;
+    }
+  }
+
+  if (redactEnvValue("VALUE", command).redacted) {
+    return true;
+  }
+
+  return false;
 }

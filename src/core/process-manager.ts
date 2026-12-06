@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { CliError } from "../cli/output.js";
 import { resolveDaemonSpawnSpec } from "../proxy/builtin.js";
-import { redactCommandDisplay } from "../utils/redact.js";
+import { hasInlineSecretInCommandArgs, redactCommandDisplay } from "../utils/redact.js";
 import {
   assertValidProcId,
   assertValidWorkspaceId,
@@ -35,8 +35,30 @@ import {
   PROCESS_LEDGER_VERSION,
   type ProcessLedgerEntry,
   type ProcessMode,
+  type ProcessRestartSpec,
   writeProcessLedgerEntry,
 } from "./process-ledger.js";
+
+/**
+ * Builds the `restartable` / `restart_spec` fields for a process ledger entry.
+ * If inline secrets are detected in `command` or `args`, marks `restartable: false`
+ * and omits `restart_spec` completely so zero plaintext secrets hit disk.
+ */
+export function buildRestartLedgerFields(
+  command: string,
+  args: readonly string[],
+): { readonly restartable: boolean; readonly restart_spec?: ProcessRestartSpec } {
+  if (hasInlineSecretInCommandArgs(command, args)) {
+    return { restartable: false };
+  }
+  return {
+    restartable: true,
+    restart_spec: {
+      executable: command,
+      args: [...args],
+    },
+  };
+}
 
 /**
  * Interactive CLI executables that automatically drop into Mode B (native TTY
@@ -318,6 +340,7 @@ export async function runManagedForegroundProcess(
             mode: "foreground",
             log_path: logPath,
             started_at: identity.started_at,
+            ...buildRestartLedgerFields(options.command, options.args),
           };
           if (!finished) {
             await writeProcessLedgerEntry(entry, stateOpts).catch(() => {});
@@ -770,6 +793,7 @@ export async function runProcDaemonCli(): Promise<void> {
         mode: "daemon",
         log_path: canonicalLogPath,
         started_at: identity?.started_at ?? startedAt,
+        ...buildRestartLedgerFields(payload.command, payload.args),
       };
 
       await writeProcessLedgerEntry(entry, stateOpts);

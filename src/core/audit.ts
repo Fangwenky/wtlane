@@ -1,0 +1,208 @@
+import { chmod, lstat, open, readFile, realpath } from "node:fs/promises";
+import path from "node:path";
+import { redactEnvValue, redactTextLine } from "../utils/redact.js";
+import {
+  assertValidWorkspaceId,
+  ensureWorkspaceArtifactDir,
+  resolveStateDir,
+  resolveWorkspaceArtifactDir,
+  resolveWorkspacesArtifactsRoot,
+  type StatePathOptions,
+  WORKSPACE_AUDIT_LOG_FILENAME,
+  XdgPathSecurityError,
+} from "../utils/xdg.js";
+
+export type AuditOutcome = "allowed" | "denied" | "error";
+
+export interface WorkspaceAuditEvent {
+  readonly ts: string;
+  readonly action: string;
+  readonly workspace_id: string;
+  readonly outcome: AuditOutcome;
+  readonly actor: string;
+  readonly reason?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+export interface AppendWorkspaceAuditInput {
+  readonly ts?: string;
+  readonly action: string;
+  readonly outcome: AuditOutcome;
+  readonly actor?: string;
+  readonly reason?: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+}
+
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Recursively redacts any string values inside audit records so zero plaintext
+ * secrets (passwords, tokens, credential URIs, PEM keys) ever land in `audit.jsonl`.
+ */
+export function redactAuditValue(value: unknown, keyHint?: string): unknown {
+  if (typeof value === "string") {
+    const byKey = redactEnvValue(keyHint ?? "VALUE", value).value;
+    return redactTextLine(byKey);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactAuditValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactAuditValue(v, k);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function assertSafeAuditFile(realWsDir: string, auditPath: string): Promise<void> {
+  try {
+    const st = await lstat(auditPath);
+    if (st.isSymbolicLink()) {
+      throw new XdgPathSecurityError(
+        auditPath,
+        `Refusing to access workspace audit log "${auditPath}": path is a symbolic link`,
+      );
+    }
+    if (!st.isFile()) {
+      throw new XdgPathSecurityError(
+        auditPath,
+        `Refusing to access workspace audit log "${auditPath}": path is not a regular file`,
+      );
+    }
+    const realFile = await realpath(auditPath);
+    if (
+      path.dirname(realFile) !== realWsDir ||
+      path.basename(realFile) !== WORKSPACE_AUDIT_LOG_FILENAME
+    ) {
+      throw new XdgPathSecurityError(
+        auditPath,
+        `Refusing to access workspace audit log "${auditPath}": resolved path escapes "${realWsDir}"`,
+      );
+    }
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return;
+    }
+    throw error;
+  }
+}
+
+/**
+ * Appends a single redacted JSONL audit record to
+ * `$WTLANE_STATE_DIR/workspaces/<workspaceId>/audit.jsonl` (strict `0o600` mode,
+ * non-symlink verified).
+ */
+export async function appendWorkspaceAuditEvent(
+  workspaceId: string,
+  input: AppendWorkspaceAuditInput,
+  options: StatePathOptions = {},
+): Promise<WorkspaceAuditEvent> {
+  const validWsId = assertValidWorkspaceId(workspaceId);
+  const realWsDir = await ensureWorkspaceArtifactDir(validWsId, options);
+  const auditPath = path.join(realWsDir, WORKSPACE_AUDIT_LOG_FILENAME);
+
+  await assertSafeAuditFile(realWsDir, auditPath);
+
+  const event: WorkspaceAuditEvent = {
+    ts: input.ts ?? new Date().toISOString(),
+    action: redactTextLine(input.action),
+    workspace_id: validWsId,
+    outcome: input.outcome,
+    actor: redactTextLine(input.actor ?? "mcp"),
+    ...(input.reason !== undefined ? { reason: redactTextLine(input.reason) } : {}),
+    ...(input.details !== undefined
+      ? { details: redactAuditValue(input.details) as Readonly<Record<string, unknown>> }
+      : {}),
+  };
+
+  const line = `${JSON.stringify(event)}\n`;
+  const handle = await open(auditPath, "a", 0o600);
+  try {
+    await handle.writeFile(line, "utf8");
+  } finally {
+    await handle.close();
+  }
+  await chmod(auditPath, 0o600).catch(() => {});
+
+  return event;
+}
+
+/**
+ * Reads all valid JSONL audit entries from
+ * `$WTLANE_STATE_DIR/workspaces/<workspaceId>/audit.jsonl`.
+ * Returns `[]` if the file or workspace artifact dir does not exist yet.
+ */
+export async function readWorkspaceAuditEvents(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<WorkspaceAuditEvent[]> {
+  const validWsId = assertValidWorkspaceId(workspaceId);
+  const stateDir = resolveStateDir(options);
+  const workspacesRoot = resolveWorkspacesArtifactsRoot(options);
+  const wsDir = resolveWorkspaceArtifactDir(validWsId, options);
+
+  for (const dirPath of [stateDir, workspacesRoot, wsDir]) {
+    try {
+      const st = await lstat(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new XdgPathSecurityError(
+          dirPath,
+          `Refusing to read workspace audit log: "${dirPath}" is a symbolic link or not a directory`,
+        );
+      }
+    } catch (error) {
+      if (isErrnoException(error) && error.code === "ENOENT") {
+        return [];
+      }
+      throw error;
+    }
+  }
+
+  const realWsDir = await realpath(wsDir);
+  const auditPath = path.join(realWsDir, WORKSPACE_AUDIT_LOG_FILENAME);
+  await assertSafeAuditFile(realWsDir, auditPath);
+
+  let raw: string;
+  try {
+    raw = await readFile(auditPath, "utf8");
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+
+  const events: WorkspaceAuditEvent[] = [];
+  for (const rawLine of raw.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (
+        isPlainObject(parsed) &&
+        typeof parsed.ts === "string" &&
+        typeof parsed.action === "string" &&
+        typeof parsed.workspace_id === "string" &&
+        typeof parsed.outcome === "string" &&
+        typeof parsed.actor === "string"
+      ) {
+        events.push(parsed as unknown as WorkspaceAuditEvent);
+      }
+    } catch {
+      // Skip malformed line without crashing audit reader.
+    }
+  }
+
+  return events;
+}

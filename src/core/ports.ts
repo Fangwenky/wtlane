@@ -140,12 +140,10 @@ export async function isDualStackPortAvailable(
     host: string,
   ) => Promise<SingleHostPortProbeResult> = probeSingleHostPort,
 ): Promise<boolean> {
-  const ipv4 = await probeHost(port, "127.0.0.1");
+  const [ipv4, ipv6] = await Promise.all([probeHost(port, "127.0.0.1"), probeHost(port, "::1")]);
   if (!ipv4.available) {
     return false;
   }
-
-  const ipv6 = await probeHost(port, "::1");
   if (ipv6.available) {
     return true;
   }
@@ -182,13 +180,11 @@ async function probeAllPorts(
   ports: readonly number[],
   probePort: (port: number) => Promise<boolean>,
 ): Promise<boolean> {
-  for (const port of ports) {
-    const free = await probePort(port);
-    if (!free) {
-      return false;
-    }
+  if (ports.length === 0) {
+    return true;
   }
-  return true;
+  const results = await Promise.all(ports.map((port) => probePort(port)));
+  return results.every(Boolean);
 }
 
 /**
@@ -211,12 +207,16 @@ export async function allocatePortSlot(
   const occupiedPorts = new Set<number>();
   const occupiedEmptySlots = new Set<number>();
 
-  for (const other of Object.values(registry.workspaces)) {
-    if (other.workspace_id === workspaceId || other.state === "stopped") {
+  const otherCandidates = Object.values(registry.workspaces).filter(
+    (other) => other.workspace_id !== workspaceId && other.state !== "stopped",
+  );
+  const activeFlags = await Promise.all(otherCandidates.map((other) => isWorktreeActive(other)));
+  for (let i = 0; i < otherCandidates.length; i += 1) {
+    if (!activeFlags[i]) {
       continue;
     }
-    const active = await isWorktreeActive(other);
-    if (!active) {
+    const other = otherCandidates[i];
+    if (!other) {
       continue;
     }
     const otherPorts = Object.values(other.ports);

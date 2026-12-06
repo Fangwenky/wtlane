@@ -5,8 +5,12 @@ import type { ProxyTlsMode } from "../config/constants.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
 import { ensureStateDir, resolveProxyPidPath, resolveProxySockPath } from "../utils/xdg.js";
 import { BuiltinProxyServer } from "./server.js";
-import { type LoadedTlsCredentials, resolveProxyTlsCredentials } from "./tls.js";
+import type { LoadedTlsCredentials } from "./tls.js";
 import { assertValidUnixSocketPath, type ProxyProtocol } from "./types.js";
+import type { ProxyUdsRpcHandler } from "./uds-rpc.js";
+
+const PROXY_UDS_RPC_VERSION = "1" as const;
+const PROXY_UDS_RPC_VERSION_HEADER = "x-wtlane-rpc-version" as const;
 
 export type ProxyDaemonRole = "proxy" | "chain-relay";
 
@@ -109,13 +113,19 @@ export async function readProxyPidMetadata(pidPath: string): Promise<ProxyPidMet
   }
 }
 
-function writeJsonResponse(res: ServerResponse, statusCode: number, payload: unknown): void {
+function writeJsonResponse(
+  res: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Readonly<Record<string, string>>,
+): void {
   const body = Buffer.from(`${JSON.stringify(payload)}\n`, "utf8");
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     Connection: "close",
+    ...(extraHeaders ?? {}),
   });
   res.end(body);
 }
@@ -171,6 +181,25 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   const tlsMode: ProxyTlsMode = options.tlsMode ?? (options.tls ? options.tls.mode : "off");
   const role: ProxyDaemonRole = options.role ?? "proxy";
 
+  let rpcHandler: ProxyUdsRpcHandler | null = null;
+  let rpcHandlerPromise: Promise<ProxyUdsRpcHandler> | null = null;
+  const getRpcHandler = (): Promise<ProxyUdsRpcHandler> => {
+    if (rpcHandler) {
+      return Promise.resolve(rpcHandler);
+    }
+    if (!rpcHandlerPromise) {
+      rpcHandlerPromise = import("./uds-rpc.js").then(({ ProxyUdsRpcHandler: RpcCtor }) => {
+        const instance = new RpcCtor({
+          stateDir,
+          getTelemetrySnapshot: () => dataServer.getTelemetrySnapshot(),
+        });
+        rpcHandler = instance;
+        return instance;
+      });
+    }
+    return rpcHandlerPromise;
+  };
+
   let shutdownPromise: Promise<void> | null = null;
   let ready = false;
   let controlServer: http.Server;
@@ -178,7 +207,9 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
   const handleControlRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     const rawUrl = req.url ?? "/";
-    const pathname = rawUrl.split("?")[0] ?? "/";
+    const qIdx = rawUrl.indexOf("?");
+    const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+    const searchParams = new URLSearchParams(qIdx === -1 ? "" : rawUrl.slice(qIdx + 1));
 
     if (method === "GET" && pathname === "/health") {
       if (!ready) {
@@ -197,6 +228,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
         uptimeMs: Date.now() - startedAtMs,
         activeRoutes: dataServer.getActiveRouteCount(),
         sockPath,
+        rpcVersion: PROXY_UDS_RPC_VERSION,
       });
       return;
     }
@@ -223,8 +255,43 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
       return;
     }
 
+    if (method === "GET" && pathname.startsWith("/rpc/")) {
+      const rpcHeaders = { [PROXY_UDS_RPC_VERSION_HEADER]: PROXY_UDS_RPC_VERSION };
+      try {
+        if (pathname === "/rpc/status") {
+          const handler = await getRpcHandler();
+          const payload = await handler.handleStatus(searchParams);
+          writeJsonResponse(res, 200, payload, rpcHeaders);
+          return;
+        }
+        if (pathname === "/rpc/ps") {
+          const handler = await getRpcHandler();
+          const payload = await handler.handlePs(searchParams);
+          writeJsonResponse(res, 200, payload, rpcHeaders);
+          return;
+        }
+        if (pathname === "/rpc/logs") {
+          const handler = await getRpcHandler();
+          const payload = await handler.handleLogs(searchParams);
+          writeJsonResponse(res, 200, payload, rpcHeaders);
+          return;
+        }
+        if (pathname === "/rpc/recent-errors") {
+          const handler = await getRpcHandler();
+          const payload = await handler.handleRecentErrors(searchParams);
+          writeJsonResponse(res, 200, payload, rpcHeaders);
+          return;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        writeJsonResponse(res, 400, { ok: false, error: message }, rpcHeaders);
+        return;
+      }
+    }
+
     if (method === "POST" && pathname === "/reload") {
       try {
+        rpcHandler?.invalidateAll();
         const activeRoutes = await dataServer.reloadFromRegistry();
         log(`Reloaded route table (${activeRoutes} active route(s))`);
         writeJsonResponse(res, 200, {
@@ -353,6 +420,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
       log(`Shutting down built-in proxy (${reason})...`);
       process.off("SIGTERM", onSigTerm);
       process.off("SIGINT", onSigInt);
+      rpcHandler?.close();
 
       await Promise.all([dataServer.closeGracefully(drainTimeoutMs), closeControlServer()]);
       await cleanupOwnedFiles();
@@ -462,13 +530,14 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
   }
 
   try {
-    const tlsCredentials =
-      tlsMode !== "off"
-        ? await resolveProxyTlsCredentials(
-            { tls: tlsMode, tls_cert: tlsCert, tls_key: tlsKey },
-            { stateDir, env: process.env },
-          )
-        : null;
+    let tlsCredentials: LoadedTlsCredentials | null = null;
+    if (tlsMode !== "off") {
+      const { resolveProxyTlsCredentials } = await import("./tls.js");
+      tlsCredentials = await resolveProxyTlsCredentials(
+        { tls: tlsMode, tls_cert: tlsCert, tls_key: tlsKey },
+        { stateDir, env: process.env },
+      );
+    }
 
     await startProxyDaemon({
       stateDir,

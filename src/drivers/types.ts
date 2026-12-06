@@ -32,6 +32,7 @@ export interface DockerComposeResourceMeta extends ResourceMetadata {
   readonly override_file?: string;
   readonly compose_files?: string[];
   readonly down_volumes?: boolean;
+  readonly override_sha256?: string;
 }
 
 export type StateTemplateValue = string | Readonly<Record<string, string>>;
@@ -70,6 +71,8 @@ export interface DriverContext {
   readonly reservedMeta?: ResourceMetadata;
   /** Allows terminating active connections on a PG template DB on error 55006. */
   readonly forceTerminate?: boolean;
+  /** True when caller explicitly requested `--reset-state` (bypasses hot short-circuits). */
+  readonly resetState?: boolean;
   /** Explicitly removes project-scoped Docker Compose named volumes on teardown (`down --volumes` / `gc`). */
   readonly downVolumes?: boolean;
   /** When true, skips executing repository-declared `migrate_cmd` / `seed_cmd` (e.g. untrusted repo hooks). */

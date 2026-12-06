@@ -300,15 +300,30 @@ export async function detectWorktree(targetPath?: string): Promise<WorktreeInfo>
     throw error;
   }
 
-  const [rawTopLevel, rawCommonDir] = await Promise.all([
-    execGit(["rev-parse", "--show-toplevel"], cwd),
-    execGit(["rev-parse", "--git-common-dir"], cwd),
+  const [revParseCombined, porcelain] = await Promise.all([
+    execGit(["rev-parse", "--show-toplevel", "--git-common-dir"], cwd),
+    execGit(["worktree", "list", "--porcelain"], cwd),
   ]);
 
-  const worktreePath = await realpath(path.resolve(cwd, rawTopLevel));
-  const gitCommonDir = await realpath(path.resolve(cwd, rawCommonDir));
+  const revLines = revParseCombined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const rawTopLevel = revLines[0] ?? cwd;
+  const rawCommonDir = revLines[1] ?? ".git";
 
-  const worktrees = await listGitWorktrees(worktreePath);
+  const rawEntries = parseWorktreeListPorcelain(porcelain);
+  const [worktreePath, gitCommonDir, worktrees] = await Promise.all([
+    realpath(path.resolve(cwd, rawTopLevel)),
+    realpath(path.resolve(cwd, rawCommonDir)),
+    Promise.all(
+      rawEntries.map(async (entry) => ({
+        ...entry,
+        path: await canonicalizePath(entry.path),
+      })),
+    ),
+  ]);
+
   const primaryEntry = worktrees.find((entry) => !entry.bare) ?? worktrees[0];
   const primaryWorktreePath = primaryEntry ? primaryEntry.path : worktreePath;
   const isPrimary = worktreePath === primaryWorktreePath && !(primaryEntry?.bare ?? false);
@@ -316,7 +331,9 @@ export async function detectWorktree(targetPath?: string): Promise<WorktreeInfo>
   const currentEntry = worktrees.find((entry) => entry.path === worktreePath);
   let branch = currentEntry?.branch ?? null;
   const head = currentEntry?.head ?? null;
-  let shortHead: string | null = null;
+  // Derive 7-char short SHA directly from `git worktree list --porcelain`'s HEAD line
+  // without spawning a redundant `git rev-parse --short HEAD` subprocess.
+  let shortHead: string | null = head ? head.slice(0, 7) : null;
 
   if (!branch && !currentEntry?.detached) {
     // Handle freshly initialized repositories with an unborn HEAD branch.
@@ -330,14 +347,14 @@ export async function detectWorktree(targetPath?: string): Promise<WorktreeInfo>
     }
   }
 
-  if (head || currentEntry?.detached || !branch) {
+  if (!shortHead && (currentEntry?.detached || !branch)) {
     try {
       const revShort = await execGit(["rev-parse", "--short", "HEAD"], worktreePath);
       if (revShort.length > 0) {
         shortHead = revShort;
       }
     } catch {
-      shortHead = head ? head.slice(0, 7) : null;
+      shortHead = null;
     }
   }
 

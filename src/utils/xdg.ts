@@ -30,6 +30,10 @@ export const UI_LOG_FILENAME = "ui.log" as const;
 export const WORKSPACE_PROCS_DIRNAME = "procs" as const;
 export const WORKSPACE_LOGS_DIRNAME = "logs" as const;
 export const CERTS_DIRNAME = "certs" as const;
+export const BIN_DIRNAME = "bin" as const;
+export const HOOK_FAST_SH_FILENAME = "wtlane-hook-fast.sh" as const;
+export const WORKSPACE_OPS_LOCK_FILENAME = "ops.lock" as const;
+export const WORKSPACE_AUDIT_LOG_FILENAME = "audit.jsonl" as const;
 
 export const REPO_KEY_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 export const WORKSPACE_ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -400,6 +404,44 @@ export function resolveProxyCertsDir(options: StatePathOptions = {}): string {
   return path.join(resolveStateDir(options), CERTS_DIRNAME);
 }
 
+export function resolveBinDir(options: StatePathOptions = {}): string {
+  return path.join(resolveStateDir(options), BIN_DIRNAME);
+}
+
+export function resolveHookFastShPath(options: StatePathOptions = {}): string {
+  return path.join(resolveBinDir(options), HOOK_FAST_SH_FILENAME);
+}
+
+export function resolveWorkspaceOpsLockPath(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_OPS_LOCK_FILENAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace ops lock path for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
+export function resolveWorkspaceAuditLogPath(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): string {
+  const wsDir = resolveWorkspaceArtifactDir(workspaceId, options);
+  const target = path.resolve(wsDir, WORKSPACE_AUDIT_LOG_FILENAME);
+  if (path.dirname(target) !== wsDir) {
+    throw new XdgPathSecurityError(
+      workspaceId,
+      `Workspace audit log path for "${workspaceId}" escapes "${wsDir}"`,
+    );
+  }
+  return target;
+}
+
 async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<string> {
   const resolved = path.resolve(dirPath);
   let entry: Awaited<ReturnType<typeof lstat>> | null = null;
@@ -554,6 +596,15 @@ export async function ensureBackupDir(options: StatePathOptions = {}): Promise<s
 export async function ensureProxyCertsDir(options: StatePathOptions = {}): Promise<string> {
   const realStateDir = await ensureStateDir(resolveStateDir(options));
   return ensureSecureNonSymlinkSubdir(realStateDir, CERTS_DIRNAME, 0o700);
+}
+
+/**
+ * Safely creates/verifies `<stateDir>/bin` (`0o700`), rejecting symlinks
+ * via `lstat` and verifying `realpath` ownership strictly under `<stateDir>`.
+ */
+export async function ensureBinDir(options: StatePathOptions = {}): Promise<string> {
+  const realStateDir = await ensureStateDir(resolveStateDir(options));
+  return ensureSecureNonSymlinkSubdir(realStateDir, BIN_DIRNAME, 0o700);
 }
 
 /**

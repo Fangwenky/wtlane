@@ -107,6 +107,11 @@ export interface RunBootstrapOptions {
   readonly hookEnv?: NodeJS.ProcessEnv;
   /** Skip updating `registry.json` directly (e.g. when `runUp` commits `bootstrapped_at` in Phase 2). */
   readonly skipRegistryWrite?: boolean;
+  /**
+   * Phase A only (used by `runUp` 3-way concurrent DAG): performs non-`.env`
+   * file copies and CoW `node_modules` cloning without running `post_create`.
+   */
+  readonly phaseAOnly?: boolean;
   /** Testability overrides. */
   readonly platform?: NodeJS.Platform;
   readonly commandRunner?: BootstrapCommandRunner;
@@ -979,9 +984,9 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
     warnings,
   });
 
-  // Step 4: Trusted `post_create` hook
+  // Step 4: Trusted `post_create` hook (skipped when running Phase A of `runUp` DAG).
   let postCreate: BootstrapHookExecution | undefined;
-  if (bootstrapCfg.post_create) {
+  if (!options.phaseAOnly && bootstrapCfg.post_create) {
     const hookRes = await executeTrustedBootstrapHook({
       step: "post_create",
       command: bootstrapCfg.post_create,

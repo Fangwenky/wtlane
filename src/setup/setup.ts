@@ -17,6 +17,7 @@ import {
   resolveCanonicalSkillFile,
 } from "./agents.js";
 import { createConfigBackup } from "./backup.js";
+import { installHookFastPathSh, removeHookFastPathSh } from "./hook-fastpath-sh.js";
 import {
   CODEX_HOOKS_TRUST_HINT,
   inspectAntigravityHooksInstalled,
@@ -906,6 +907,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
 
   let claudeHooksActiveInRun = false;
   let cursorHooksActiveInRun = false;
+  let hookFastWrapperPath: string | undefined;
 
   // 2. Per-agent Skill, MCP, and optional Hooks
   for (const det of detectedList) {
@@ -1101,6 +1103,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
 
     // 2c. Tiered guard Hooks (enabled by default unless --no-hooks, --skills-only, or --mcp-only)
     if (installHooks && spec.hooksPath) {
+      if (!hookFastWrapperPath) {
+        const wrapperRes = await installHookFastPathSh(stateOpts, { dryRun });
+        hookFastWrapperPath = wrapperRes.wrapperPath;
+      }
       const hookInstallers = {
         claude: installClaudeHooks,
         cursor: installCursorHooks,
@@ -1114,6 +1120,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupRunResu
           filePath: spec.hooksPath,
           dryRun,
           stateOpts,
+          wrapperPath: hookFastWrapperPath,
         });
         actions.push({
           agent: spec.id,
@@ -1661,6 +1668,10 @@ export async function runSetupUninstall(options: SetupOptions = {}): Promise<Set
   }
 
   if (!dryRun) {
+    const anyRemainingHooks = Object.values(nextAgents).some((entry) => Boolean(entry?.hooks));
+    if (uninstallHooks && !anyRemainingHooks) {
+      await removeHookFastPathSh(stateOpts).catch(() => {});
+    }
     const remainingKeys = Object.keys(nextAgents);
     if (remainingKeys.length === 0 && !nextCanonicalSkill) {
       await unlink(manifestPath).catch(() => {});

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { access, copyFile, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -35,6 +36,42 @@ import type {
 const execFileAsync = promisify(execFile);
 
 export type SqliteBackupFn = (sourcePath: string, tempDestPath: string) => Promise<void>;
+
+/**
+ * Copies a SQLite file using OS Copy-on-Write (`COPYFILE_FICLONE`) when
+ * supported by the filesystem (APFS/Btrfs/XFS), transparently falling back to
+ * fast kernel file copy on ext4/etc.
+ */
+export async function cloneSqliteFileFiclone(
+  sourcePath: string,
+  tempDestPath: string,
+): Promise<void> {
+  assertSafeSqlitePathChars(sourcePath, "source path");
+  assertSafeSqlitePathChars(tempDestPath, "backup destination path");
+  await copyFile(sourcePath, tempDestPath, fsConstants.COPYFILE_FICLONE);
+}
+
+/**
+ * Attempts a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` via `node:sqlite`
+ * so idle WAL frames are flushed into the main DB file before attempting a
+ * zero-copy `COPYFILE_FICLONE` clone. Silently returns `false` on busy/readonly
+ * databases so caller falls back safely to online `VACUUM INTO`.
+ */
+async function tryPassiveWalCheckpoint(sourcePath: string): Promise<boolean> {
+  try {
+    const sqliteModule = await import("node:sqlite");
+    const db = new sqliteModule.DatabaseSync(sourcePath);
+    try {
+      db.exec("PRAGMA busy_timeout = 250;");
+      db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+      return true;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
 
 export interface SqliteDriverOptions {
   /** Override Tier 1 (`node:sqlite` VACUUM INTO) for testing fallback behavior. */
@@ -695,6 +732,25 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
   ): Promise<void> {
     const errors: string[] = [];
 
+    // Tier 0: Fast CoW `COPYFILE_FICLONE` when using the default online backup and no active
+    // uncheckpointed WAL exists (attempt passive checkpoint first if a WAL is present).
+    if (this.nodeSqliteBackup === backupWithNodeSqlite) {
+      try {
+        let walNonEmpty = await hasNonEmptyWalFile(sourcePath);
+        if (walNonEmpty) {
+          await tryPassiveWalCheckpoint(sourcePath);
+          walNonEmpty = await hasNonEmptyWalFile(sourcePath);
+        }
+        if (!walNonEmpty) {
+          await cloneSqliteFileFiclone(sourcePath, tempDestPath);
+          return;
+        }
+      } catch {
+        await rm(tempDestPath, { force: true }).catch(() => {});
+        // Fall through to Tier 1 online WAL-safe backup.
+      }
+    }
+
     // Tier 1: Node 22 built-in `node:sqlite` (`VACUUM INTO`)
     if (this.nodeSqliteBackup !== null) {
       try {
@@ -730,7 +786,7 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
       );
     }
 
-    await copyFile(sourcePath, tempDestPath);
+    await cloneSqliteFileFiclone(sourcePath, tempDestPath);
     warnings.push(
       `SQLite state "${stateName}" fell back to static file copy (no non-empty WAL file detected; online backup backends unavailable).`,
     );

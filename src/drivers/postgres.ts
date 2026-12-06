@@ -9,6 +9,7 @@ import {
   WTLANE_DB_PREFIX,
 } from "../config/constants.js";
 import type { PostgresStateConfig } from "../config/schema.js";
+import { buildHiddenTemplateDbName, ensureHiddenTemplateDb } from "../core/pg-template-cache.js";
 import { safeDecodeURIComponent } from "../core/primary-fuse.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { DriverError, formatSanitizedError } from "./errors.js";
@@ -1020,7 +1021,35 @@ export class PostgresDriver implements StateDriver<PostgresStateConfig, Postgres
         return false;
       }
 
-      const createSql = `CREATE DATABASE ${quotePgIdentifier(targetDb, "database")} WITH TEMPLATE ${quotePgIdentifier(templateDb, "template database")}`;
+      // Optional zero-connection hidden template cache (`wtlane_tpl_*`, ALLOW_CONNECTIONS=false)
+      // avoids hitting `55006 object_in_use` on the user's active primary database.
+      let effectiveTemplateDb = templateDb;
+      if (
+        config.hidden_template === true &&
+        !PROTECTED_PG_DATABASES.has(templateDb.toLowerCase())
+      ) {
+        const hiddenName = buildHiddenTemplateDbName({
+          repoCommonDir: ctx.repoCommonDir,
+          templateDb,
+          host: conn.host,
+          port: conn.port,
+        });
+        try {
+          const ensured = await ensureHiddenTemplateDb(client, {
+            sourceTemplateDb: templateDb,
+            hiddenTemplateDb: hiddenName,
+            stateName: name,
+          });
+          effectiveTemplateDb = ensured.hiddenTemplateDb;
+        } catch (hiddenError) {
+          // If initial cache seed hits 55006, fall through to normal `on_template_busy` handling.
+          if (getPgErrorCode(hiddenError) !== PG_ERROR_OBJECT_IN_USE) {
+            throw hiddenError;
+          }
+        }
+      }
+
+      const createSql = `CREATE DATABASE ${quotePgIdentifier(targetDb, "database")} WITH TEMPLATE ${quotePgIdentifier(effectiveTemplateDb, "template database")}`;
 
       try {
         await client.query(createSql);

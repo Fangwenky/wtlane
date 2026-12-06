@@ -12,22 +12,62 @@ import type { RenderedRoute } from "../config/env-renderer.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
+import { appendWorkspaceAuditEvent } from "../core/audit.js";
 import { runDoctor } from "../core/doctor.js";
-import { runEnv, runStatus, runUp } from "../core/orchestrator.js";
+import {
+  collectAndCorrelateLaneErrors,
+  DEFAULT_ERROR_LOOKBACK_SEC,
+  DEFAULT_RECENT_ERRORS_LIMIT,
+  type ErrorLogSource,
+  extractTimestampMsFromLogLine,
+  filterErrorLogLines,
+  MAX_RECENT_ERRORS_LIMIT,
+} from "../core/error-correlator.js";
+import { readTailLines } from "../core/log-rotator.js";
+import { withWorkspaceOpsLock } from "../core/ops-lock.js";
+import { prepareExecContext, runEnv, runStatus, runUp } from "../core/orchestrator.js";
+import {
+  DEFAULT_STOP_TIMEOUT_MS,
+  measurePgidRssBytes,
+  stopProcessGroup,
+} from "../core/pid-guard.js";
 import { PrimaryFuseError } from "../core/primary-fuse.js";
-import type { RegistryOptions } from "../core/registry.js";
+import {
+  deleteProcessLedgerEntry,
+  listWorkspaceProcessEntries,
+  type ProcessLedgerEntry,
+  readProcessLedgerEntry,
+} from "../core/process-ledger.js";
+import {
+  listManagedProcessesWithStatus,
+  listWorkspaceLogCandidates,
+  startManagedDaemonProcess,
+} from "../core/process-manager.js";
+import { type RegistryOptions, readRegistry } from "../core/registry.js";
 import type { ResourceMetadata } from "../core/registry-schema.js";
 import { detectWorktree } from "../core/worktree.js";
-import { createDefaultProxyManager, type ProxyContext, type ProxyManager } from "../proxy/index.js";
 import {
+  createDefaultProxyManager,
+  getBuiltinProxyTelemetry,
+  type ProxyContext,
+  type ProxyManager,
+  queryProxyRpcLogs,
+  queryProxyRpcPs,
+  queryProxyRpcRecentErrors,
+} from "../proxy/index.js";
+import { probePorts } from "../ui/probe.js";
+import {
+  hasInlineSecretInCommandArgs,
   REDACTED_PLACEHOLDER,
   redactEnvMap,
   redactEnvValue,
+  redactText,
+  redactTextLine,
   redactUriCredentials,
   SENSITIVE_KEY_PATTERN,
   sanitizeDiagnosticText,
 } from "../utils/redact.js";
-import { resolveGlobalConfigPath } from "../utils/xdg.js";
+import { PROC_ID_PATTERN, resolveGlobalConfigPath, resolveStateDir } from "../utils/xdg.js";
 
 export {
   REDACTED_PLACEHOLDER,
@@ -52,16 +92,28 @@ export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
 export interface McpToolAnnotations {
   readonly readOnlyHint: boolean;
   readonly destructiveHint: false;
-  readonly idempotentHint: true;
+  readonly idempotentHint: boolean;
 }
 
 export type McpReadOnlyToolName =
   | "wtlane_status"
   | "wtlane_env"
   | "wtlane_routes"
-  | "wtlane_doctor";
+  | "wtlane_doctor"
+  | "wtlane_ps"
+  | "wtlane_logs"
+  | "wtlane_traffic"
+  | "wtlane_recent_errors";
 
-export type McpToolName = McpReadOnlyToolName | "wtlane_ensure";
+export type McpOpsToolName = "wtlane_ensure" | "wtlane_restart";
+
+export type McpToolName = McpReadOnlyToolName | McpOpsToolName;
+
+/**
+ * Reserved extension point for M3 (`wtlane snap` / `wtlane_snapshot` / `wtlane_restore`).
+ * Not registered in M1; will plug into the `--allow-ops` toolset in M3.
+ */
+export const MCP_M3_RESERVED_OPS_TOOLS = ["wtlane_snapshot", "wtlane_restore"] as const;
 
 export interface McpToolDefinition {
   readonly name: McpToolName;
@@ -84,6 +136,12 @@ const ENSURE_ANNOTATIONS: McpToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
   idempotentHint: true,
+};
+
+const RESTART_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
 };
 
 const CWD_PROPERTY_SCHEMA = {
@@ -155,6 +213,122 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
     },
     annotations: READ_ONLY_ANNOTATIONS,
   },
+  {
+    name: "wtlane_ps",
+    description:
+      "Read-only listing of managed dev processes (pid, pgid, mode, uptime, RSS memory, redacted command display), listening ports, and external unmanaged ports for the current lane or all lanes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+        all: {
+          type: "boolean",
+          description:
+            "When true, list managed processes across all repositories on this machine; otherwise scope to the target repository.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "wtlane_logs",
+    description:
+      "Read-only tail of redacted rotating stdout/stderr logs for a managed process in the target worktree, with optional error-block filtering, case-insensitive substring grep, and lookback window.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+        proc_id: {
+          type: "string",
+          description:
+            "Optional managed process ID to read logs for. Defaults to the latest active process.",
+        },
+        service: {
+          type: "string",
+          description:
+            "Optional service/command substring hint to select a process log when proc_id is omitted.",
+        },
+        tail: {
+          type: "integer",
+          minimum: 1,
+          maximum: 500,
+          description:
+            "Number of log lines to return from the end of the log (default 80, max 500).",
+        },
+        errors_only: {
+          type: "boolean",
+          description: "When true, filter log output to error/exception/stack-trace blocks.",
+        },
+        grep: {
+          type: "string",
+          description: "Optional case-insensitive substring filter applied to log lines.",
+        },
+        since_sec: {
+          type: "integer",
+          minimum: 1,
+          maximum: 86400,
+          description: "Optional lookback window in seconds for timestamped log lines.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "wtlane_traffic",
+    description:
+      "Read-only recent HTTP/WebSocket traffic telemetry from the built-in local reverse proxy ring buffer for the target lane (status codes, latency, redacted pathnames only; never exposes query strings, headers, or cookies).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+        status_gte: {
+          type: "integer",
+          minimum: 100,
+          maximum: 599,
+          description: "Optional minimum HTTP status code filter (e.g. 400 or 500).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum number of recent traffic records to return (default 30, max 200).",
+        },
+        service: {
+          type: "string",
+          description: "Optional service name filter.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "wtlane_recent_errors",
+    description:
+      "Read-only ±2000ms error correlator combining recent proxy HTTP 5xx responses with managed process stderr stack traces and crash excerpts for the target lane, fully redacted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        cwd: CWD_PROPERTY_SCHEMA,
+        window_sec: {
+          type: "integer",
+          minimum: 1,
+          maximum: 86400,
+          description: "Lookback window in seconds (default 300).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 30,
+          description: "Maximum number of correlated errors to return (default 10, max 30).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
 ] as const;
 
 export const MCP_ENSURE_TOOL_DEFINITION: McpToolDefinition = {
@@ -176,13 +350,50 @@ export const MCP_ENSURE_TOOL_DEFINITION: McpToolDefinition = {
   annotations: ENSURE_ANNOTATIONS,
 } as const;
 
-export function getMcpToolDefinitions(allowUp = false): readonly McpToolDefinition[] {
-  return allowUp ? [...MCP_TOOL_DEFINITIONS, MCP_ENSURE_TOOL_DEFINITION] : MCP_TOOL_DEFINITIONS;
+export const MCP_RESTART_TOOL_DEFINITION: McpToolDefinition = {
+  name: "wtlane_restart",
+  description:
+    "Safely stop and restart an existing managed process in a linked git worktree strictly using its persisted restart_spec (requires --allow-ops; forbids primary worktrees, arbitrary commands/args, and processes launched with inline secrets).",
+  inputSchema: {
+    type: "object",
+    properties: {
+      cwd: CWD_PROPERTY_SCHEMA,
+      proc_id: {
+        type: "string",
+        description:
+          "Optional managed process ID to restart. Required if more than one managed process is registered in the lane.",
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: RESTART_ANNOTATIONS,
+} as const;
+
+export interface McpToolSetOptions {
+  readonly allowUp?: boolean;
+  readonly allowOps?: boolean;
+}
+
+export function getMcpToolDefinitions(
+  options: boolean | McpToolSetOptions = false,
+): readonly McpToolDefinition[] {
+  const allowOps = typeof options === "boolean" ? false : Boolean(options.allowOps);
+  const allowUp = typeof options === "boolean" ? options : Boolean(options.allowUp || allowOps);
+
+  const tools: McpToolDefinition[] = [...MCP_TOOL_DEFINITIONS];
+  if (allowUp) {
+    tools.push(MCP_ENSURE_TOOL_DEFINITION);
+  }
+  if (allowOps) {
+    tools.push(MCP_RESTART_TOOL_DEFINITION);
+  }
+  return tools;
 }
 
 export interface McpServerOptions {
   readonly cwd?: string;
   readonly allowUp?: boolean;
+  readonly allowOps?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly stateDir?: string;
   readonly input?: Readable;
@@ -271,6 +482,24 @@ type CwdValidationResult =
   | { readonly ok: false; readonly message: string };
 
 const ALLOWED_ENSURE_ARG_KEYS = new Set(["cwd", "no_proxy"]);
+const ALLOWED_PS_ARG_KEYS = new Set(["cwd", "all"]);
+const ALLOWED_LOGS_ARG_KEYS = new Set([
+  "cwd",
+  "proc_id",
+  "service",
+  "tail",
+  "errors_only",
+  "grep",
+  "since_sec",
+]);
+const ALLOWED_TRAFFIC_ARG_KEYS = new Set(["cwd", "status_gte", "limit", "service"]);
+const ALLOWED_RECENT_ERRORS_ARG_KEYS = new Set(["cwd", "window_sec", "limit"]);
+const ALLOWED_RESTART_ARG_KEYS = new Set(["cwd", "proc_id"]);
+
+const DEFAULT_LOGS_TAIL = 80;
+const MAX_LOGS_TAIL = 500;
+const DEFAULT_TRAFFIC_LIMIT = 30;
+const MAX_TRAFFIC_LIMIT = 200;
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -486,6 +715,7 @@ async function resolveProxyConfigReadOnly(
 export class WtlaneMcpServer {
   private readonly cwd: string;
   private readonly allowUp: boolean;
+  private readonly allowOps: boolean;
   private readonly env: NodeJS.ProcessEnv;
   private readonly stateDir?: string;
   private readonly registryOptions: RegistryOptions;
@@ -493,7 +723,8 @@ export class WtlaneMcpServer {
 
   constructor(options: McpServerOptions = {}) {
     this.cwd = options.cwd ?? process.cwd();
-    this.allowUp = Boolean(options.allowUp);
+    this.allowOps = Boolean(options.allowOps);
+    this.allowUp = Boolean(options.allowUp || options.allowOps);
     this.env = options.env ?? process.env;
     this.stateDir = options.stateDir;
     this.registryOptions = {
@@ -501,6 +732,10 @@ export class WtlaneMcpServer {
       ...(options.stateDir ? { stateDir: options.stateDir } : {}),
     };
     this.proxyManager = options.proxyManager ?? createDefaultProxyManager();
+  }
+
+  private resolveEffectiveStateDir(): string {
+    return resolveStateDir(this.registryOptions);
   }
 
   private createProxyContext(targetCwd: string): ProxyContext {
@@ -603,7 +838,7 @@ export class WtlaneMcpServer {
 
       case "tools/list":
         return makeSuccessResponse(responseId, {
-          tools: getMcpToolDefinitions(this.allowUp),
+          tools: getMcpToolDefinitions({ allowUp: this.allowUp, allowOps: this.allowOps }),
         });
 
       case "tools/call":
@@ -651,11 +886,24 @@ export class WtlaneMcpServer {
         return this.executeRoutesTool(id, args);
       case "wtlane_doctor":
         return this.executeDoctorTool(id, args);
+      case "wtlane_ps":
+        return this.executePsTool(id, args);
+      case "wtlane_logs":
+        return this.executeLogsTool(id, args);
+      case "wtlane_traffic":
+        return this.executeTrafficTool(id, args);
+      case "wtlane_recent_errors":
+        return this.executeRecentErrorsTool(id, args);
       case "wtlane_ensure":
         if (!this.allowUp) {
           return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
         }
         return this.executeEnsureTool(id, args);
+      case "wtlane_restart":
+        if (!this.allowOps) {
+          return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
+        }
+        return this.executeRestartTool(id, args);
       default:
         return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
     }
@@ -975,6 +1223,1050 @@ export class WtlaneMcpServer {
             : {}),
           warnings: result.warnings.map(sanitizeDiagnosticText),
         }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executePsTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_PS_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_ps: unsupported argument(s): ${unknownKeys.join(", ")}`,
+      );
+    }
+
+    if (args.all !== undefined && typeof args.all !== "boolean") {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_ps: "all" must be a boolean',
+      );
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_ps");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const targetCwd = cwdCheck.cwd;
+      const all = Boolean(args.all);
+      const effectiveStateDir = this.resolveEffectiveStateDir();
+
+      // Fast path: query slim proxy daemon via secure UDS RPC (300ms timeout, transparent fallback).
+      const rpc = await queryProxyRpcPs(effectiveStateDir, { cwd: targetCwd, all });
+      if (rpc?.ok) {
+        return makeSuccessResponse(
+          id,
+          makeToolResult({
+            ok: true,
+            source: "uds_rpc",
+            scope: all ? "all" : "repo",
+            processes: rpc.processes.map((proc) => ({
+              proc_id: proc.proc_id,
+              workspace_id: proc.workspace_id,
+              slug: proc.slug,
+              pid: proc.pid,
+              pgid: proc.pgid,
+              mode: proc.mode,
+              alive: proc.alive,
+              started_at: proc.started_at,
+              uptime_sec: proc.uptime_sec,
+              rss_bytes: proc.rss_bytes,
+              command_display: redactTextLine(proc.command_display),
+            })),
+            unmanaged_ports: rpc.unmanaged_ports,
+          }),
+        );
+      }
+
+      // Local fallback when proxy daemon is not running or UDS RPC timed out.
+      const statusResult = await runStatus({
+        all,
+        worktreePath: targetCwd,
+        registry: this.registryOptions,
+        env: this.env,
+        proxyManager: this.proxyManager,
+      });
+
+      const allPorts: number[] = [];
+      for (const ws of statusResult.workspaces) {
+        for (const port of Object.values(ws.ports)) {
+          allPorts.push(port);
+        }
+      }
+      const probeResults = allPorts.length > 0 ? await probePorts(allPorts) : [];
+      const listeningSet = new Set(probeResults.filter((r) => r.listening).map((r) => r.port));
+
+      const processes: Array<{
+        readonly proc_id: string;
+        readonly workspace_id: string;
+        readonly slug: string;
+        readonly pid: number;
+        readonly pgid: number;
+        readonly mode: string;
+        readonly alive: boolean;
+        readonly started_at: string;
+        readonly uptime_sec: number | null;
+        readonly rss_bytes: number | null;
+        readonly command_display: string;
+        readonly restartable: boolean;
+        readonly listening_ports: readonly { readonly service: string; readonly port: number }[];
+      }> = [];
+      const unmanagedPorts: Array<{
+        readonly workspace_id: string;
+        readonly slug: string;
+        readonly service: string;
+        readonly port: number;
+        readonly label: "External (unmanaged)";
+      }> = [];
+
+      const inspectedWorkspaceIds = new Set<string>();
+
+      await Promise.all(
+        statusResult.workspaces.map(async (ws) => {
+          inspectedWorkspaceIds.add(ws.workspace_id);
+          const tracked = await listManagedProcessesWithStatus(
+            ws.workspace_id,
+            this.registryOptions,
+          );
+          const wsListeningPorts = Object.entries(ws.ports)
+            .filter(([, port]) => listeningSet.has(port))
+            .map(([service, port]) => ({ service, port }));
+          let hasLiveManaged = false;
+
+          await Promise.all(
+            tracked.map(async (item) => {
+              if (item.alive) {
+                hasLiveManaged = true;
+              }
+              const rssBytes = item.alive ? await measurePgidRssBytes(item.entry.pgid) : null;
+              const startedMs = Date.parse(item.entry.started_at);
+              const uptimeSec =
+                item.alive && Number.isFinite(startedMs)
+                  ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+                  : null;
+              processes.push({
+                proc_id: item.entry.proc_id,
+                workspace_id: ws.workspace_id,
+                slug: ws.slug,
+                pid: item.entry.pid,
+                pgid: item.entry.pgid,
+                mode: item.entry.mode,
+                alive: item.alive,
+                started_at: item.entry.started_at,
+                uptime_sec: uptimeSec,
+                rss_bytes: rssBytes,
+                command_display: redactTextLine(item.entry.command_display),
+                restartable: Boolean(
+                  item.entry.restartable !== false && item.entry.restart_spec !== undefined,
+                ),
+                listening_ports: item.alive ? wsListeningPorts : [],
+              });
+            }),
+          );
+
+          if (!hasLiveManaged) {
+            for (const { service, port } of wsListeningPorts) {
+              unmanagedPorts.push({
+                workspace_id: ws.workspace_id,
+                slug: ws.slug,
+                service,
+                port,
+                label: "External (unmanaged)",
+              });
+            }
+          }
+        }),
+      );
+
+      // Include managed processes for the detected current worktree even if unregistered.
+      const currentWt = statusResult.currentWorktree;
+      if (currentWt && !inspectedWorkspaceIds.has(currentWt.workspaceId)) {
+        const tracked = await listManagedProcessesWithStatus(
+          currentWt.workspaceId,
+          this.registryOptions,
+        );
+        await Promise.all(
+          tracked.map(async (item) => {
+            const rssBytes = item.alive ? await measurePgidRssBytes(item.entry.pgid) : null;
+            const startedMs = Date.parse(item.entry.started_at);
+            const uptimeSec =
+              item.alive && Number.isFinite(startedMs)
+                ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+                : null;
+            processes.push({
+              proc_id: item.entry.proc_id,
+              workspace_id: currentWt.workspaceId,
+              slug: currentWt.baseSlug,
+              pid: item.entry.pid,
+              pgid: item.entry.pgid,
+              mode: item.entry.mode,
+              alive: item.alive,
+              started_at: item.entry.started_at,
+              uptime_sec: uptimeSec,
+              rss_bytes: rssBytes,
+              command_display: redactTextLine(item.entry.command_display),
+              restartable: Boolean(
+                item.entry.restartable !== false && item.entry.restart_spec !== undefined,
+              ),
+              listening_ports: [],
+            });
+          }),
+        );
+      }
+
+      processes.sort(
+        (a, b) =>
+          a.slug.localeCompare(b.slug) ||
+          b.started_at.localeCompare(a.started_at) ||
+          a.proc_id.localeCompare(b.proc_id),
+      );
+
+      return makeSuccessResponse(
+        id,
+        makeToolResult({
+          ok: true,
+          source: "local_fallback",
+          scope: statusResult.scope,
+          processes,
+          unmanaged_ports: unmanagedPorts,
+        }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeLogsTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_LOGS_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_logs: unsupported argument(s): ${unknownKeys.join(", ")}`,
+      );
+    }
+
+    if (args.proc_id !== undefined) {
+      if (typeof args.proc_id !== "string" || !PROC_ID_PATTERN.test(args.proc_id)) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_logs: "proc_id" must be a valid process ID',
+        );
+      }
+    }
+    if (args.service !== undefined) {
+      if (typeof args.service !== "string" || args.service.trim().length === 0) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_logs: "service" must be a non-empty string',
+        );
+      }
+    }
+    let tail = DEFAULT_LOGS_TAIL;
+    if (args.tail !== undefined) {
+      if (
+        typeof args.tail !== "number" ||
+        !Number.isInteger(args.tail) ||
+        args.tail < 1 ||
+        args.tail > MAX_LOGS_TAIL
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Invalid params for wtlane_logs: "tail" must be an integer between 1 and ${MAX_LOGS_TAIL}`,
+        );
+      }
+      tail = args.tail;
+    }
+    if (args.errors_only !== undefined && typeof args.errors_only !== "boolean") {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_logs: "errors_only" must be a boolean',
+      );
+    }
+    if (args.grep !== undefined && typeof args.grep !== "string") {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_logs: "grep" must be a string',
+      );
+    }
+    let sinceSec: number | undefined;
+    if (args.since_sec !== undefined) {
+      if (
+        typeof args.since_sec !== "number" ||
+        !Number.isFinite(args.since_sec) ||
+        args.since_sec < 1 ||
+        args.since_sec > 86_400
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_logs: "since_sec" must be a number between 1 and 86400',
+        );
+      }
+      sinceSec = args.since_sec;
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_logs");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const worktree = await detectWorktree(cwdCheck.cwd);
+      const workspaceId = worktree.workspaceId;
+      const procIdArg = typeof args.proc_id === "string" ? args.proc_id : undefined;
+      const serviceArg = typeof args.service === "string" ? args.service.trim() : undefined;
+      const errorsOnly = Boolean(args.errors_only);
+      const grep = typeof args.grep === "string" && args.grep.length > 0 ? args.grep : undefined;
+      const effectiveStateDir = this.resolveEffectiveStateDir();
+
+      // Use UDS RPC fast-path when no local-only filters (`since_sec` / `service`) are requested.
+      if (sinceSec === undefined && serviceArg === undefined) {
+        const rpc = await queryProxyRpcLogs(effectiveStateDir, {
+          workspaceId,
+          procId: procIdArg,
+          tail,
+          errorsOnly,
+          grep,
+        });
+        if (rpc?.ok) {
+          const safeLines =
+            rpc.lines.length > 0 ? redactText(rpc.lines.join("\n")).split("\n") : [];
+          return makeSuccessResponse(
+            id,
+            makeToolResult({
+              ok: true,
+              source: "uds_rpc",
+              workspace_id: workspaceId,
+              proc_id: rpc.proc_id,
+              exists: rpc.exists,
+              total_bytes: rpc.total_bytes,
+              total_lines_returned: safeLines.length,
+              lines: safeLines,
+            }),
+          );
+        }
+      }
+
+      // Local fallback reading strictly canonical paths inside verified `logs/`.
+      const candidates = await listWorkspaceLogCandidates(workspaceId, this.registryOptions);
+      const selected = procIdArg
+        ? candidates.find((c) => c.procId === procIdArg)
+        : serviceArg
+          ? (candidates.find((c) =>
+              (c.commandDisplay ?? "").toLowerCase().includes(serviceArg.toLowerCase()),
+            ) ?? candidates[0])
+          : candidates[0];
+
+      if (!selected && procIdArg) {
+        return makeSuccessResponse(
+          id,
+          makeToolResult({
+            ok: true,
+            source: "local_fallback",
+            workspace_id: workspaceId,
+            proc_id: procIdArg,
+            exists: false,
+            total_bytes: 0,
+            total_lines_returned: 0,
+            lines: [],
+          }),
+        );
+      }
+
+      if (!selected) {
+        return makeSuccessResponse(
+          id,
+          makeToolResult({
+            ok: true,
+            source: "local_fallback",
+            workspace_id: workspaceId,
+            proc_id: null,
+            exists: false,
+            total_bytes: 0,
+            total_lines_returned: 0,
+            lines: [],
+          }),
+        );
+      }
+
+      const readWindow =
+        errorsOnly || grep !== undefined || sinceSec !== undefined
+          ? Math.min(2_000, Math.max(tail * 4, 400))
+          : tail;
+      const tailRes = await readTailLines(selected.logPath, readWindow);
+
+      let lines =
+        tailRes.exists && tailRes.lines.length > 0
+          ? redactText(tailRes.lines.join("\n")).split("\n")
+          : [];
+
+      if (sinceSec !== undefined && lines.length > 0) {
+        const cutoffMs = Date.now() - sinceSec * 1_000;
+        const filteredByTime: string[] = [];
+        let lastSeenTsMs: number | null = null;
+        for (const line of lines) {
+          const tsMs = extractTimestampMsFromLogLine(line);
+          if (tsMs !== null) {
+            lastSeenTsMs = tsMs;
+            if (tsMs >= cutoffMs) {
+              filteredByTime.push(line);
+            }
+          } else if (lastSeenTsMs === null || lastSeenTsMs >= cutoffMs) {
+            filteredByTime.push(line);
+          }
+        }
+        lines = filteredByTime;
+      }
+
+      if (errorsOnly) {
+        lines = filterErrorLogLines(lines);
+      }
+      if (grep !== undefined) {
+        const needle = grep.toLowerCase();
+        lines = lines.filter((line) => line.toLowerCase().includes(needle));
+      }
+
+      const finalLines = lines.slice(-tail).map(redactTextLine);
+
+      return makeSuccessResponse(
+        id,
+        makeToolResult({
+          ok: true,
+          source: "local_fallback",
+          workspace_id: workspaceId,
+          proc_id: selected.procId,
+          ...(selected.commandDisplay
+            ? { command_display: redactTextLine(selected.commandDisplay) }
+            : {}),
+          alive: selected.alive,
+          exists: tailRes.exists,
+          total_bytes: tailRes.totalBytes,
+          total_lines_returned: finalLines.length,
+          lines: finalLines,
+        }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeTrafficTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_TRAFFIC_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_traffic: unsupported argument(s): ${unknownKeys.join(", ")}`,
+      );
+    }
+
+    let statusGte: number | undefined;
+    if (args.status_gte !== undefined) {
+      if (
+        typeof args.status_gte !== "number" ||
+        !Number.isInteger(args.status_gte) ||
+        args.status_gte < 100 ||
+        args.status_gte > 599
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_traffic: "status_gte" must be an integer between 100 and 599',
+        );
+      }
+      statusGte = args.status_gte;
+    }
+
+    let limit = DEFAULT_TRAFFIC_LIMIT;
+    if (args.limit !== undefined) {
+      if (
+        typeof args.limit !== "number" ||
+        !Number.isInteger(args.limit) ||
+        args.limit < 1 ||
+        args.limit > MAX_TRAFFIC_LIMIT
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Invalid params for wtlane_traffic: "limit" must be an integer between 1 and ${MAX_TRAFFIC_LIMIT}`,
+        );
+      }
+      limit = args.limit;
+    }
+
+    let serviceFilter: string | undefined;
+    if (args.service !== undefined) {
+      if (typeof args.service !== "string" || args.service.trim().length === 0) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_traffic: "service" must be a non-empty string',
+        );
+      }
+      serviceFilter = args.service.trim().toLowerCase();
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_traffic");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const worktree = await detectWorktree(cwdCheck.cwd);
+      const workspaceId = worktree.workspaceId;
+      const effectiveStateDir = this.resolveEffectiveStateDir();
+
+      let registeredSlug: string | undefined;
+      try {
+        const reg = await readRegistry(this.registryOptions);
+        registeredSlug = reg.workspaces[workspaceId]?.slug;
+      } catch {
+        // Ignore missing/unreadable registry for read-only traffic query.
+      }
+
+      const snapshot = await getBuiltinProxyTelemetry({
+        stateDir: effectiveStateDir,
+        env: this.env,
+      });
+
+      if (!snapshot) {
+        return makeSuccessResponse(
+          id,
+          makeToolResult({
+            ok: true,
+            workspace_id: workspaceId,
+            telemetry_available: false,
+            reason: "Built-in proxy daemon is not running or telemetry is unavailable.",
+            total_matched: 0,
+            traffic: [],
+          }),
+        );
+      }
+
+      const matched = snapshot.recent
+        .filter((rec) => {
+          const sameLane =
+            rec.workspace_id === workspaceId ||
+            (registeredSlug !== undefined && rec.slug === registeredSlug);
+          if (!sameLane) {
+            return false;
+          }
+          if (statusGte !== undefined && rec.status < statusGte) {
+            return false;
+          }
+          if (serviceFilter !== undefined && rec.service.toLowerCase() !== serviceFilter) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+
+      const limited = matched.slice(0, limit).map((rec) => ({
+        ts: rec.ts,
+        protocol: rec.protocol,
+        method: rec.method,
+        pathname: redactTextLine(rec.pathname),
+        status: rec.status,
+        duration_ms: rec.duration_ms,
+        service: rec.service,
+        slug: rec.slug,
+      }));
+
+      return makeSuccessResponse(
+        id,
+        makeToolResult({
+          ok: true,
+          workspace_id: workspaceId,
+          telemetry_available: true,
+          total_matched: matched.length,
+          traffic: limited,
+        }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeRecentErrorsTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_RECENT_ERRORS_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_recent_errors: unsupported argument(s): ${unknownKeys.join(", ")}`,
+      );
+    }
+
+    let windowSec = DEFAULT_ERROR_LOOKBACK_SEC;
+    if (args.window_sec !== undefined) {
+      if (
+        typeof args.window_sec !== "number" ||
+        !Number.isInteger(args.window_sec) ||
+        args.window_sec < 1 ||
+        args.window_sec > 86_400
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_recent_errors: "window_sec" must be an integer between 1 and 86400',
+        );
+      }
+      windowSec = args.window_sec;
+    }
+
+    let limit = DEFAULT_RECENT_ERRORS_LIMIT;
+    if (args.limit !== undefined) {
+      if (
+        typeof args.limit !== "number" ||
+        !Number.isInteger(args.limit) ||
+        args.limit < 1 ||
+        args.limit > MAX_RECENT_ERRORS_LIMIT
+      ) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Invalid params for wtlane_recent_errors: "limit" must be an integer between 1 and ${MAX_RECENT_ERRORS_LIMIT}`,
+        );
+      }
+      limit = args.limit;
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_recent_errors");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const worktree = await detectWorktree(cwdCheck.cwd);
+      const workspaceId = worktree.workspaceId;
+      const effectiveStateDir = this.resolveEffectiveStateDir();
+
+      // Fast path via UDS RPC when proxy daemon is running.
+      const rpc = await queryProxyRpcRecentErrors(effectiveStateDir, {
+        workspaceId,
+        windowSec,
+        limit,
+      });
+      if (rpc?.ok) {
+        return makeSuccessResponse(
+          id,
+          makeToolResult({
+            ok: true,
+            source: "uds_rpc",
+            workspace_id: workspaceId,
+            window_sec: rpc.window_sec,
+            correlated_errors: rpc.correlated_errors.map((item) => ({
+              ...item,
+              ...(item.http
+                ? {
+                    http: {
+                      ...item.http,
+                      pathname: redactTextLine(item.http.pathname),
+                    },
+                  }
+                : {}),
+              ...(item.process
+                ? {
+                    process: {
+                      ...item.process,
+                      command_display: redactTextLine(item.process.command_display),
+                    },
+                  }
+                : {}),
+              stack_excerpt:
+                item.stack_excerpt.length > 0
+                  ? redactText(item.stack_excerpt.join("\n")).split("\n")
+                  : [],
+            })),
+            next_tool_hints: rpc.next_tool_hints,
+          }),
+        );
+      }
+
+      // Local fallback combining optional proxy telemetry + verified canonical workspace logs.
+      const [telemetrySnapshot, candidates] = await Promise.all([
+        getBuiltinProxyTelemetry({ stateDir: effectiveStateDir, env: this.env }),
+        listWorkspaceLogCandidates(workspaceId, this.registryOptions),
+      ]);
+
+      const laneTelemetry = (telemetrySnapshot?.recent ?? []).filter(
+        (rec) => rec.workspace_id === workspaceId,
+      );
+
+      const logSources: ErrorLogSource[] = candidates.map((c) => ({
+        proc_id: c.procId,
+        command_display: redactTextLine(c.commandDisplay ?? "(exited process)"),
+        alive: c.alive,
+        log_path: c.logPath,
+        ...(c.startedAt ? { started_at: c.startedAt } : {}),
+        mtime_ms: c.mtimeMs,
+      }));
+
+      const correlated = await collectAndCorrelateLaneErrors({
+        telemetryRecords: laneTelemetry,
+        logSources,
+        windowSec,
+        limit,
+      });
+
+      return makeSuccessResponse(
+        id,
+        makeToolResult({
+          ok: true,
+          source: "local_fallback",
+          workspace_id: workspaceId,
+          window_sec: windowSec,
+          correlated_errors: correlated.correlated_errors,
+          next_tool_hints: correlated.next_tool_hints,
+        }),
+      );
+    } catch (error) {
+      return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
+    }
+  }
+
+  private async executeRestartTool(
+    id: JsonRpcId,
+    args: Record<string, unknown>,
+  ): Promise<JsonRpcResponse> {
+    const unknownKeys = Object.keys(args).filter((key) => !ALLOWED_RESTART_ARG_KEYS.has(key));
+    if (unknownKeys.length > 0) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        `Invalid params for wtlane_restart: unsupported argument(s): ${unknownKeys.join(", ")} (arbitrary commands/args are forbidden)`,
+      );
+    }
+
+    if (args.proc_id !== undefined) {
+      if (typeof args.proc_id !== "string" || !PROC_ID_PATTERN.test(args.proc_id)) {
+        return makeErrorResponse(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          'Invalid params for wtlane_restart: "proc_id" must be a valid process ID',
+        );
+      }
+    }
+
+    const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_restart");
+    if (!cwdCheck.ok) {
+      return makeErrorResponse(id, JSONRPC_INVALID_PARAMS, cwdCheck.message);
+    }
+
+    try {
+      const targetCwd = cwdCheck.cwd;
+      const worktree = await detectWorktree(targetCwd);
+      const workspaceId = worktree.workspaceId;
+      const requestedProcId = typeof args.proc_id === "string" ? args.proc_id : undefined;
+
+      // Hard security invariant: NEVER allow ops mutations on the primary git worktree.
+      if (worktree.isPrimary) {
+        await appendWorkspaceAuditEvent(
+          workspaceId,
+          {
+            action: "wtlane_restart",
+            outcome: "denied",
+            actor: "mcp",
+            reason: "PRIMARY_LANE_FORBIDDEN",
+            details: {
+              ...(requestedProcId ? { proc_id: requestedProcId } : {}),
+              worktree_path: worktree.path,
+            },
+          },
+          this.registryOptions,
+        ).catch(() => {});
+
+        return makeSuccessResponse(
+          id,
+          makeToolResult(
+            {
+              ok: false,
+              error: {
+                code: "PRIMARY_LANE_FORBIDDEN",
+                status: 403,
+                message:
+                  "Refusing to restart processes in the primary git worktree. Switch to an isolated linked worktree.",
+              },
+            },
+            true,
+          ),
+        );
+      }
+
+      // Serialize all workspace mutations under `$WTLANE_STATE_DIR/workspaces/<id>/ops.lock`.
+      return await withWorkspaceOpsLock(
+        workspaceId,
+        async () => {
+          let target: ProcessLedgerEntry | null = null;
+          if (requestedProcId) {
+            target = await readProcessLedgerEntry(
+              workspaceId,
+              requestedProcId,
+              this.registryOptions,
+            );
+            if (!target) {
+              await appendWorkspaceAuditEvent(
+                workspaceId,
+                {
+                  action: "wtlane_restart",
+                  outcome: "denied",
+                  actor: "mcp",
+                  reason: "PROCESS_NOT_FOUND",
+                  details: { proc_id: requestedProcId },
+                },
+                this.registryOptions,
+              ).catch(() => {});
+
+              return makeSuccessResponse(
+                id,
+                makeToolResult(
+                  {
+                    ok: false,
+                    error: {
+                      code: "PROCESS_NOT_FOUND",
+                      message: `Managed process "${requestedProcId}" was not found in this lane.`,
+                    },
+                  },
+                  true,
+                ),
+              );
+            }
+          } else {
+            const entries = await listWorkspaceProcessEntries(workspaceId, this.registryOptions);
+            if (entries.length === 0) {
+              await appendWorkspaceAuditEvent(
+                workspaceId,
+                {
+                  action: "wtlane_restart",
+                  outcome: "denied",
+                  actor: "mcp",
+                  reason: "NO_MANAGED_PROCESS",
+                },
+                this.registryOptions,
+              ).catch(() => {});
+
+              return makeSuccessResponse(
+                id,
+                makeToolResult(
+                  {
+                    ok: false,
+                    error: {
+                      code: "NO_MANAGED_PROCESS",
+                      message:
+                        "No managed process is registered in this lane. Start one with `wtlane exec --daemon -- <cmd>` first.",
+                    },
+                  },
+                  true,
+                ),
+              );
+            }
+            if (entries.length === 1) {
+              target = entries[0] ?? null;
+            } else {
+              const tracked = await listManagedProcessesWithStatus(
+                workspaceId,
+                this.registryOptions,
+              );
+              const aliveItems = tracked.filter((item) => item.alive);
+              if (aliveItems.length === 1 && aliveItems[0]) {
+                target = aliveItems[0].entry;
+              } else {
+                await appendWorkspaceAuditEvent(
+                  workspaceId,
+                  {
+                    action: "wtlane_restart",
+                    outcome: "denied",
+                    actor: "mcp",
+                    reason: "AMBIGUOUS_PROCESS",
+                    details: { count: entries.length },
+                  },
+                  this.registryOptions,
+                ).catch(() => {});
+
+                return makeSuccessResponse(
+                  id,
+                  makeToolResult(
+                    {
+                      ok: false,
+                      error: {
+                        code: "AMBIGUOUS_PROCESS",
+                        message:
+                          "Multiple managed processes exist in this lane; specify an explicit proc_id.",
+                        details: {
+                          candidates: entries.map((e) => ({
+                            proc_id: e.proc_id,
+                            command_display: redactTextLine(e.command_display),
+                          })),
+                        },
+                      },
+                    },
+                    true,
+                  ),
+                );
+              }
+            }
+          }
+
+          if (
+            !target ||
+            target.restartable === false ||
+            !target.restart_spec ||
+            hasInlineSecretInCommandArgs(target.restart_spec.executable, target.restart_spec.args)
+          ) {
+            await appendWorkspaceAuditEvent(
+              workspaceId,
+              {
+                action: "wtlane_restart",
+                outcome: "denied",
+                actor: "mcp",
+                reason: "NON_RESTARTABLE_SECRET_ARGS",
+                details: {
+                  proc_id: target?.proc_id ?? requestedProcId,
+                  ...(target ? { command_display: target.command_display } : {}),
+                },
+              },
+              this.registryOptions,
+            ).catch(() => {});
+
+            return makeSuccessResponse(
+              id,
+              makeToolResult(
+                {
+                  ok: false,
+                  error: {
+                    code: "NON_RESTARTABLE_SECRET_ARGS",
+                    message:
+                      "Refusing to restart process: it was launched with inline secret arguments or has no persisted restart_spec. Restart it manually via `wtlane exec`.",
+                  },
+                },
+                true,
+              ),
+            );
+          }
+
+          // Re-check Primary-State Fuse and re-render lane environment before restarting.
+          let prepared: Awaited<ReturnType<typeof prepareExecContext>>;
+          try {
+            prepared = await prepareExecContext({
+              worktreePath: targetCwd,
+              registry: this.registryOptions,
+              env: this.env,
+              proxyManager: this.proxyManager,
+              unsafeAllowPrimaryState: false,
+            });
+          } catch (fuseOrEnvError) {
+            await appendWorkspaceAuditEvent(
+              workspaceId,
+              {
+                action: "wtlane_restart",
+                outcome: "denied",
+                actor: "mcp",
+                reason:
+                  fuseOrEnvError instanceof PrimaryFuseError
+                    ? "PRIMARY_FUSE_BLOCKED"
+                    : "PREPARE_ENV_FAILED",
+                details: {
+                  proc_id: target.proc_id,
+                  message:
+                    fuseOrEnvError instanceof Error
+                      ? fuseOrEnvError.message
+                      : String(fuseOrEnvError),
+                },
+              },
+              this.registryOptions,
+            ).catch(() => {});
+
+            return makeSuccessResponse(
+              id,
+              makeToolResult(buildToolErrorPayload(fuseOrEnvError), true),
+            );
+          }
+
+          // Stop previous PGID via 4-tuple anti-PID-reuse guard.
+          const stopRes = await stopProcessGroup(target, {
+            stopTimeoutMs: DEFAULT_STOP_TIMEOUT_MS,
+          });
+          await deleteProcessLedgerEntry(workspaceId, target.proc_id, this.registryOptions).catch(
+            () => {},
+          );
+
+          // Spawn replacement daemon strictly using persisted `restart_spec` (never caller args).
+          const started = await startManagedDaemonProcess({
+            workspaceId,
+            command: target.restart_spec.executable,
+            args: target.restart_spec.args,
+            cwd: target.cwd,
+            env: prepared.childEnv,
+            hostEnv: this.env,
+            stateOptions: this.registryOptions,
+          });
+
+          await appendWorkspaceAuditEvent(
+            workspaceId,
+            {
+              action: "wtlane_restart",
+              outcome: "allowed",
+              actor: "mcp",
+              details: {
+                previous_proc_id: target.proc_id,
+                previous_pid: target.pid,
+                stop_status: stopRes.status,
+                new_proc_id: started.procId,
+                new_pid: started.pid,
+                new_pgid: started.pgid,
+                command_display: started.commandDisplay,
+              },
+            },
+            this.registryOptions,
+          ).catch(() => {});
+
+          return makeSuccessResponse(
+            id,
+            makeToolResult({
+              ok: true,
+              workspace_id: workspaceId,
+              previous: {
+                proc_id: target.proc_id,
+                pid: target.pid,
+                pgid: target.pgid,
+                stop_status: stopRes.status,
+              },
+              restarted: {
+                proc_id: started.procId,
+                pid: started.pid,
+                pgid: started.pgid,
+                mode: started.mode,
+                started_at: started.startedAt,
+                command_display: redactTextLine(started.commandDisplay),
+              },
+            }),
+          );
+        },
+        this.registryOptions,
       );
     } catch (error) {
       return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(error), true));
