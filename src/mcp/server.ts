@@ -12,7 +12,11 @@ import type { RenderedRoute } from "../config/env-renderer.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
-import { appendWorkspaceAuditEvent } from "../core/audit.js";
+import {
+  type AppendWorkspaceAuditInput,
+  appendWorkspaceAuditEvent,
+  assertSafeWorkspaceAuditTarget,
+} from "../core/audit.js";
 import { runDoctor } from "../core/doctor.js";
 import {
   collectAndCorrelateLaneErrors,
@@ -67,7 +71,12 @@ import {
   SENSITIVE_KEY_PATTERN,
   sanitizeDiagnosticText,
 } from "../utils/redact.js";
-import { PROC_ID_PATTERN, resolveGlobalConfigPath, resolveStateDir } from "../utils/xdg.js";
+import {
+  PROC_ID_PATTERN,
+  resolveGlobalConfigPath,
+  resolveStateDir,
+  XdgPathSecurityError,
+} from "../utils/xdg.js";
 
 export {
   REDACTED_PLACEHOLDER,
@@ -747,6 +756,24 @@ export class WtlaneMcpServer {
   }
 
   /**
+   * Appends a workspace audit event while enforcing fail-closed behavior on
+   * security violations (`XdgPathSecurityError`, e.g., symlinked `audit.jsonl`).
+   */
+  private async appendAuditFailClosed(
+    workspaceId: string,
+    input: AppendWorkspaceAuditInput,
+  ): Promise<void> {
+    try {
+      await appendWorkspaceAuditEvent(workspaceId, input, this.registryOptions);
+    } catch (error) {
+      if (error instanceof XdgPathSecurityError) {
+        throw error;
+      }
+      // Best-effort tolerance only for non-security I/O errors (e.g. ENOSPC).
+    }
+  }
+
+  /**
    * Handles a single raw JSON-RPC 2.0 line. Returns `null` for notifications
    * (no response should be written) or a JSON-RPC response object.
    */
@@ -1259,32 +1286,52 @@ export class WtlaneMcpServer {
       const targetCwd = cwdCheck.cwd;
       const all = Boolean(args.all);
       const effectiveStateDir = this.resolveEffectiveStateDir();
+      const detectedWt = !all ? await detectWorktree(targetCwd).catch(() => null) : null;
 
       // Fast path: query slim proxy daemon via secure UDS RPC (300ms timeout, transparent fallback).
-      const rpc = await queryProxyRpcPs(effectiveStateDir, { cwd: targetCwd, all });
+      const rpc = await queryProxyRpcPs(effectiveStateDir, {
+        cwd: targetCwd,
+        ...(detectedWt ? { repoCommonDir: detectedWt.gitCommonDir } : {}),
+        all,
+      });
       if (rpc?.ok) {
-        return makeSuccessResponse(
-          id,
-          makeToolResult({
-            ok: true,
-            source: "uds_rpc",
-            scope: all ? "all" : "repo",
-            processes: rpc.processes.map((proc) => ({
-              proc_id: proc.proc_id,
-              workspace_id: proc.workspace_id,
-              slug: proc.slug,
-              pid: proc.pid,
-              pgid: proc.pgid,
-              mode: proc.mode,
-              alive: proc.alive,
-              started_at: proc.started_at,
-              uptime_sec: proc.uptime_sec,
-              rss_bytes: proc.rss_bytes,
-              command_display: redactTextLine(proc.command_display),
-            })),
-            unmanaged_ports: rpc.unmanaged_ports,
-          }),
-        );
+        // If current worktree is unregistered in registry.json but has local managed processes,
+        // fall back to local scan so unregistered lanes remain visible.
+        const missingUnregisteredLocalProcs =
+          detectedWt !== null &&
+          !rpc.processes.some((p) => p.workspace_id === detectedWt.workspaceId) &&
+          (
+            await listWorkspaceProcessEntries(detectedWt.workspaceId, this.registryOptions).catch(
+              () => [],
+            )
+          ).length > 0;
+
+        if (!missingUnregisteredLocalProcs) {
+          return makeSuccessResponse(
+            id,
+            makeToolResult({
+              ok: true,
+              source: "uds_rpc",
+              scope: all ? "all" : "repo",
+              processes: rpc.processes.map((proc) => ({
+                proc_id: proc.proc_id,
+                workspace_id: proc.workspace_id,
+                slug: proc.slug,
+                pid: proc.pid,
+                pgid: proc.pgid,
+                mode: proc.mode,
+                alive: proc.alive,
+                started_at: proc.started_at,
+                uptime_sec: proc.uptime_sec,
+                rss_bytes: proc.rss_bytes,
+                command_display: redactTextLine(proc.command_display),
+                restartable: proc.restartable,
+                listening_ports: proc.listening_ports,
+              })),
+              unmanaged_ports: rpc.unmanaged_ports,
+            }),
+          );
+        }
       }
 
       // Local fallback when proxy daemon is not running or UDS RPC timed out.
@@ -1510,14 +1557,14 @@ export class WtlaneMcpServer {
     if (args.since_sec !== undefined) {
       if (
         typeof args.since_sec !== "number" ||
-        !Number.isFinite(args.since_sec) ||
+        !Number.isInteger(args.since_sec) ||
         args.since_sec < 1 ||
         args.since_sec > 86_400
       ) {
         return makeErrorResponse(
           id,
           JSONRPC_INVALID_PARAMS,
-          'Invalid params for wtlane_logs: "since_sec" must be a number between 1 and 86400',
+          'Invalid params for wtlane_logs: "since_sec" must be an integer between 1 and 86400',
         );
       }
       sinceSec = args.since_sec;
@@ -1985,20 +2032,16 @@ export class WtlaneMcpServer {
 
       // Hard security invariant: NEVER allow ops mutations on the primary git worktree.
       if (worktree.isPrimary) {
-        await appendWorkspaceAuditEvent(
-          workspaceId,
-          {
-            action: "wtlane_restart",
-            outcome: "denied",
-            actor: "mcp",
-            reason: "PRIMARY_LANE_FORBIDDEN",
-            details: {
-              ...(requestedProcId ? { proc_id: requestedProcId } : {}),
-              worktree_path: worktree.path,
-            },
+        await this.appendAuditFailClosed(workspaceId, {
+          action: "wtlane_restart",
+          outcome: "denied",
+          actor: "mcp",
+          reason: "PRIMARY_LANE_FORBIDDEN",
+          details: {
+            ...(requestedProcId ? { proc_id: requestedProcId } : {}),
+            worktree_path: worktree.path,
           },
-          this.registryOptions,
-        ).catch(() => {});
+        });
 
         return makeSuccessResponse(
           id,
@@ -2021,6 +2064,11 @@ export class WtlaneMcpServer {
       return await withWorkspaceOpsLock(
         workspaceId,
         async () => {
+          // Pre-flight audit target verification BEFORE any mutation/stop so a
+          // compromised (e.g. symlinked) audit.jsonl fails closed without killing
+          // any running managed process.
+          await assertSafeWorkspaceAuditTarget(workspaceId, this.registryOptions);
+
           let target: ProcessLedgerEntry | null = null;
           if (requestedProcId) {
             target = await readProcessLedgerEntry(
@@ -2029,17 +2077,13 @@ export class WtlaneMcpServer {
               this.registryOptions,
             );
             if (!target) {
-              await appendWorkspaceAuditEvent(
-                workspaceId,
-                {
-                  action: "wtlane_restart",
-                  outcome: "denied",
-                  actor: "mcp",
-                  reason: "PROCESS_NOT_FOUND",
-                  details: { proc_id: requestedProcId },
-                },
-                this.registryOptions,
-              ).catch(() => {});
+              await this.appendAuditFailClosed(workspaceId, {
+                action: "wtlane_restart",
+                outcome: "denied",
+                actor: "mcp",
+                reason: "PROCESS_NOT_FOUND",
+                details: { proc_id: requestedProcId },
+              });
 
               return makeSuccessResponse(
                 id,
@@ -2058,16 +2102,12 @@ export class WtlaneMcpServer {
           } else {
             const entries = await listWorkspaceProcessEntries(workspaceId, this.registryOptions);
             if (entries.length === 0) {
-              await appendWorkspaceAuditEvent(
-                workspaceId,
-                {
-                  action: "wtlane_restart",
-                  outcome: "denied",
-                  actor: "mcp",
-                  reason: "NO_MANAGED_PROCESS",
-                },
-                this.registryOptions,
-              ).catch(() => {});
+              await this.appendAuditFailClosed(workspaceId, {
+                action: "wtlane_restart",
+                outcome: "denied",
+                actor: "mcp",
+                reason: "NO_MANAGED_PROCESS",
+              });
 
               return makeSuccessResponse(
                 id,
@@ -2095,17 +2135,13 @@ export class WtlaneMcpServer {
               if (aliveItems.length === 1 && aliveItems[0]) {
                 target = aliveItems[0].entry;
               } else {
-                await appendWorkspaceAuditEvent(
-                  workspaceId,
-                  {
-                    action: "wtlane_restart",
-                    outcome: "denied",
-                    actor: "mcp",
-                    reason: "AMBIGUOUS_PROCESS",
-                    details: { count: entries.length },
-                  },
-                  this.registryOptions,
-                ).catch(() => {});
+                await this.appendAuditFailClosed(workspaceId, {
+                  action: "wtlane_restart",
+                  outcome: "denied",
+                  actor: "mcp",
+                  reason: "AMBIGUOUS_PROCESS",
+                  details: { count: entries.length },
+                });
 
                 return makeSuccessResponse(
                   id,
@@ -2137,20 +2173,16 @@ export class WtlaneMcpServer {
             !target.restart_spec ||
             hasInlineSecretInCommandArgs(target.restart_spec.executable, target.restart_spec.args)
           ) {
-            await appendWorkspaceAuditEvent(
-              workspaceId,
-              {
-                action: "wtlane_restart",
-                outcome: "denied",
-                actor: "mcp",
-                reason: "NON_RESTARTABLE_SECRET_ARGS",
-                details: {
-                  proc_id: target?.proc_id ?? requestedProcId,
-                  ...(target ? { command_display: target.command_display } : {}),
-                },
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_restart",
+              outcome: "denied",
+              actor: "mcp",
+              reason: "NON_RESTARTABLE_SECRET_ARGS",
+              details: {
+                proc_id: target?.proc_id ?? requestedProcId,
+                ...(target ? { command_display: target.command_display } : {}),
               },
-              this.registryOptions,
-            ).catch(() => {});
+            });
 
             return makeSuccessResponse(
               id,
@@ -2179,26 +2211,20 @@ export class WtlaneMcpServer {
               unsafeAllowPrimaryState: false,
             });
           } catch (fuseOrEnvError) {
-            await appendWorkspaceAuditEvent(
-              workspaceId,
-              {
-                action: "wtlane_restart",
-                outcome: "denied",
-                actor: "mcp",
-                reason:
-                  fuseOrEnvError instanceof PrimaryFuseError
-                    ? "PRIMARY_FUSE_BLOCKED"
-                    : "PREPARE_ENV_FAILED",
-                details: {
-                  proc_id: target.proc_id,
-                  message:
-                    fuseOrEnvError instanceof Error
-                      ? fuseOrEnvError.message
-                      : String(fuseOrEnvError),
-                },
+            await this.appendAuditFailClosed(workspaceId, {
+              action: "wtlane_restart",
+              outcome: "denied",
+              actor: "mcp",
+              reason:
+                fuseOrEnvError instanceof PrimaryFuseError
+                  ? "PRIMARY_FUSE_BLOCKED"
+                  : "PREPARE_ENV_FAILED",
+              details: {
+                proc_id: target.proc_id,
+                message:
+                  fuseOrEnvError instanceof Error ? fuseOrEnvError.message : String(fuseOrEnvError),
               },
-              this.registryOptions,
-            ).catch(() => {});
+            });
 
             return makeSuccessResponse(
               id,
@@ -2215,34 +2241,48 @@ export class WtlaneMcpServer {
           );
 
           // Spawn replacement daemon strictly using persisted `restart_spec` (never caller args).
-          const started = await startManagedDaemonProcess({
-            workspaceId,
-            command: target.restart_spec.executable,
-            args: target.restart_spec.args,
-            cwd: target.cwd,
-            env: prepared.childEnv,
-            hostEnv: this.env,
-            stateOptions: this.registryOptions,
-          });
-
-          await appendWorkspaceAuditEvent(
-            workspaceId,
-            {
+          let started: Awaited<ReturnType<typeof startManagedDaemonProcess>>;
+          try {
+            started = await startManagedDaemonProcess({
+              workspaceId,
+              command: target.restart_spec.executable,
+              args: target.restart_spec.args,
+              cwd: target.cwd,
+              env: prepared.childEnv,
+              hostEnv: this.env,
+              stateOptions: this.registryOptions,
+            });
+          } catch (startError) {
+            await this.appendAuditFailClosed(workspaceId, {
               action: "wtlane_restart",
-              outcome: "allowed",
+              outcome: "error",
               actor: "mcp",
+              reason: "RESTART_SPAWN_FAILED",
               details: {
                 previous_proc_id: target.proc_id,
                 previous_pid: target.pid,
                 stop_status: stopRes.status,
-                new_proc_id: started.procId,
-                new_pid: started.pid,
-                new_pgid: started.pgid,
-                command_display: started.commandDisplay,
+                command_display: target.command_display,
+                message: startError instanceof Error ? startError.message : String(startError),
               },
+            });
+            return makeSuccessResponse(id, makeToolResult(buildToolErrorPayload(startError), true));
+          }
+
+          await this.appendAuditFailClosed(workspaceId, {
+            action: "wtlane_restart",
+            outcome: "allowed",
+            actor: "mcp",
+            details: {
+              previous_proc_id: target.proc_id,
+              previous_pid: target.pid,
+              stop_status: stopRes.status,
+              new_proc_id: started.procId,
+              new_pid: started.pid,
+              new_pgid: started.pgid,
+              command_display: started.commandDisplay,
             },
-            this.registryOptions,
-          ).catch(() => {});
+          });
 
           return makeSuccessResponse(
             id,

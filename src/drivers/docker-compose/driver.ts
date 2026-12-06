@@ -1214,17 +1214,46 @@ function buildPrimaryComposeResult(
   };
 }
 
+const VOLATILE_ENV_KEYS_FOR_COMPOSE_HASH = new Set([
+  "PWD",
+  "OLDPWD",
+  "SHLVL",
+  "_",
+  "TERM_SESSION_ID",
+  "SSH_AUTH_SOCK",
+]);
+
+/**
+ * Returns true if `up_args` requests actions that MUST bypass the hot
+ * `override_sha256` short-circuit (`--build`, `--force-recreate`, `--pull=always`).
+ */
+export function hasComposeHotBypassArgs(upArgs: readonly string[]): boolean {
+  for (let i = 0; i < upArgs.length; i += 1) {
+    const arg = (upArgs[i] ?? "").trim().toLowerCase();
+    if (arg === "--build" || arg === "--force-recreate" || arg === "--pull=always") {
+      return true;
+    }
+    if (arg === "--pull" && (upArgs[i + 1] ?? "").trim().toLowerCase() === "always") {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Computes a deterministic SHA-256 fingerprint over all input Compose file
- * contents, the rendered wtlane override YAML, configured profiles, and
- * `up_args` so hot idempotent `wtlane up` runs can short-circuit redundant
- * `docker compose up -d` invocations when containers are already healthy.
+ * contents, the rendered wtlane override YAML, configured profiles, `up_args`,
+ * sanitized `childEnv` digest, worktree `.env` content (if present), and
+ * flattened `compose config` JSON (when `extends`/`include` are used).
  */
 export async function computeComposeOverrideSha256(params: {
   readonly resolvedComposeFiles: readonly string[];
   readonly overrideContent: string;
   readonly profiles: readonly string[];
   readonly upArgs: readonly string[];
+  readonly childEnv?: Readonly<Record<string, string | undefined>>;
+  readonly worktreePath?: string;
+  readonly flattenedConfigJson?: string;
 }): Promise<string> {
   const hash = createHash("sha256");
   const fileContents = await Promise.all(
@@ -1243,20 +1272,70 @@ export async function computeComposeOverrideSha256(params: {
   }
   hash.update(`override:\0${params.overrideContent}\0`);
   hash.update(`profiles:\0${params.profiles.join(",")}\0`);
-  hash.update(`up_args:\0${params.upArgs.join("\0")}`);
+  hash.update(`up_args:\0${params.upArgs.join("\0")}\0`);
+
+  if (params.flattenedConfigJson !== undefined) {
+    hash.update(`flattened:\0${params.flattenedConfigJson}\0`);
+  }
+
+  if (params.worktreePath) {
+    try {
+      const dotEnv = await readFile(path.join(params.worktreePath, ".env"), "utf8");
+      hash.update(`dotenv:\0${dotEnv}\0`);
+    } catch {
+      hash.update("dotenv:\0\0");
+    }
+  }
+
+  if (params.childEnv) {
+    const sortedKeys = Object.keys(params.childEnv)
+      .filter((k) => !VOLATILE_ENV_KEYS_FOR_COMPOSE_HASH.has(k))
+      .sort((a, b) => a.localeCompare(b));
+    hash.update("child_env:\0");
+    for (const k of sortedKeys) {
+      const v = params.childEnv[k];
+      if (v !== undefined) {
+        hash.update(`${k}=${v}\0`);
+      }
+    }
+  }
+
   return hash.digest("hex");
+}
+
+function resolveActiveProfileServices(
+  allServices: readonly string[],
+  serviceProfiles: Readonly<Record<string, readonly string[]>> | undefined,
+  activeProfiles: readonly string[],
+): string[] {
+  if (!serviceProfiles) {
+    return [...allServices];
+  }
+  const activeSet = new Set(activeProfiles);
+  return allServices.filter((svc) => {
+    const svcProfs = serviceProfiles[svc];
+    if (!svcProfs || svcProfs.length === 0) {
+      return true;
+    }
+    return svcProfs.some((p) => activeSet.has(p));
+  });
 }
 
 function areAllDeclaredServicesRunningHealthy(
   containers: readonly ComposeContainerStatus[],
   declaredServices: readonly string[],
+  serviceReplicas: Readonly<Record<string, number>> = {},
 ): boolean {
   const nonOneOff = containers.filter((c) => !c.oneOff);
+  if (declaredServices.length === 0) {
+    return false;
+  }
   if (nonOneOff.length === 0) {
     return false;
   }
-  const byService = new Map<string, ComposeContainerStatus[]>();
+  const runningHealthyCount = new Map<string, number>();
   for (const container of nonOneOff) {
+    // With `ps -a`, ANY exited/dead/restarting/unhealthy/starting container invalidates hot skip.
     if (container.state !== "running") {
       return false;
     }
@@ -1264,13 +1343,16 @@ function areAllDeclaredServicesRunningHealthy(
       return false;
     }
     if (container.service) {
-      const list = byService.get(container.service) ?? [];
-      list.push(container);
-      byService.set(container.service, list);
+      runningHealthyCount.set(
+        container.service,
+        (runningHealthyCount.get(container.service) ?? 0) + 1,
+      );
     }
   }
   for (const svc of declaredServices) {
-    if (!byService.has(svc)) {
+    const requiredReplicas = Math.max(1, serviceReplicas[svc] ?? 1);
+    const actual = runningHealthyCount.get(svc) ?? 0;
+    if (actual < requiredReplicas) {
       return false;
     }
   }
@@ -1450,26 +1532,44 @@ export class DockerComposeDriver
       workspaceArtifactDir: ctx.workspaceArtifactDir,
     });
 
+    const childEnv = buildComposeChildEnv(projectName, ctx, remappedPorts.wtlanePortEnvVars);
+
     const overrideSha256 = await computeComposeOverrideSha256({
       resolvedComposeFiles: analysis.resolvedComposeFiles,
       overrideContent: writtenOverride.content,
       profiles: config.profiles,
       upArgs: config.up_args,
+      childEnv,
+      worktreePath: ctx.worktreePath,
+      flattenedConfigJson: analysis.flattenedConfigJson,
     });
 
-    // Hot idempotent short-circuit: when not resetting, override_sha256 matches,
-    // and every declared service container is already running & healthy, skip
-    // spawning redundant `docker compose up -d`.
+    // Hot idempotent short-circuit:
+    // - Disabled on `--reset-state`, `--build`, `--force-recreate`, `--pull=always`,
+    //   or when `extends`/`include` could not be flattened authoritatively.
+    // - Uses `ps -a --format json`, filters active services by `config.profiles`,
+    //   and requires every active service to have >= `serviceReplicas[svc]` healthy
+    //   running containers with zero exited/unhealthy containers.
+    const hotShortCircuitAllowed =
+      !ctx.resetState &&
+      !hasComposeHotBypassArgs(config.up_args) &&
+      (!analysis.hasExtendsOrInclude || analysis.usedFlattenedConfig);
+
     let skippedHotUp = false;
     if (
-      !ctx.resetState &&
+      hotShortCircuitAllowed &&
       existingComposeMeta?.override_sha256 &&
       existingComposeMeta.override_sha256 === overrideSha256
     ) {
       try {
+        const activeServices = resolveActiveProfileServices(
+          analysis.serviceNames,
+          analysis.serviceProfiles,
+          config.profiles,
+        );
         const psRes = await this.runner(
           "docker",
-          ["compose", "-p", projectName, "ps", "--format", "json"],
+          ["compose", "-p", projectName, "ps", "-a", "--format", "json"],
           {
             cwd: ctx.worktreePath,
             env: {
@@ -1479,8 +1579,14 @@ export class DockerComposeDriver
             timeoutMs: 15_000,
           },
         );
-        const runningContainers = parseComposePsOutput(psRes.stdout);
-        if (areAllDeclaredServicesRunningHealthy(runningContainers, analysis.serviceNames)) {
+        const allContainers = parseComposePsOutput(psRes.stdout);
+        if (
+          areAllDeclaredServicesRunningHealthy(
+            allContainers,
+            activeServices,
+            analysis.serviceReplicas,
+          )
+        ) {
           skippedHotUp = true;
         }
       } catch {
@@ -1500,8 +1606,6 @@ export class DockerComposeDriver
       args.push("--profile", profile);
     }
     args.push("up", ...ensureDetachUpArgs(config.up_args));
-
-    const childEnv = buildComposeChildEnv(projectName, ctx, remappedPorts.wtlanePortEnvVars);
 
     if (!skippedHotUp) {
       try {

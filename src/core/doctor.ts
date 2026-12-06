@@ -739,7 +739,9 @@ async function runComposeChecks(
   worktree: WorktreeInfo,
   config: WtlaneConfig | null,
   artifactStorage: ArtifactStorage | null,
-  workspaceArtifactDir?: string,
+  workspaceArtifactDir: string | undefined,
+  dockerRunner: ComposeCommandRunner,
+  hostEnv: NodeJS.ProcessEnv,
 ): Promise<DoctorCheck[]> {
   if (!config) {
     return [
@@ -776,6 +778,8 @@ async function runComposeChecks(
         config: stateConfig,
         ...(artifactStorage ? { artifactStorage } : {}),
         ...(workspaceArtifactDir ? { workspaceArtifactDir } : {}),
+        configRunner: dockerRunner,
+        env: sanitizeComposeHostEnv(hostEnv),
       });
 
       if (analysis.findings.length === 0) {
@@ -2126,7 +2130,14 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     // right after read-only checks complete so no check observes a half-written `.gitignore`.
     const runOtherFive = () =>
       Promise.all([
-        runComposeChecks(worktree, config, artifactStorage, workspaceArtifactDir),
+        runComposeChecks(
+          worktree,
+          config,
+          artifactStorage,
+          workspaceArtifactDir,
+          dockerRunner,
+          hostEnv,
+        ),
         runScriptsChecks(worktree),
         runDriverChecks({
           worktree,

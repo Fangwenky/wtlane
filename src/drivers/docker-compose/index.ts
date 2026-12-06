@@ -34,6 +34,7 @@ export {
   computeComposeOverrideSha256,
   DockerComposeDriver,
   type DockerComposeDriverOptions,
+  hasComposeHotBypassArgs,
   isComposeResetSupported,
   isComposeVersionSupported,
   MAX_AUTO_PORT_RANGE_SPAN,

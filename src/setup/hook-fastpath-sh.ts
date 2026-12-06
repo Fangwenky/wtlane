@@ -76,6 +76,7 @@ export function renderHookFastPathShScript(
     "  1|[Tt][Rr][Uu][Ee]) exit 0 ;;",
     "esac",
     "",
+    "cd -P . 2>/dev/null || true",
     'd="$PWD"',
     "while :; do",
     '  if [ -L "$d/.git" ]; then',

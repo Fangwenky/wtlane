@@ -1,4 +1,5 @@
-import { chmod, lstat, open, readFile, realpath } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { redactEnvValue, redactTextLine } from "../utils/redact.js";
 import {
@@ -96,10 +97,30 @@ async function assertSafeAuditFile(realWsDir: string, auditPath: string): Promis
   }
 }
 
+function getNoFollowFlag(): number {
+  return typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+}
+
+/**
+ * Verifies that `$WTLANE_STATE_DIR/workspaces/<workspaceId>/audit.jsonl` (and all
+ * ancestor workspace state directories) are safe, non-symlink paths before any
+ * destructive or audited operation executes. Throws `XdgPathSecurityError` if compromised.
+ */
+export async function assertSafeWorkspaceAuditTarget(
+  workspaceId: string,
+  options: StatePathOptions = {},
+): Promise<{ readonly realWsDir: string; readonly auditPath: string }> {
+  const validWsId = assertValidWorkspaceId(workspaceId);
+  const realWsDir = await ensureWorkspaceArtifactDir(validWsId, options);
+  const auditPath = path.join(realWsDir, WORKSPACE_AUDIT_LOG_FILENAME);
+  await assertSafeAuditFile(realWsDir, auditPath);
+  return { realWsDir, auditPath };
+}
+
 /**
  * Appends a single redacted JSONL audit record to
  * `$WTLANE_STATE_DIR/workspaces/<workspaceId>/audit.jsonl` (strict `0o600` mode,
- * non-symlink verified).
+ * `O_NOFOLLOW` + handle-level `chmod` to prevent symlink/TOCTOU races).
  */
 export async function appendWorkspaceAuditEvent(
   workspaceId: string,
@@ -107,10 +128,7 @@ export async function appendWorkspaceAuditEvent(
   options: StatePathOptions = {},
 ): Promise<WorkspaceAuditEvent> {
   const validWsId = assertValidWorkspaceId(workspaceId);
-  const realWsDir = await ensureWorkspaceArtifactDir(validWsId, options);
-  const auditPath = path.join(realWsDir, WORKSPACE_AUDIT_LOG_FILENAME);
-
-  await assertSafeAuditFile(realWsDir, auditPath);
+  const { auditPath } = await assertSafeWorkspaceAuditTarget(validWsId, options);
 
   const event: WorkspaceAuditEvent = {
     ts: input.ts ?? new Date().toISOString(),
@@ -125,13 +143,26 @@ export async function appendWorkspaceAuditEvent(
   };
 
   const line = `${JSON.stringify(event)}\n`;
-  const handle = await open(auditPath, "a", 0o600);
+  const openFlags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | getNoFollowFlag();
+  let handle: Awaited<ReturnType<typeof open>>;
   try {
+    handle = await open(auditPath, openFlags, 0o600);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ELOOP") {
+      throw new XdgPathSecurityError(
+        auditPath,
+        `Refusing to write workspace audit log "${auditPath}": path is a symbolic link`,
+      );
+    }
+    throw error;
+  }
+  try {
+    await handle.chmod(0o600).catch(() => {});
     await handle.writeFile(line, "utf8");
   } finally {
     await handle.close();
   }
-  await chmod(auditPath, 0o600).catch(() => {});
 
   return event;
 }
@@ -173,10 +204,22 @@ export async function readWorkspaceAuditEvents(
 
   let raw: string;
   try {
-    raw = await readFile(auditPath, "utf8");
+    const readFlags = fsConstants.O_RDONLY | getNoFollowFlag();
+    const handle = await open(auditPath, readFlags);
+    try {
+      raw = await handle.readFile("utf8");
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
       return [];
+    }
+    if (isErrnoException(error) && error.code === "ELOOP") {
+      throw new XdgPathSecurityError(
+        auditPath,
+        `Refusing to read workspace audit log "${auditPath}": path is a symbolic link`,
+      );
     }
     throw error;
   }

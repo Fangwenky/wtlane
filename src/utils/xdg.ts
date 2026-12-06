@@ -453,6 +453,8 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
     }
   }
 
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+
   if (entry) {
     if (entry.isSymbolicLink()) {
       throw new XdgPathSecurityError(
@@ -466,6 +468,12 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
         `Refusing to use directory "${resolved}": path exists and is not a directory`,
       );
     }
+    if (expectedUid !== null && entry.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": owner uid (${entry.uid}) does not match current uid (${expectedUid})`,
+      );
+    }
   } else {
     await mkdir(resolved, { recursive: true, mode });
     const created = await lstat(resolved);
@@ -473,6 +481,12 @@ async function ensureSecureLeafDir(dirPath: string, mode = 0o700): Promise<strin
       throw new XdgPathSecurityError(
         resolved,
         `Refusing to use directory "${resolved}": path is a symbolic link or not a directory`,
+      );
+    }
+    if (expectedUid !== null && created.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        resolved,
+        `Refusing to use directory "${resolved}": owner uid (${created.uid}) does not match current uid (${expectedUid})`,
       );
     }
   }
@@ -519,6 +533,8 @@ export async function ensureSecureNonSymlinkSubdir(
     }
   }
 
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+
   if (entry) {
     if (entry.isSymbolicLink()) {
       throw new XdgPathSecurityError(
@@ -530,6 +546,12 @@ export async function ensureSecureNonSymlinkSubdir(
       throw new XdgPathSecurityError(
         targetPath,
         `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+    if (expectedUid !== null && entry.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": owner uid (${entry.uid}) does not match current uid (${expectedUid})`,
       );
     }
   } else {
@@ -551,6 +573,12 @@ export async function ensureSecureNonSymlinkSubdir(
       throw new XdgPathSecurityError(
         targetPath,
         `Refusing to use directory "${targetPath}": path exists and is not a directory`,
+      );
+    }
+    if (expectedUid !== null && postStat.uid !== expectedUid) {
+      throw new XdgPathSecurityError(
+        targetPath,
+        `Refusing to use directory "${targetPath}": owner uid (${postStat.uid}) does not match current uid (${expectedUid})`,
       );
     }
   }
@@ -668,6 +696,8 @@ export async function verifyExistingWorkspaceSubdir(
   const wsDir = resolveWorkspaceArtifactDir(validId, options);
   const leafDir = path.join(wsDir, subdir);
 
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+
   const checkDir = async (dirPath: string): Promise<boolean> => {
     try {
       const st = await lstat(dirPath);
@@ -681,6 +711,12 @@ export async function verifyExistingWorkspaceSubdir(
         throw new XdgPathSecurityError(
           dirPath,
           `Refusing to use directory "${dirPath}": path exists and is not a directory`,
+        );
+      }
+      if (expectedUid !== null && st.uid !== expectedUid) {
+        throw new XdgPathSecurityError(
+          dirPath,
+          `Refusing to use directory "${dirPath}": owner uid (${st.uid}) does not match current uid (${expectedUid})`,
         );
       }
       return true;

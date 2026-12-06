@@ -64,14 +64,18 @@ const AUTH_HEADER_BASIC_REPLACE_PATTERN = new RegExp(
   `(\\bauthorization\\s*[:=]\\s*basic\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
   "gi",
 );
+const AUTH_HEADER_GENERIC_REPLACE_PATTERN = new RegExp(
+  `(\\bauthorization\\s*[:=]\\s*[A-Za-z][A-Za-z0-9._-]{1,31}\\s+)(?!\\[REDACTED\\])[^\\s,;'"\`\\)\\]}${ESC}]+`,
+  "gi",
+);
 const BASIC_TOKEN_CANDIDATE_PATTERN = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?=$|[\s"'`,;)\]}])/gi;
-const ALREADY_REDACTED_AUTH_SCHEME_PATTERN = /^(?:bearer|basic)\s+\[REDACTED\]$/i;
+const ALREADY_REDACTED_AUTH_SCHEME_PATTERN = /^(?:[A-Za-z][A-Za-z0-9._-]*)\s+\[REDACTED\]$/i;
 
 const KNOWN_SECRET_TOKEN_PREFIX_PATTERN =
-  /(?:^|[\s"'`=:,;([{])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?=$|[\s"'`,;)\]}])/i;
+  /(?:^|[\s"'`=:,;([{/<])(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})(?=$|[\s"'`,;)\]}/>?&#])/i;
 
 const KNOWN_SECRET_TOKEN_REPLACE_PATTERN = new RegExp(
-  `(^|[\\s"'\`=:,;([{|]|${ESC}\\[[0-9;]*m)(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})(?=$|[\\s"'\`,;)\\]}|]|${ESC}\\[)`,
+  `(^|[\\s"'\`=:,;([{|/<]|${ESC}\\[[0-9;]*m)(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|whsec_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{16,}|glpat-[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\\.eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,})(?=$|[\\s"'\`,;)\\]}|/>?&#]|${ESC}\\[)`,
   "g",
 );
 
@@ -99,9 +103,68 @@ const SENSITIVE_CLI_FLAG_NAMES = new Set([
   "--private-key",
 ]);
 
-const SENSITIVE_CLI_FLAG_SPACE_REPLACE_PATTERN = new RegExp(
-  `((?:^|\\s)--(?:password|passwd|pass|token|api-key|apikey|secret|client-secret|access-token|auth|authorization|bearer|private-key)\\s+)(?!\\[REDACTED\\])(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^\\s,;'"\`\\)\\]}${ESC}]+)`,
+/**
+ * Checks whether a CLI flag (`--flag` or `-flag`, flag name length >= 2 so
+ * single-letter flags like `-p` for port are never falsely blocked) refers to
+ * a sensitive credential option using `isSensitiveEnvKey()`.
+ */
+export function isSensitiveCliFlagName(rawFlag: string): boolean {
+  if (!rawFlag.startsWith("-") || rawFlag.includes("=")) {
+    return false;
+  }
+  const lower = rawFlag.toLowerCase();
+  if (SENSITIVE_CLI_FLAG_NAMES.has(lower)) {
+    return true;
+  }
+  const stripped = rawFlag.startsWith("--") ? rawFlag.slice(2) : rawFlag.slice(1);
+  // Explicitly exclude single-letter short flags (e.g. `-p`, `-u`, `-e`, `-v`)
+  if (stripped.length < 2 || stripped.startsWith("-")) {
+    return false;
+  }
+  return isSensitiveEnvKey(stripped);
+}
+
+/**
+ * Redacts a `user:password` credential pair (e.g. `curl -u admin:secret` or
+ * `--user=admin:secret`) into `user:[REDACTED]` while leaving non-colon values
+ * (like `python3 -u script.py`) untouched.
+ */
+function redactColonUserPassPair(value: string): {
+  readonly value: string;
+  readonly redacted: boolean;
+} {
+  const colonIdx = value.indexOf(":");
+  if (colonIdx === -1) {
+    return { value, redacted: false };
+  }
+  const user = value.slice(0, colonIdx);
+  const pass = value.slice(colonIdx + 1);
+  if (pass.length === 0 || pass === REDACTED_PLACEHOLDER || pass === "***") {
+    return { value, redacted: false };
+  }
+  return {
+    value: `${user}:${REDACTED_PLACEHOLDER}`,
+    redacted: true,
+  };
+}
+
+// Matches `--flag val`, `-flag val`, `--flag=val`, `-flag=val` (name length >= 2)
+// inside arbitrary log lines or `bash -c "..."` command strings.
+const GENERIC_CLI_FLAG_VALUE_PATTERN = new RegExp(
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(--?[A-Za-z][A-Za-z0-9_-]{1,63})(\\s+|=)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|&${ESC}]+))`,
+  "g",
+);
+
+// Matches `curl -u user:pass`, `--user user:pass`, `--user=user:pass`, `-uuser:pass`
+// inside arbitrary lines or `bash -c "..."` strings.
+const CURL_USER_FLAG_PATTERN = new RegExp(
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u|--user)(\\s+|=)(?:"([^"\\r\\n]*:[^"\\r\\n]*)"|'([^'\\r\\n]*:[^'\\r\\n]*)'|([^\\s,;'"\`\\)\\]}|&${ESC}]*:[^\\s,;'"\`\\)\\]}|&${ESC}]+))`,
   "gi",
+);
+
+const CURL_ATTACHED_SHORT_USER_PATTERN = new RegExp(
+  `(^|[\\s"'\`;|&(\\[{]|${ESC}\\[[0-9;]*m)(-u)([^\\s,;'"\`\\)\\]}|&:${ESC}]*):([^\\s,;'"\`\\)\\]}|&${ESC}]+)`,
+  "g",
 );
 
 function normalizeKeyForSensitivityCheck(key: string): string {
@@ -237,6 +300,7 @@ function redactNonUriSecretsInLine(input: string): string {
 
   out = out.replace(AUTH_HEADER_BASIC_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
   out = out.replace(AUTH_HEADER_BEARER_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
+  out = out.replace(AUTH_HEADER_GENERIC_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
   out = out.replace(BEARER_TOKEN_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
 
   out = out.replace(BASIC_TOKEN_CANDIDATE_PATTERN, (full, candidate: string) => {
@@ -252,7 +316,70 @@ function redactNonUriSecretsInLine(input: string): string {
   });
 
   out = out.replace(KNOWN_SECRET_TOKEN_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
-  out = out.replace(SENSITIVE_CLI_FLAG_SPACE_REPLACE_PATTERN, `$1${REDACTED_PLACEHOLDER}`);
+
+  out = out.replace(
+    CURL_USER_FLAG_PATTERN,
+    (
+      full,
+      lead: string,
+      flag: string,
+      sep: string,
+      dblVal: string | undefined,
+      sglVal: string | undefined,
+      bareVal: string | undefined,
+    ) => {
+      const rawVal = dblVal ?? sglVal ?? bareVal ?? "";
+      const res = redactColonUserPassPair(rawVal);
+      if (!res.redacted) {
+        return full;
+      }
+      if (dblVal !== undefined) {
+        return `${lead}${flag}${sep}"${res.value}"`;
+      }
+      if (sglVal !== undefined) {
+        return `${lead}${flag}${sep}'${res.value}'`;
+      }
+      return `${lead}${flag}${sep}${res.value}`;
+    },
+  );
+
+  out = out.replace(
+    CURL_ATTACHED_SHORT_USER_PATTERN,
+    (full, lead: string, flag: string, user: string, pass: string) => {
+      if (pass === REDACTED_PLACEHOLDER || pass === "***") {
+        return full;
+      }
+      return `${lead}${flag}${user}:${REDACTED_PLACEHOLDER}`;
+    },
+  );
+
+  out = out.replace(
+    GENERIC_CLI_FLAG_VALUE_PATTERN,
+    (
+      full,
+      lead: string,
+      flag: string,
+      sep: string,
+      dblVal: string | undefined,
+      sglVal: string | undefined,
+      bareVal: string | undefined,
+    ) => {
+      if (!isSensitiveCliFlagName(flag)) {
+        return full;
+      }
+      const rawVal = dblVal ?? sglVal ?? bareVal ?? "";
+      if (rawVal.length === 0 || rawVal === REDACTED_PLACEHOLDER || rawVal === "***") {
+        return full;
+      }
+      if (dblVal !== undefined) {
+        return `${lead}${flag}${sep}"${REDACTED_PLACEHOLDER}"`;
+      }
+      if (sglVal !== undefined) {
+        return `${lead}${flag}${sep}'${REDACTED_PLACEHOLDER}'`;
+      }
+      return `${lead}${flag}${sep}${REDACTED_PLACEHOLDER}`;
+    },
+  );
 
   out = out.replace(
     SENSITIVE_KV_LINE_PATTERN,
@@ -506,19 +633,36 @@ export function redactEnvMap(vars: Readonly<Record<string, string>>): {
  */
 export function redactCommandDisplay(command: string, args: readonly string[]): string {
   const parts: string[] = [redactTextLine(command)];
-  let redactNextArg = false;
+  let redactNextArg: "secret" | "userpass" | null = null;
 
   for (const arg of args) {
-    if (redactNextArg) {
+    if (redactNextArg === "secret") {
       parts.push(REDACTED_PLACEHOLDER);
-      redactNextArg = false;
+      redactNextArg = null;
+      continue;
+    }
+    if (redactNextArg === "userpass") {
+      const pair = redactColonUserPassPair(arg);
+      parts.push(pair.redacted ? pair.value : redactTextLine(arg));
+      redactNextArg = null;
       continue;
     }
 
     const lower = arg.toLowerCase();
-    if (SENSITIVE_CLI_FLAG_NAMES.has(lower)) {
+    if (lower === "-u" || lower === "--user") {
       parts.push(arg);
-      redactNextArg = true;
+      redactNextArg = "userpass";
+      continue;
+    }
+    if (arg.startsWith("-u") && arg.length > 2 && arg.includes(":")) {
+      const pair = redactColonUserPassPair(arg.slice(2));
+      parts.push(pair.redacted ? `-u${pair.value}` : redactTextLine(arg));
+      continue;
+    }
+
+    if (isSensitiveCliFlagName(arg)) {
+      parts.push(arg);
+      redactNextArg = "secret";
       continue;
     }
 
@@ -526,6 +670,13 @@ export function redactCommandDisplay(command: string, args: readonly string[]): 
     if (eqIdx > 0) {
       const lhs = arg.slice(0, eqIdx);
       const rhs = arg.slice(eqIdx + 1);
+      if (lhs.toLowerCase() === "--user" || lhs.toLowerCase() === "-u") {
+        const pair = redactColonUserPassPair(rhs);
+        if (pair.redacted) {
+          parts.push(`${lhs}=${pair.value}`);
+          continue;
+        }
+      }
       const strippedLhs = lhs.replace(/^-+/, "");
       if (isSensitiveEnvKey(strippedLhs) && rhs.length > 0) {
         parts.push(`${lhs}=${REDACTED_PLACEHOLDER}`);
@@ -541,9 +692,10 @@ export function redactCommandDisplay(command: string, args: readonly string[]): 
 
 /**
  * Detects whether a command + argument vector contains inline credentials,
- * sensitive CLI flags (`--password`, `--token`, `--api-key`, `--secret`, etc.),
- * sensitive `KEY=VALUE` pairs, credential-bearing URIs, Bearer/Basic headers,
- * known API token prefixes, or PEM private keys.
+ * sensitive CLI flags (`--password`, `-password`, `--db-password`, `--token`,
+ * `-token`, `--api-key`, `--jwt-secret`, etc.), `curl -u`/`--user` `user:pass`
+ * credentials, sensitive `KEY=VALUE` pairs, credential-bearing URIs,
+ * Authorization headers, known API token prefixes, or PEM private keys.
  *
  * Used by process ledger persistence to ensure processes launched with inline
  * secrets are marked `restartable: false` and NEVER persist `restart_spec`
@@ -564,20 +716,34 @@ export function hasInlineSecretInCommandArgs(command: string, args: readonly str
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? "";
     const lower = arg.toLowerCase();
-    if (SENSITIVE_CLI_FLAG_NAMES.has(lower)) {
+
+    if (lower === "-u" || lower === "--user") {
+      const next = args[i + 1] ?? "";
+      if (redactColonUserPassPair(next).redacted) {
+        return true;
+      }
+      continue;
+    }
+    if (arg.startsWith("-u") && arg.length > 2 && redactColonUserPassPair(arg.slice(2)).redacted) {
+      return true;
+    }
+
+    if (isSensitiveCliFlagName(arg)) {
       return true;
     }
 
     const eqIdx = arg.indexOf("=");
     if (eqIdx > 0) {
-      const lhs = arg.slice(0, eqIdx).replace(/^-+/, "");
+      const lhs = arg.slice(0, eqIdx);
       const rhs = arg.slice(eqIdx + 1);
-      if (isSensitiveEnvKey(lhs) && rhs.length > 0) {
+      if (
+        (lhs.toLowerCase() === "--user" || lhs.toLowerCase() === "-u") &&
+        redactColonUserPassPair(rhs).redacted
+      ) {
         return true;
       }
-    } else if (arg.startsWith("--") && arg.length > 2) {
-      const flagKey = arg.slice(2);
-      if (isSensitiveEnvKey(flagKey)) {
+      const strippedLhs = lhs.replace(/^-+/, "");
+      if (isSensitiveEnvKey(strippedLhs) && rhs.length > 0) {
         return true;
       }
     }

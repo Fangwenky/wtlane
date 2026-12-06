@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { chmod, readFile, unlink } from "node:fs/promises";
+import { chmod, readFile, rename, unlink } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
 import type { ProxyTlsMode } from "../config/constants.js";
 import { writeFileAtomic } from "../utils/atomic-file.js";
-import { ensureStateDir, resolveProxyPidPath, resolveProxySockPath } from "../utils/xdg.js";
+import { redactTextLine } from "../utils/redact.js";
+import {
+  ensureStateDir,
+  resolveProxyPidPath,
+  resolveProxySockPath,
+  XdgPathSecurityError,
+} from "../utils/xdg.js";
 import { BuiltinProxyServer } from "./server.js";
 import type { LoadedTlsCredentials } from "./tls.js";
 import { assertValidUnixSocketPath, type ProxyProtocol } from "./types.js";
@@ -183,19 +190,32 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
 
   let rpcHandler: ProxyUdsRpcHandler | null = null;
   let rpcHandlerPromise: Promise<ProxyUdsRpcHandler> | null = null;
+  let shuttingDown = false;
   const getRpcHandler = (): Promise<ProxyUdsRpcHandler> => {
+    if (shuttingDown) {
+      return Promise.reject(new Error("Proxy daemon is shutting down"));
+    }
     if (rpcHandler) {
       return Promise.resolve(rpcHandler);
     }
     if (!rpcHandlerPromise) {
-      rpcHandlerPromise = import("./uds-rpc.js").then(({ ProxyUdsRpcHandler: RpcCtor }) => {
-        const instance = new RpcCtor({
-          stateDir,
-          getTelemetrySnapshot: () => dataServer.getTelemetrySnapshot(),
+      rpcHandlerPromise = import("./uds-rpc.js")
+        .then(({ ProxyUdsRpcHandler: RpcCtor }) => {
+          const instance = new RpcCtor({
+            stateDir,
+            getTelemetrySnapshot: () => dataServer.getTelemetrySnapshot(),
+          });
+          if (shuttingDown) {
+            instance.close();
+            throw new Error("Proxy daemon is shutting down");
+          }
+          rpcHandler = instance;
+          return instance;
+        })
+        .catch((error) => {
+          rpcHandlerPromise = null;
+          throw error;
         });
-        rpcHandler = instance;
-        return instance;
-      });
     }
     return rpcHandlerPromise;
   };
@@ -211,11 +231,17 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
     const searchParams = new URLSearchParams(qIdx === -1 ? "" : rawUrl.slice(qIdx + 1));
 
+    // Unified readiness gate across ALL control-plane endpoints so no caller can
+    // interact with the daemon before socket chmod(0o600) + startup finishes.
+    if (!ready) {
+      const extraHeaders = pathname.startsWith("/rpc/")
+        ? { [PROXY_UDS_RPC_VERSION_HEADER]: PROXY_UDS_RPC_VERSION }
+        : undefined;
+      writeJsonResponse(res, 503, { ok: false, error: "starting" }, extraHeaders);
+      return;
+    }
+
     if (method === "GET" && pathname === "/health") {
-      if (!ready) {
-        writeJsonResponse(res, 503, { ok: false, error: "starting" });
-        return;
-      }
       writeJsonResponse(res, 200, {
         ok: true,
         pid: process.pid,
@@ -283,8 +309,15 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
           return;
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        writeJsonResponse(res, 400, { ok: false, error: message }, rpcHeaders);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const safeMessage = redactTextLine(rawMessage);
+        const isClientError = error instanceof XdgPathSecurityError;
+        writeJsonResponse(
+          res,
+          isClientError ? 400 : 500,
+          { ok: false, error: safeMessage },
+          rpcHeaders,
+        );
         return;
       }
     }
@@ -341,6 +374,7 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     void handleControlRequest(req, res);
   });
 
+  let pendingTempSockPath: string | null = null;
   try {
     const pidMeta: ProxyPidMetadata = {
       pid: process.pid,
@@ -354,24 +388,54 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     };
     await writeFileAtomic(pidPath, `${JSON.stringify(pidMeta, null, 2)}\n`, { mode: 0o600 });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        controlServer.removeListener("listening", onListening);
-        reject(error);
-      };
-      const onListening = (): void => {
-        controlServer.removeListener("error", onError);
-        resolve();
-      };
-      controlServer.once("error", onError);
-      controlServer.once("listening", onListening);
-      // Control plane strictly binds Unix Domain Socket only — never TCP.
-      controlServer.listen(sockPath);
-    });
+    // Bind socket with restrictive umask(0o177) so it is created 0o600 from the
+    // first syscall, and atomically rename from a sibling temp socket whenever the
+    // temp path fits within POSIX sun_path limits.
+    const maxSunPathBytes = process.platform === "darwin" ? 100 : 104;
+    const tempSockCandidate = path.join(
+      stateDir,
+      `.p.${process.pid}.${randomUUID().slice(0, 6)}.s`,
+    );
+    const useAtomicRename =
+      process.platform !== "win32" &&
+      Buffer.byteLength(tempSockCandidate, "utf8") <= maxSunPathBytes;
+    const bindPath = useAtomicRename ? tempSockCandidate : sockPath;
+    if (useAtomicRename) {
+      pendingTempSockPath = bindPath;
+    }
 
-    await chmod(sockPath, 0o600);
+    const previousUmask = typeof process.umask === "function" ? process.umask(0o177) : null;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          controlServer.removeListener("listening", onListening);
+          reject(error);
+        };
+        const onListening = (): void => {
+          controlServer.removeListener("error", onError);
+          resolve();
+        };
+        controlServer.once("error", onError);
+        controlServer.once("listening", onListening);
+        // Control plane strictly binds Unix Domain Socket only — never TCP.
+        controlServer.listen(bindPath);
+      });
+    } finally {
+      if (previousUmask !== null) {
+        process.umask(previousUmask);
+      }
+    }
+
+    await chmod(bindPath, 0o600);
+    if (useAtomicRename) {
+      await rename(bindPath, sockPath);
+      pendingTempSockPath = null;
+    }
     ready = true;
   } catch (error) {
+    if (pendingTempSockPath) {
+      await unlink(pendingTempSockPath).catch(() => {});
+    }
     await dataServer.closeGracefully(500).catch(() => {});
     controlServer.close();
     await cleanupOwnedFiles();
@@ -416,11 +480,15 @@ export async function startProxyDaemon(options: ProxyDaemonOptions): Promise<Run
     if (shutdownPromise) {
       return shutdownPromise;
     }
+    shuttingDown = true;
     shutdownPromise = (async () => {
       log(`Shutting down built-in proxy (${reason})...`);
       process.off("SIGTERM", onSigTerm);
       process.off("SIGINT", onSigInt);
       rpcHandler?.close();
+      if (rpcHandlerPromise) {
+        await rpcHandlerPromise.then((h) => h.close()).catch(() => {});
+      }
 
       await Promise.all([dataServer.closeGracefully(drainTimeoutMs), closeControlServer()]);
       await cleanupOwnedFiles();
@@ -471,7 +539,7 @@ export async function runProxyDaemonCli(argv: readonly string[]): Promise<void> 
   }
 
   if (mode === "proc-daemon") {
-    const { runProcDaemonCli } = await import("../core/process-manager.js");
+    const { runProcDaemonCli } = await import("../core/proc-daemon-runtime.js");
     await runProcDaemonCli();
     return;
   }

@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, open, readFile, unlink } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   DEFAULT_CHAIN_RELAY_PORT,
   DEFAULT_PROXY_PORT,
@@ -42,6 +43,9 @@ import {
   type ResolvedProxyRoute,
   type ResolveRouteInput,
 } from "./types.js";
+import { verifySecureUdsSocket } from "./uds-rpc.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface ProxyHealthResponse {
   readonly ok: boolean;
@@ -103,23 +107,67 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
+async function isLikelyProxyDaemonProcess(pid: number, expectedStateDir: string): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    let cmdline = "";
+    if (process.platform === "linux") {
+      const raw = await readFile(`/proc/${pid}/cmdline`, "utf8");
+      cmdline = raw.replace(/\0+/g, " ");
+    } else if (process.platform === "darwin") {
+      const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "command="], {
+        timeout: 1_500,
+      });
+      cmdline = stdout.trim();
+    } else {
+      return true;
+    }
+    if (!cmdline) {
+      return false;
+    }
+    return (
+      cmdline.includes("proxy-daemon") ||
+      cmdline.includes("__proxy-daemon") ||
+      cmdline.includes("daemon-entry") ||
+      cmdline.includes(expectedStateDir)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Performs an HTTP request strictly over a local Unix Domain Socket (`socketPath`).
+ * Performs an HTTP request strictly over a verified local Unix Domain Socket (`socketPath`).
  */
-export function requestProxyUds<T>(
+export async function requestProxyUds<T>(
   socketPath: string,
   method: "GET" | "POST",
   requestPath: string,
   timeoutMs = 2_000,
 ): Promise<{ statusCode: number; body: T }> {
+  const verification = await verifySecureUdsSocket(path.dirname(socketPath), socketPath);
+  if (!verification.ok) {
+    throw new ProxyError(
+      "PROXY_DAEMON_UNREACHABLE",
+      `Refusing to connect to insecure or missing proxy control socket ${socketPath}: ${
+        verification.reason ?? "verification failed"
+      }`,
+      { backend: "builtin" },
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
         socketPath,
+        agent: false,
         method,
         path: requestPath,
         headers: {
           Accept: "application/json",
+          Connection: "close",
         },
         timeout: timeoutMs,
       },
@@ -387,7 +435,17 @@ export async function resolveDaemonSpawnSpec(
       };
     }
 
-    // 2. Self-contained CLI bundle (e.g. `dist/cli.js` or single-file test bundle `cli.mjs`)
+    // 2. Sibling CLI bundle (e.g. `dist/cli.js`), checked before `process.argv[1]`
+    //    and `currentFile` so a shared `chunk-*.js` is never invoked as a CLI entry.
+    const siblingCli = path.join(currentDir, "cli.js");
+    if (await fileExists(siblingCli)) {
+      return {
+        command: process.execPath,
+        args: [siblingCli, "__proxy-daemon", ...daemonArgs],
+      };
+    }
+
+    // 3. Self-contained CLI bundle from process.argv[1] (e.g. single-file test bundle `cli.mjs`)
     const entryArg = process.argv[1];
     if (
       entryArg &&
@@ -904,10 +962,34 @@ export class BuiltinProxyBackend implements ProxyBackend {
       async () => {
         const pidMeta = await readProxyPidMetadata(pidPath);
         const health = await queryBuiltinProxyHealth(sockPath, 1_500);
-        const targetPid = health?.pid ?? pidMeta?.pid ?? null;
-        const targetPort = health?.port ?? pidMeta?.port ?? null;
 
-        if (!health && (!pidMeta || !isProcessAlive(pidMeta.pid))) {
+        // Verify ownership before signalling any PID:
+        // - If UDS /health answered (after verifySecureUdsSocket), prefer health.pid
+        //   only when pidMeta agrees or pidMeta is absent.
+        // - If UDS /health is absent, verify pidMeta.pid actually belongs to a wtlane
+        //   proxy daemon before sending SIGTERM/SIGKILL (anti-PID-reuse).
+        const pidMetaVerifiedAlive =
+          pidMeta && isProcessAlive(pidMeta.pid)
+            ? await isLikelyProxyDaemonProcess(pidMeta.pid, stateDir)
+            : false;
+
+        let targetPid: number | null = null;
+        let targetPort: number | null = null;
+        if (health) {
+          if (!pidMeta || health.pid === pidMeta.pid) {
+            targetPid = health.pid;
+            targetPort = health.port;
+          } else if (health.sockPath === sockPath) {
+            // Live verified UDS daemon owns the socket; never kill the mismatched pidMeta PID.
+            targetPid = health.pid;
+            targetPort = health.port;
+          }
+        } else if (pidMeta && pidMetaVerifiedAlive) {
+          targetPid = pidMeta.pid;
+          targetPort = pidMeta.port;
+        }
+
+        if (!health && !pidMetaVerifiedAlive) {
           let cleanedStale = false;
           if (await fileExists(sockPath)) {
             await unlink(sockPath).catch(() => {});

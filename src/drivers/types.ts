@@ -59,6 +59,8 @@ export interface DriverContext {
   readonly slotSize?: number;
   /** Explicit `[ports.services.<name>].env` bindings for child processes such as Docker Compose. */
   readonly portEnvVars?: Readonly<Record<string, string>>;
+  /** Fully rendered workspace environment (available to post-env lifecycle commands). */
+  readonly mergedEnv?: Readonly<Record<string, string>>;
   /** Base environment variables loaded from primary worktree `env.base_files`. */
   readonly baseVars: Readonly<Record<string, string>>;
   /** Host process environment (never dumped directly to `.env` or `registry.json`). */
@@ -141,4 +143,16 @@ export interface StateDriver<
     meta: TMeta | undefined,
     ctx: DriverContext,
   ): Promise<Record<string, StateTemplateValue>>;
+  /**
+   * Optional post-env lifecycle runner (`migrate_cmd` / `seed_cmd`) invoked by
+   * the orchestrator AFTER Sync Join + `deliverEnvFile()` so migrations always
+   * observe the freshly rendered `.env` / `.env.local`.
+   */
+  runLifecycleCommands?(
+    name: string,
+    config: TConfig,
+    meta: TMeta,
+    templateVars: Readonly<Record<string, StateTemplateValue>>,
+    ctx: DriverContext,
+  ): Promise<readonly LifecycleCommandExecution[]>;
 }

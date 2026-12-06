@@ -1,3 +1,3 @@
-import { runProcDaemonCli } from "./process-manager.js";
+import { runProcDaemonCli } from "./proc-daemon-runtime.js";
 
 await runProcDaemonCli();

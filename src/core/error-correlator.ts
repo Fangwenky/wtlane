@@ -8,6 +8,8 @@ export const DEFAULT_ERROR_LOOKBACK_SEC = 300;
 export const DEFAULT_RECENT_ERRORS_LIMIT = 10;
 export const MAX_RECENT_ERRORS_LIMIT = 30;
 export const MAX_STACK_EXCERPT_LINES = 15;
+export const MAX_CORRELATOR_LOG_FILES = 20;
+const MAX_CORRELATOR_CONCURRENCY = 4;
 
 export type CorrelatedErrorKind =
   | "http_5xx_with_stack"
@@ -258,11 +260,12 @@ export function correlateLaneErrors(params: {
 
     for (let idx = 0; idx < recentBlocks.length; idx += 1) {
       const block = recentBlocks[idx];
-      if (!block) {
+      // Require an explicit log timestamp to correlate with an HTTP 5xx record.
+      // Un-timestamped stderr blocks must not falsely pair with 5xx via file mtime.
+      if (!block || block.tsMs === null) {
         continue;
       }
-      const blockTsMs = block.tsMs ?? Date.parse(block.tsIso);
-      const delta = Math.abs(blockTsMs - recTsMs);
+      const delta = Math.abs(block.tsMs - recTsMs);
       if (delta <= correlationWindowMs && delta < bestDelta) {
         bestDelta = delta;
         bestIdx = idx;
@@ -364,44 +367,84 @@ export async function collectAndCorrelateLaneErrors(params: {
   readonly next_tool_hints: readonly string[];
 }> {
   const nowMs = params.nowMs ?? Date.now();
+  const windowSec = Math.max(1, params.windowSec ?? DEFAULT_ERROR_LOOKBACK_SEC);
+  const cutoffMs = nowMs - windowSec * 1_000;
   const tailLines = Math.max(50, params.tailLinesPerLog ?? 300);
   const allBlocks: LogErrorBlock[] = [];
 
-  await Promise.all(
-    params.logSources.map(async (source) => {
-      let lines: readonly string[];
-      let fallbackTsMs = source.mtime_ms ?? nowMs;
+  const inMemorySources: ErrorLogSource[] = [];
+  const diskSources: ErrorLogSource[] = [];
+  for (const source of params.logSources) {
+    if (source.lines !== undefined) {
+      inMemorySources.push(source);
+    } else {
+      diskSources.push(source);
+    }
+  }
 
-      if (source.lines !== undefined) {
-        lines = source.lines;
-      } else {
+  for (const source of inMemorySources) {
+    const blocks = extractLogErrorBlocks({
+      procId: source.proc_id,
+      commandDisplay: source.command_display,
+      alive: source.alive,
+      lines: source.lines ?? [],
+      fallbackTsMs: source.mtime_ms ?? nowMs,
+    });
+    allBlocks.push(...blocks);
+  }
+
+  // Pre-filter disk log files by lstat + mtimeMs >= cutoffMs before reading contents,
+  // cap to newest MAX_CORRELATOR_LOG_FILES, and read with bounded concurrency so
+  // Daemon RSS & disk I/O stay strictly bounded under many exited logs.
+  const statCandidates: Array<{ readonly source: ErrorLogSource; readonly mtimeMs: number }> = [];
+  for (let i = 0; i < diskSources.length; i += MAX_CORRELATOR_CONCURRENCY) {
+    const batch = diskSources.slice(i, i + MAX_CORRELATOR_CONCURRENCY);
+    const results = await Promise.all(
+      batch.map(async (source) => {
+        const st = await lstat(source.log_path).catch(() => null);
+        if (!st || st.isSymbolicLink() || !st.isFile()) {
+          return null;
+        }
+        const mtimeMs = source.mtime_ms ?? st.mtimeMs;
+        if (mtimeMs < cutoffMs) {
+          return null;
+        }
+        return { source, mtimeMs };
+      }),
+    );
+    for (const item of results) {
+      if (item) {
+        statCandidates.push(item);
+      }
+    }
+  }
+
+  statCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const selectedDiskSources = statCandidates.slice(0, MAX_CORRELATOR_LOG_FILES);
+
+  for (let i = 0; i < selectedDiskSources.length; i += MAX_CORRELATOR_CONCURRENCY) {
+    const batch = selectedDiskSources.slice(i, i + MAX_CORRELATOR_CONCURRENCY);
+    await Promise.all(
+      batch.map(async ({ source, mtimeMs }) => {
         try {
-          const [tailRes, st] = await Promise.all([
-            readTailLines(source.log_path, tailLines),
-            lstat(source.log_path).catch(() => null),
-          ]);
+          const tailRes = await readTailLines(source.log_path, tailLines);
           if (!tailRes.exists || tailRes.lines.length === 0) {
             return;
           }
-          lines = tailRes.lines;
-          if (st && !st.isSymbolicLink() && st.isFile()) {
-            fallbackTsMs = st.mtimeMs;
-          }
+          const blocks = extractLogErrorBlocks({
+            procId: source.proc_id,
+            commandDisplay: source.command_display,
+            alive: source.alive,
+            lines: tailRes.lines,
+            fallbackTsMs: mtimeMs,
+          });
+          allBlocks.push(...blocks);
         } catch {
-          return;
+          // Ignore unreadable / racing log files.
         }
-      }
-
-      const blocks = extractLogErrorBlocks({
-        procId: source.proc_id,
-        commandDisplay: source.command_display,
-        alive: source.alive,
-        lines,
-        fallbackTsMs,
-      });
-      allBlocks.push(...blocks);
-    }),
-  );
+      }),
+    );
+  }
 
   return correlateLaneErrors({
     telemetryRecords: params.telemetryRecords,

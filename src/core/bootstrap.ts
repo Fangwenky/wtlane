@@ -842,13 +842,23 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
     );
   }
 
-  // Build mandatory exclusion set (base_files, target, .env.wtlane)
+  // Build mandatory exclusion set (base_files, target, .env.wtlane, plus isolated SQLite targets
+  // so concurrent DAG bootstrap copying never collides with SqliteDriver provisioning).
   const extraExcluded = new Set<string>([".env.wtlane"]);
   for (const baseFile of config.env.base_files) {
     extraExcluded.add(normalizeRelPosix(baseFile));
   }
   if (config.env.target) {
     extraExcluded.add(normalizeRelPosix(config.env.target));
+  }
+  for (const stateCfg of Object.values(config.state)) {
+    if (stateCfg.driver === "sqlite" && stateCfg.target) {
+      const normalizedTarget = normalizeRelPosix(stateCfg.target);
+      extraExcluded.add(normalizedTarget);
+      extraExcluded.add(`${normalizedTarget}-wal`);
+      extraExcluded.add(`${normalizedTarget}-shm`);
+      extraExcluded.add(`${normalizedTarget}-journal`);
+    }
   }
 
   // Step 1: Copy ignored files from `.worktreeinclude` (only files matched by `git check-ignore`)

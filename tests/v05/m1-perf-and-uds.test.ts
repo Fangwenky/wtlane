@@ -401,7 +401,7 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
               workspace_id: wsId,
               repo_common_dir: "/tmp/repo/.git",
               slug: "feat-v1",
-              path: "/tmp/repo-feat-v1",
+              worktree_path: "/tmp/repo-feat-v1",
               state: "active",
               slot: 1,
               ports: { app: 43101 },
@@ -485,7 +485,7 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
                 workspace_id: wsId,
                 repo_common_dir: "/tmp/repo/.git",
                 slug: "feat-v2",
-                path: "/tmp/repo-feat-v2",
+                worktree_path: "/tmp/repo-feat-v2",
                 state: "active",
                 slot: 1,
                 ports: { app: 43101 },
@@ -771,7 +771,12 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
       await mkdir(artifactDir, { recursive: true, mode: 0o700 });
 
       const sourceDb = path.join(mainRepo, "dev.db");
-      await writeFile(sourceDb, Buffer.from("SQLite format 3\0test-payload"));
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(sourceDb);
+      db.exec(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('test-payload');",
+      );
+      db.close();
 
       let cliCalled = false;
       const driver = new SqliteDriver({
@@ -894,15 +899,27 @@ describe("v0.5.0 M1 — POSIX sh fast-path, UDS RPC security, concurrent DAG, an
         hidden_template: true,
       });
 
-      // 1. First provision (cache miss): creates wtlane_tpl_* -> sets ALLOW_CONNECTIONS=false ONLY on wtlane_tpl_* -> creates lane DB from wtlane_tpl_*
+      // 1. First provision (cache miss): atomically creates wtlane_tpl_* with ALLOW_CONNECTIONS false
+      // under pg_advisory_lock, then creates lane DB from wtlane_tpl_* (never altering primary DB!).
       await driver.provision("main_pg", pgConfig, ctx);
 
-      const alterStatements = executedSql.filter((s) => s.startsWith("ALTER DATABASE"));
-      expect(alterStatements).toHaveLength(1);
-      expect(alterStatements[0]).toContain("wtlane_tpl_");
-      expect(alterStatements[0]).toContain("ALLOW_CONNECTIONS = false");
+      const lockStatements = executedSql.filter((s) => s.includes("pg_advisory_lock"));
+      const unlockStatements = executedSql.filter((s) => s.includes("pg_advisory_unlock"));
+      expect(lockStatements.length).toBeGreaterThanOrEqual(1);
+      expect(unlockStatements.length).toBe(lockStatements.length);
+
+      const createTplStatements = executedSql.filter(
+        (s) =>
+          s.startsWith("CREATE DATABASE") &&
+          s.includes("wtlane_tpl_") &&
+          s.includes("ALLOW_CONNECTIONS false"),
+      );
+      expect(createTplStatements).toHaveLength(1);
+      expect(createTplStatements[0]).toContain('WITH TEMPLATE "myapp_dev" ALLOW_CONNECTIONS false');
+
       // Primary DB MUST NEVER be altered!
-      expect(alterStatements.every((s) => !s.includes('"myapp_dev"'))).toBe(true);
+      const alterStatements = executedSql.filter((s) => s.startsWith("ALTER DATABASE"));
+      expect(alterStatements).toHaveLength(0);
 
       // 2. Second provision (different lane, cache hit): clones directly from wtlane_tpl_* without touching myapp_dev!
       executedSql.length = 0;

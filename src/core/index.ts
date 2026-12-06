@@ -2,6 +2,7 @@ export {
   type AppendWorkspaceAuditInput,
   type AuditOutcome,
   appendWorkspaceAuditEvent,
+  assertSafeWorkspaceAuditTarget,
   readWorkspaceAuditEvents,
   redactAuditValue,
   type WorkspaceAuditEvent,
@@ -138,6 +139,9 @@ export {
 export {
   assertHiddenTemplateDbAllowed,
   buildHiddenTemplateDbName,
+  buildHiddenTemplateRepoPrefix,
+  cleanupRepoHiddenTemplateDbs,
+  detectPgServerVersionNum,
   dropHiddenTemplateDb,
   type EnsureHiddenTemplateResult,
   ensureHiddenTemplateDb,

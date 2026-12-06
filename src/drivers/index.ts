@@ -33,6 +33,7 @@ export {
   DockerComposeDriver,
   type DockerComposeDriverOptions,
   formatComposeFinding,
+  hasComposeHotBypassArgs,
   hasComposeManagedHeader,
   isComposeResetSupported,
   isComposeVersionSupported,

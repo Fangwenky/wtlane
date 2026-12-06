@@ -92,7 +92,7 @@ async function execGit(args: readonly string[], cwd: string): Promise<string> {
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
     });
-    return stdout.trim();
+    return stdout.replace(/(?:\r?\n)+$/, "");
   } catch (error) {
     const stderr =
       typeof error === "object" && error !== null && "stderr" in error
@@ -134,10 +134,13 @@ export function parseWorktreeListPorcelain(output: string): GitWorktreeEntry[] {
     let prunable = false;
 
     for (const rawLine of block.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line.startsWith("worktree ")) {
-        worktreePath = line.slice("worktree ".length).trim();
-      } else if (line.startsWith("HEAD ")) {
+      const noCr = rawLine.replace(/\r$/, "");
+      if (noCr.startsWith("worktree ")) {
+        worktreePath = noCr.slice("worktree ".length);
+        continue;
+      }
+      const line = noCr.trim();
+      if (line.startsWith("HEAD ")) {
         const sha = line.slice("HEAD ".length).trim();
         head = sha.length > 0 && !/^0+$/.test(sha) ? sha : null;
       } else if (line.startsWith("branch ")) {
@@ -307,7 +310,7 @@ export async function detectWorktree(targetPath?: string): Promise<WorktreeInfo>
 
   const revLines = revParseCombined
     .split(/\r?\n/)
-    .map((line) => line.trim())
+    .map((line) => line.replace(/\r$/, ""))
     .filter((line) => line.length > 0);
   const rawTopLevel = revLines[0] ?? cwd;
   const rawCommonDir = revLines[1] ?? ".git";

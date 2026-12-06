@@ -94,10 +94,16 @@ jobs:
           test -n "$TARBALL"
           TARBALL_FILES="$(tar -tzf "$TARBALL")"
           grep -Fxq 'package/dist/cli.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/dist/hook-fast.js' <<< "$TARBALL_FILES"
           grep -Fxq 'package/dist/proxy-daemon.js' <<< "$TARBALL_FILES"
+          grep -Fxq 'package/dist/proc-daemon.js' <<< "$TARBALL_FILES"
           grep -Fxq 'package/skills/wtlane/SKILL.md' <<< "$TARBALL_FILES"
           grep -Fxq 'package/README.md' <<< "$TARBALL_FILES"
           grep -Fxq 'package/LICENSE' <<< "$TARBALL_FILES"
+          if grep -Eq '^package/assets/' <<< "$TARBALL_FILES"; then
+            echo "Unexpected package/assets/ found in npm tarball!" >&2
+            exit 1
+          fi
 
           cd "$SMOKE_DIR"
           npm init -y >/dev/null
@@ -122,7 +128,16 @@ jobs:
             if (lines.length !== 2) throw new Error(`Expected 2 MCP responses, got ${lines.length}`);
             if (lines[0].id !== 1 || lines[0].result?.serverInfo?.name !== "wtlane") throw new Error("Bad initialize response");
             const names = (lines[1].result?.tools ?? []).map((t) => t.name).sort();
-            const expected = ["wtlane_doctor", "wtlane_env", "wtlane_routes", "wtlane_status"];
+            const expected = [
+              "wtlane_doctor",
+              "wtlane_env",
+              "wtlane_logs",
+              "wtlane_ps",
+              "wtlane_recent_errors",
+              "wtlane_routes",
+              "wtlane_status",
+              "wtlane_traffic",
+            ];
             if (JSON.stringify(names) !== JSON.stringify(expected)) throw new Error(`Unexpected tools: ${JSON.stringify(names)}`);
           ' "$MCP_OUT"
 

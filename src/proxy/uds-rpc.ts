@@ -1,5 +1,5 @@
 import { type FSWatcher, watch } from "node:fs";
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -19,7 +19,7 @@ import {
   type ProcessIdentityRecord,
 } from "../core/pid-guard.js";
 import type { Registry, WorkspaceRegistryEntry } from "../core/registry-schema.js";
-import { redactText, redactTextLine } from "../utils/redact.js";
+import { hasInlineSecretInCommandArgs, redactText, redactTextLine } from "../utils/redact.js";
 import {
   assertValidProcId,
   assertValidWorkspaceId,
@@ -38,6 +38,8 @@ export const UDS_RPC_VERSION_HEADER = "x-wtlane-rpc-version" as const;
 export const DEFAULT_UDS_RPC_TIMEOUT_MS = 300;
 export const DEFAULT_PORT_PROBE_CACHE_TTL_MS = 1_500;
 export const DEFAULT_FS_WATCH_DEBOUNCE_MS = 100;
+export const DEFAULT_NO_WATCH_REGISTRY_TTL_MS = 1_000;
+export const MAX_UDS_RPC_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 export interface UdsSocketVerificationResult {
   readonly ok: boolean;
@@ -117,6 +119,38 @@ export async function verifySecureUdsSocket(
       };
     }
 
+    // Walk canonical ancestors of stateDir to guard against untrusted writable
+    // parent directories (e.g., world-writable without sticky bit or foreign owner)
+    // that could allow another local user to swap stateDir with a symlink.
+    if (process.platform !== "win32" && expectedUid !== null) {
+      let ancestor = path.dirname(realDir);
+      const seen = new Set<string>();
+      while (ancestor && !seen.has(ancestor)) {
+        seen.add(ancestor);
+        const ancStat = await lstat(ancestor);
+        const ownedBySelfOrRoot = ancStat.uid === expectedUid || ancStat.uid === 0;
+        const isWorldWritable = (ancStat.mode & 0o002) !== 0;
+        const hasStickyBit = (ancStat.mode & 0o1000) !== 0;
+        if (!ownedBySelfOrRoot && !hasStickyBit) {
+          return {
+            ok: false,
+            reason: `Ancestor directory "${ancestor}" uid (${ancStat.uid}) is neither current uid (${expectedUid}) nor root`,
+          };
+        }
+        if (isWorldWritable && !hasStickyBit) {
+          return {
+            ok: false,
+            reason: `Ancestor directory "${ancestor}" is world-writable without sticky bit (mode 0o${(ancStat.mode & 0o7777).toString(8)})`,
+          };
+        }
+        const next = path.dirname(ancestor);
+        if (next === ancestor) {
+          break;
+        }
+        ancestor = next;
+      }
+    }
+
     return { ok: true };
   } catch (error) {
     if (isErrnoException(error) && error.code === "ENOENT") {
@@ -163,12 +197,51 @@ export async function readRegistryLite(stateDir: string): Promise<Registry> {
 
   const obj = parsed as {
     version: 1;
-    workspaces: Record<string, WorkspaceRegistryEntry>;
+    workspaces: Record<string, unknown>;
     updated_at?: string;
   };
+  const sanitizedWorkspaces: Record<string, WorkspaceRegistryEntry> = {};
+  for (const [key, rawEntry] of Object.entries(obj.workspaces)) {
+    if (
+      key === "__proto__" ||
+      key === "constructor" ||
+      key === "prototype" ||
+      typeof rawEntry !== "object" ||
+      rawEntry === null ||
+      Array.isArray(rawEntry)
+    ) {
+      continue;
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    if (
+      typeof entry.workspace_id !== "string" ||
+      !WORKSPACE_ID_PATTERN.test(entry.workspace_id) ||
+      typeof entry.worktree_path !== "string" ||
+      entry.worktree_path.length === 0 ||
+      /[\0\r\n]/.test(entry.worktree_path) ||
+      typeof entry.slug !== "string" ||
+      typeof entry.repo_common_dir !== "string" ||
+      entry.repo_common_dir.length === 0 ||
+      /[\0\r\n]/.test(entry.repo_common_dir) ||
+      typeof entry.slot !== "number" ||
+      !Number.isInteger(entry.slot) ||
+      typeof entry.ports !== "object" ||
+      entry.ports === null ||
+      Array.isArray(entry.ports)
+    ) {
+      continue;
+    }
+    Object.defineProperty(sanitizedWorkspaces, key, {
+      value: rawEntry as WorkspaceRegistryEntry,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
   return {
     version: 1,
-    workspaces: obj.workspaces,
+    workspaces: sanitizedWorkspaces,
     updated_at: typeof obj.updated_at === "string" ? obj.updated_at : new Date().toISOString(),
   };
 }
@@ -180,6 +253,24 @@ interface LiteProcessEntry extends ProcessIdentityRecord {
   readonly cwd: string;
   readonly mode: "foreground" | "daemon";
   readonly log_path: string;
+  readonly restartable: boolean;
+}
+
+function isValidRestartSpecLite(spec: unknown): boolean {
+  if (typeof spec !== "object" || spec === null || Array.isArray(spec)) {
+    return false;
+  }
+  const obj = spec as Record<string, unknown>;
+  if (typeof obj.executable !== "string" || obj.executable.length === 0) {
+    return false;
+  }
+  if (!Array.isArray(obj.args) || !obj.args.every((arg) => typeof arg === "string")) {
+    return false;
+  }
+  if (hasInlineSecretInCommandArgs(obj.executable, obj.args)) {
+    return false;
+  }
+  return true;
 }
 
 async function listWorkspaceProcessEntriesLite(
@@ -251,6 +342,7 @@ async function listWorkspaceProcessEntriesLite(
         mode: obj.mode,
         log_path: obj.log_path,
         started_at: obj.started_at,
+        restartable: obj.restartable !== false && isValidRestartSpecLite(obj.restart_spec),
       });
     } catch {
       // Skip invalid or racing ledger files.
@@ -327,6 +419,8 @@ export interface RpcProcessItem {
   readonly uptime_sec: number | null;
   readonly rss_bytes: number | null;
   readonly command_display: string;
+  readonly restartable: boolean;
+  readonly listening_ports: readonly { readonly service: string; readonly port: number }[];
 }
 
 export interface RpcUnmanagedPortItem {
@@ -375,9 +469,13 @@ export class ProxyUdsRpcHandler {
   private watcher: FSWatcher | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-  private cachedRegistry: { readonly registry: Registry; readonly loadedAtIso: string } | null =
-    null;
-  private readonly procCache = new Map<string, LiteProcessEntry[]>();
+  private cachedRegistry: {
+    readonly registry: Registry;
+    readonly loadedAtIso: string;
+    readonly loadedAtMs: number;
+    readonly mtimeMs: number | null;
+  } | null = null;
+  private cacheGeneration = 0;
   private readonly portProbeCache = new Map<
     number,
     { readonly listening: boolean; readonly checkedAtMs: number }
@@ -400,7 +498,18 @@ export class ProxyUdsRpcHandler {
 
   private startWatcher(): void {
     try {
-      const w = watch(this.stateDir, { persistent: false }, () => {
+      const w = watch(this.stateDir, { persistent: false }, (_eventType, filename) => {
+        if (typeof filename === "string" && filename.length > 0) {
+          const base = path.basename(filename);
+          if (
+            base.endsWith(".log") ||
+            base.endsWith(".lock") ||
+            base === "proxy.sock" ||
+            base === "proxy.pid"
+          ) {
+            return;
+          }
+        }
         this.scheduleInvalidate();
       });
       w.on("error", () => {
@@ -431,8 +540,9 @@ export class ProxyUdsRpcHandler {
   }
 
   invalidateAll(): void {
+    this.cacheGeneration += 1;
     this.cachedRegistry = null;
-    this.procCache.clear();
+    this.portProbeCache.clear();
   }
 
   close(): void {
@@ -454,12 +564,39 @@ export class ProxyUdsRpcHandler {
     readonly registry: Registry;
     readonly loadedAtIso: string;
   }> {
+    const registryPath = resolveRegistryPath({ stateDir: this.stateDir });
     if (this.cachedRegistry) {
-      return this.cachedRegistry;
+      if (this.watcher !== null) {
+        return this.cachedRegistry;
+      }
+      // Watcher unavailable: check registry mtime/TTL so cache never stays permanently stale.
+      const now = Date.now();
+      if (now - this.cachedRegistry.loadedAtMs < DEFAULT_NO_WATCH_REGISTRY_TTL_MS) {
+        const currentMtimeMs = await stat(registryPath)
+          .then((st) => st.mtimeMs)
+          .catch(() => null);
+        if (currentMtimeMs === this.cachedRegistry.mtimeMs) {
+          return this.cachedRegistry;
+        }
+      }
     }
-    const registry = await readRegistryLite(this.stateDir);
-    const loaded = { registry, loadedAtIso: new Date().toISOString() };
-    this.cachedRegistry = loaded;
+
+    const gen = this.cacheGeneration;
+    const [registry, currentMtimeMs] = await Promise.all([
+      readRegistryLite(this.stateDir),
+      stat(registryPath)
+        .then((st) => st.mtimeMs)
+        .catch(() => null),
+    ]);
+    const loaded = {
+      registry,
+      loadedAtIso: new Date().toISOString(),
+      loadedAtMs: Date.now(),
+      mtimeMs: currentMtimeMs,
+    };
+    if (gen === this.cacheGeneration) {
+      this.cachedRegistry = loaded;
+    }
     return loaded;
   }
 
@@ -476,25 +613,63 @@ export class ProxyUdsRpcHandler {
 
   private async filterWorkspaces(
     registry: Registry,
-    cwd: string | null,
-    all: boolean,
+    options: {
+      readonly cwd: string | null;
+      readonly repoCommonDir?: string | null;
+      readonly workspaceId?: string | null;
+      readonly all: boolean;
+    },
   ): Promise<WorkspaceRegistryEntry[]> {
     const entries = Object.values(registry.workspaces);
-    if (all || !cwd) {
+    if (options.all) {
       return entries.sort((a, b) => a.slug.localeCompare(b.slug));
     }
-    let resolvedCwd = path.resolve(cwd);
+
+    if (options.workspaceId && WORKSPACE_ID_PATTERN.test(options.workspaceId)) {
+      return entries
+        .filter((entry) => entry.workspace_id === options.workspaceId)
+        .sort((a, b) => a.slug.localeCompare(b.slug));
+    }
+
+    if (options.repoCommonDir) {
+      let resolvedCommon = path.resolve(options.repoCommonDir);
+      try {
+        resolvedCommon = await realpath(resolvedCommon);
+      } catch {
+        // Keep resolved path.
+      }
+      const byRepo = entries
+        .filter((entry) => entry.repo_common_dir === resolvedCommon)
+        .sort((a, b) => a.slug.localeCompare(b.slug));
+      if (byRepo.length > 0) {
+        return byRepo;
+      }
+    }
+
+    if (!options.cwd) {
+      return entries.sort((a, b) => a.slug.localeCompare(b.slug));
+    }
+    let resolvedCwd = path.resolve(options.cwd);
     try {
       resolvedCwd = await realpath(resolvedCwd);
     } catch {
       // Keep resolved path.
     }
 
-    // Find matching workspace entry by path containment, then scope to same repo_common_dir.
-    const matched = entries.find((entry) => {
+    // Find the longest matching worktree_path prefix (handles nested worktrees
+    // and avoids `..foo` false rejections via exact `..` + path.sep boundary check).
+    let matched: WorkspaceRegistryEntry | null = null;
+    for (const entry of entries) {
       const rel = path.relative(entry.worktree_path, resolvedCwd);
-      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-    });
+      const isContained =
+        rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+      if (!isContained) {
+        continue;
+      }
+      if (!matched || entry.worktree_path.length > matched.worktree_path.length) {
+        matched = entry;
+      }
+    }
     if (!matched) {
       return [];
     }
@@ -506,8 +681,10 @@ export class ProxyUdsRpcHandler {
   async handleStatus(params: URLSearchParams): Promise<RpcStatusResponse> {
     const all = params.get("all") === "1" || params.get("all") === "true";
     const cwd = params.get("cwd");
+    const repoCommonDir = params.get("repo_common_dir");
+    const workspaceId = params.get("workspace_id");
     const { registry, loadedAtIso } = await this.getRegistry();
-    const scoped = await this.filterWorkspaces(registry, cwd, all);
+    const scoped = await this.filterWorkspaces(registry, { cwd, repoCommonDir, workspaceId, all });
 
     const workspaces: RpcStatusWorkspace[] = await Promise.all(
       scoped.map(async (entry) => {
@@ -545,8 +722,10 @@ export class ProxyUdsRpcHandler {
   async handlePs(params: URLSearchParams): Promise<RpcPsResponse> {
     const all = params.get("all") === "1" || params.get("all") === "true";
     const cwd = params.get("cwd");
+    const repoCommonDir = params.get("repo_common_dir");
+    const workspaceId = params.get("workspace_id");
     const { registry } = await this.getRegistry();
-    const scoped = await this.filterWorkspaces(registry, cwd, all);
+    const scoped = await this.filterWorkspaces(registry, { cwd, repoCommonDir, workspaceId, all });
 
     const processes: RpcProcessItem[] = [];
     const unmanagedPorts: RpcUnmanagedPortItem[] = [];
@@ -555,7 +734,6 @@ export class ProxyUdsRpcHandler {
       scoped.map(async (ws) => {
         // Always refresh process directory listing to stay accurate with short-lived daemons.
         const entries = await listWorkspaceProcessEntriesLite(this.stateDir, ws.workspace_id);
-        this.procCache.set(ws.workspace_id, entries);
 
         let hasLiveManaged = false;
         const checked = await Promise.all(
@@ -570,6 +748,16 @@ export class ProxyUdsRpcHandler {
             return { entry, alive: verify.alive, rssBytes, uptimeSec };
           }),
         );
+
+        const listeningPorts: Array<{ service: string; port: number }> = [];
+        await Promise.all(
+          Object.entries(ws.ports).map(async ([service, port]) => {
+            if (await this.isPortListeningCached(port)) {
+              listeningPorts.push({ service, port });
+            }
+          }),
+        );
+        listeningPorts.sort((a, b) => a.service.localeCompare(b.service));
 
         for (const item of checked) {
           if (item.alive) {
@@ -587,23 +775,21 @@ export class ProxyUdsRpcHandler {
             uptime_sec: item.uptimeSec,
             rss_bytes: item.rssBytes,
             command_display: item.entry.command_display,
+            restartable: item.entry.restartable,
+            listening_ports: item.alive ? listeningPorts : [],
           });
         }
 
         if (!hasLiveManaged) {
-          await Promise.all(
-            Object.entries(ws.ports).map(async ([service, port]) => {
-              if (await this.isPortListeningCached(port)) {
-                unmanagedPorts.push({
-                  workspace_id: ws.workspace_id,
-                  slug: ws.slug,
-                  service,
-                  port,
-                  label: "External (unmanaged)",
-                });
-              }
-            }),
-          );
+          for (const { service, port } of listeningPorts) {
+            unmanagedPorts.push({
+              workspace_id: ws.workspace_id,
+              slug: ws.slug,
+              service,
+              port,
+              label: "External (unmanaged)",
+            });
+          }
         }
       }),
     );
@@ -630,6 +816,8 @@ export class ProxyUdsRpcHandler {
     const rawWsId = params.get("workspace_id") ?? "";
     const workspaceId = assertValidWorkspaceId(rawWsId);
     const rawProcId = params.get("proc_id")?.trim() || undefined;
+    // Always validate proc_id up front even when the logs directory does not yet exist.
+    const validatedProcId = rawProcId ? assertValidProcId(rawProcId) : undefined;
     const rawTail = Number.parseInt(params.get("tail") ?? "80", 10);
     const tail = Number.isFinite(rawTail) ? Math.max(1, Math.min(500, rawTail)) : 80;
     const errorsOnly = params.get("errors_only") === "1" || params.get("errors_only") === "true";
@@ -643,7 +831,7 @@ export class ProxyUdsRpcHandler {
         ok: true,
         rpc_version: 1,
         workspace_id: workspaceId,
-        proc_id: rawProcId ?? null,
+        proc_id: validatedProcId ?? null,
         exists: false,
         total_bytes: 0,
         lines: [],
@@ -651,13 +839,21 @@ export class ProxyUdsRpcHandler {
     }
 
     let targetProcId: string | null = null;
-    if (rawProcId) {
-      targetProcId = assertValidProcId(rawProcId);
+    if (validatedProcId) {
+      targetProcId = validatedProcId;
     } else {
-      // Choose latest log file by mtime (preferring live processes).
+      // Choose latest live managed process first, then fall back to newest exited process or log file.
       const entries = await listWorkspaceProcessEntriesLite(this.stateDir, workspaceId);
-      if (entries[0]) {
-        targetProcId = entries[0].proc_id;
+      if (entries.length > 0) {
+        let aliveMatch: string | null = null;
+        for (const entry of entries) {
+          const check = await isTrackedProcessAlive(entry);
+          if (check.alive) {
+            aliveMatch = entry.proc_id;
+            break;
+          }
+        }
+        targetProcId = aliveMatch ?? entries[0]?.proc_id ?? null;
       } else {
         const files = await readdir(realLogsDir).catch(() => []);
         let newest: { procId: string; mtimeMs: number } | null = null;
@@ -841,10 +1037,12 @@ export async function requestUdsRpc<T>(
     const req = http.request(
       {
         socketPath: sockPath,
+        agent: false,
         method: "GET",
         path: requestPath,
         headers: {
           Accept: "application/json",
+          Connection: "close",
         },
         timeout: timeoutMs,
       },
@@ -857,15 +1055,30 @@ export async function requestUdsRpc<T>(
         }
 
         const chunks: Buffer[] = [];
+        let receivedBytes = 0;
+        let ended = false;
         res.on("data", (chunk: Buffer) => {
+          receivedBytes += chunk.byteLength;
+          if (receivedBytes > MAX_UDS_RPC_RESPONSE_BYTES) {
+            req.destroy();
+            res.destroy();
+            finish(null);
+            return;
+          }
           chunks.push(chunk);
         });
         res.on("end", () => {
+          ended = true;
           try {
             const text = Buffer.concat(chunks).toString("utf8").trim();
             const parsed = JSON.parse(text) as T;
             finish(parsed);
           } catch {
+            finish(null);
+          }
+        });
+        res.on("close", () => {
+          if (!ended) {
             finish(null);
           }
         });
@@ -890,11 +1103,23 @@ export async function requestUdsRpc<T>(
 
 export function queryProxyRpcStatus(
   stateDir: string,
-  options: { readonly cwd?: string; readonly all?: boolean; readonly timeoutMs?: number } = {},
+  options: {
+    readonly cwd?: string;
+    readonly repoCommonDir?: string;
+    readonly workspaceId?: string;
+    readonly all?: boolean;
+    readonly timeoutMs?: number;
+  } = {},
 ): Promise<RpcStatusResponse | null> {
   const qs = new URLSearchParams();
   if (options.cwd) {
     qs.set("cwd", options.cwd);
+  }
+  if (options.repoCommonDir) {
+    qs.set("repo_common_dir", options.repoCommonDir);
+  }
+  if (options.workspaceId) {
+    qs.set("workspace_id", options.workspaceId);
   }
   if (options.all) {
     qs.set("all", "1");
@@ -907,11 +1132,23 @@ export function queryProxyRpcStatus(
 
 export function queryProxyRpcPs(
   stateDir: string,
-  options: { readonly cwd?: string; readonly all?: boolean; readonly timeoutMs?: number } = {},
+  options: {
+    readonly cwd?: string;
+    readonly repoCommonDir?: string;
+    readonly workspaceId?: string;
+    readonly all?: boolean;
+    readonly timeoutMs?: number;
+  } = {},
 ): Promise<RpcPsResponse | null> {
   const qs = new URLSearchParams();
   if (options.cwd) {
     qs.set("cwd", options.cwd);
+  }
+  if (options.repoCommonDir) {
+    qs.set("repo_common_dir", options.repoCommonDir);
+  }
+  if (options.workspaceId) {
+    qs.set("workspace_id", options.workspaceId);
   }
   if (options.all) {
     qs.set("all", "1");

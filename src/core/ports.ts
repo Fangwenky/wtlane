@@ -93,7 +93,7 @@ export interface SingleHostPortProbeResult {
   readonly code?: string;
 }
 
-const IPV6_UNSUPPORTED_ERRNO_CODES = new Set(["EAFNOSUPPORT", "EADDRNOTAVAIL"]);
+const IPV6_UNSUPPORTED_ERRNO_CODES = new Set(["EAFNOSUPPORT", "EADDRNOTAVAIL", "EPROTONOSUPPORT"]);
 
 /**
  * Probes whether a TCP port can be bound exclusively on a single host address,
@@ -183,7 +183,8 @@ async function probeAllPorts(
   if (ports.length === 0) {
     return true;
   }
-  const results = await Promise.all(ports.map((port) => probePort(port)));
+  const uniquePorts = Array.from(new Set(ports));
+  const results = await Promise.all(uniquePorts.map((port) => probePort(port)));
   return results.every(Boolean);
 }
 
