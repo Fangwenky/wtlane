@@ -24,6 +24,7 @@ import {
   defaultLifecycleCommandRunner,
   type LifecycleCommandRunner,
 } from "../drivers/lifecycle-cmd.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import { sanitizeDiagnosticText } from "./primary-fuse.js";
 import { type RegistryOptions, readRegistry, updateRegistry } from "./registry.js";
 import { evaluateRepoTrust, TRUST_APPROVAL_HINT } from "./trust.js";
@@ -137,7 +138,7 @@ async function defaultCommandRunner(
 ): Promise<{ readonly stdout: string; readonly stderr: string }> {
   const res = await execFileAsync(command, [...args], {
     ...(options.cwd ? { cwd: options.cwd } : {}),
-    ...(options.env ? { env: options.env } : {}),
+    env: stripDirectiveEnv(options.env ?? process.env),
     encoding: "utf8",
     timeout: options.timeoutMs ?? 120_000,
     maxBuffer: 10 * 1024 * 1024,
@@ -733,7 +734,7 @@ export async function executeTrustedBootstrapHook(params: {
   const res = await runner({
     command: params.command,
     cwd: params.worktree.path,
-    env: params.env,
+    env: stripDirectiveEnv(params.env),
   });
   const durationMs = Math.max(0, Date.now() - startedAt);
 
@@ -990,7 +991,7 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
     commandRunner,
     statFn,
     reflinkCache,
-    env: options.hookEnv ?? hostEnv,
+    env: stripDirectiveEnv(options.hookEnv ?? hostEnv),
     warnings,
   });
 
@@ -1005,7 +1006,7 @@ export async function runBootstrap(options: RunBootstrapOptions = {}): Promise<B
       configSource,
       configPath: resolvedConfigPath,
       repoKey,
-      env: options.hookEnv ?? hostEnv,
+      env: stripDirectiveEnv(options.hookEnv ?? hostEnv),
       registryOptions,
       configDir: options.configDir,
       homeDir: options.homeDir,

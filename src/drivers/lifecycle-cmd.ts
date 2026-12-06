@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import type { StateDriverKind } from "../config/constants.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import { DriverError, type DriverErrorCode } from "./errors.js";
 
 export type LifecycleCommandStep = "migrate_cmd" | "seed_cmd";
@@ -60,7 +61,7 @@ export function defaultLifecycleCommandRunner(
       shellArgs,
       {
         cwd: options.cwd,
-        env: options.env,
+        env: stripDirectiveEnv(options.env),
         encoding: "utf8",
         timeout: options.timeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS,
         maxBuffer: 5 * 1024 * 1024,
@@ -125,7 +126,7 @@ export async function executeDriverLifecycleCommand(
     result = await runner({
       command: params.command,
       cwd: params.cwd,
-      env: params.env,
+      env: stripDirectiveEnv(params.env),
       timeoutMs: params.timeoutMs,
     });
   } catch (error) {

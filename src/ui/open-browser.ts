@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CliError } from "../cli/output.js";
-import { hasControlChars } from "../utils/terminal.js";
+import { hasControlChars, stripDirectiveEnv } from "../utils/terminal.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -178,7 +178,7 @@ async function defaultBrowserExecFile(
   options: { readonly env: NodeJS.ProcessEnv; readonly timeout: number },
 ): Promise<void> {
   await execFileAsync(file, [...args], {
-    env: options.env,
+    env: stripDirectiveEnv(options.env),
     timeout: options.timeout,
     windowsHide: true,
   });
@@ -212,7 +212,7 @@ async function openValidatedUrl(
   options: OpenBrowserOptions = {},
 ): Promise<OpenBrowserResult> {
   const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
+  const env = stripDirectiveEnv(options.env ?? process.env);
   const timeoutMs = options.timeoutMs ?? 3_000;
   const execFn = options.execFileFn ?? defaultBrowserExecFile;
 

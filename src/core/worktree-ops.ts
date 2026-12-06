@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { CliError } from "../cli/output.js";
+import { stripDirectiveEnv } from "../utils/terminal.js";
 import { type DownResult, runDown, runUp, type UpResult } from "./orchestrator.js";
 import { PrimaryFuseError, type PrimaryFuseViolation } from "./primary-fuse.js";
 import type { RegistryOptions } from "./registry.js";
@@ -77,7 +78,7 @@ async function execGitWorktree(
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
-      env: env ?? process.env,
+      env: stripDirectiveEnv(env ?? process.env),
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
     });

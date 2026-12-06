@@ -1039,7 +1039,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               runUpWithPrimaryDbSelfHeal(upOpts, {
                 isTTY: options.isTTY,
                 nonInteractive: Boolean(cmdOpts.nonInteractive),
-                asJson,
+                asJson: Boolean(cmdOpts.json),
                 env: baseEnv,
                 ...(options.stdin ? { stdin: options.stdin } : {}),
                 writeStderr,
@@ -3076,7 +3076,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
               runUpWithPrimaryDbSelfHeal(upOpts, {
                 isTTY: options.isTTY,
                 nonInteractive: Boolean(cmdOpts.nonInteractive),
-                asJson,
+                asJson: Boolean(cmdOpts.json),
                 env: baseEnv,
                 ...(options.stdin ? { stdin: options.stdin } : {}),
                 writeStderr,

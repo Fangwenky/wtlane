@@ -487,7 +487,7 @@ async function execGit(
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
-      env: env ?? process.env,
+      env: stripDirectiveEnv(env ?? process.env),
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -517,7 +517,7 @@ async function gitRefExists(ref: string, cwd: string, env?: NodeJS.ProcessEnv): 
   try {
     await execFileAsync("git", ["show-ref", "--verify", "--quiet", ref], {
       cwd,
-      env: env ?? process.env,
+      env: stripDirectiveEnv(env ?? process.env),
     });
     return true;
   } catch {
@@ -796,6 +796,10 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
       targetWorktreePath = existingByBranch.path;
       options.onProgress?.("worktree", "done");
     } else {
+      if (worktrees.some((wt) => wt.prunable && wt.branch === targetBranch)) {
+        await execGit(["worktree", "prune"], currentWorktree.primaryWorktreePath, env);
+      }
+
       // Do not silently swallow invalid global config TOML syntax errors (ENOENT already returns defaults).
       const globalCfg = await loadGlobalConfig(
         resolveGlobalConfigPath({
@@ -881,7 +885,7 @@ export async function runGo(options: GoOptions): Promise<GoResult> {
         configDir: options.configDir,
         homeDir: options.homeDir,
         registry: registryOpts,
-        env,
+        env: stripDirectiveEnv(env),
         noProxy: Boolean(options.noProxy),
         skipBootstrap: Boolean(options.skipBootstrap),
         nonInteractive: Boolean(options.nonInteractive),

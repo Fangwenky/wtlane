@@ -98,6 +98,9 @@ export function formatPrimaryDbSelfHealPrompt(
  * and treats Ctrl+C (`\x03`), Ctrl+D / EOF (`\x04`), and Esc (`\x1b`) as `"no"`.
  */
 export function parseSelfHealKey(rawChunk: string): SelfHealDecision | null {
+  if (rawChunk.length === 0) {
+    return null;
+  }
   if (rawChunk === "\r" || rawChunk === "\n" || rawChunk === "\r\n") {
     return "yes";
   }
@@ -131,7 +134,11 @@ async function defaultReadSingleKeyDecision(
   stdin: StdinPromptLike,
   writeStderr: (text: string) => void,
 ): Promise<SelfHealDecision> {
-  writeStderr(promptText);
+  try {
+    writeStderr(promptText);
+  } catch {
+    return "no";
+  }
 
   const prevRaw = Boolean(stdin.isRaw);
   const canSetRaw = typeof stdin.setRawMode === "function" && Boolean(stdin.isTTY);
@@ -165,10 +172,14 @@ async function defaultReadSingleKeyDecision(
       try {
         cleanup();
       } finally {
-        if (echo) {
-          writeStderr(`${decision === "yes" ? "y" : decision === "always" ? "a" : "n"}\n`);
-        } else {
-          writeStderr("\n");
+        try {
+          if (echo) {
+            writeStderr(`${decision === "yes" ? "y" : decision === "always" ? "a" : "n"}\n`);
+          } else {
+            writeStderr("\n");
+          }
+        } catch {
+          // Ignore stderr write errors (e.g. EPIPE) so the prompt promise always settles.
         }
         resolve(decision);
       }
@@ -232,7 +243,15 @@ export async function runUpWithPrimaryDbSelfHeal(
   const upFn = selfHealOptions.upRunner ?? runUp;
   const initFn = selfHealOptions.initRunner ?? runInit;
   const env = selfHealOptions.env ?? upOptions.env ?? process.env;
-  const writeStderr = selfHealOptions.writeStderr ?? ((text: string) => process.stderr.write(text));
+  const rawWriteStderr =
+    selfHealOptions.writeStderr ?? ((text: string) => process.stderr.write(text));
+  const writeStderr = (text: string): void => {
+    try {
+      rawWriteStderr(text);
+    } catch {
+      // Ignore stderr write failures (e.g. EPIPE) so control flow never breaks or loses PrimaryFuseError.
+    }
+  };
 
   try {
     return await upFn(upOptions);
@@ -261,7 +280,7 @@ export async function runUpWithPrimaryDbSelfHeal(
       : await defaultReadSingleKeyDecision(
           promptText,
           selfHealOptions.stdin ?? process.stdin,
-          writeStderr,
+          rawWriteStderr,
         );
 
     if (decision === "no") {

@@ -10,7 +10,7 @@ import {
   type OpenBrowserResult,
   openLocalLaneUrlSafely,
 } from "../ui/open-browser.js";
-import { hasControlChars, sanitizeTerminalText } from "../utils/terminal.js";
+import { hasControlChars, sanitizeTerminalText, stripDirectiveEnv } from "../utils/terminal.js";
 import { resolveGlobalConfigPath, type StatePathOptions } from "../utils/xdg.js";
 import { deriveSafeLanePath, recordLaneSwitch, removeLaneFromHistory } from "./go.js";
 import {
@@ -240,7 +240,7 @@ async function execGit(
   try {
     const { stdout, stderr } = await execFileAsync("git", [...args], {
       cwd,
-      env: env ?? process.env,
+      env: stripDirectiveEnv(env ?? process.env),
       encoding: "utf8",
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -325,7 +325,7 @@ async function defaultGhPrMetadataFetcher(
       ["pr", "view", String(prNumber), "--json", "title,url,headRefName,author"],
       {
         cwd,
-        env,
+        env: stripDirectiveEnv(env),
         encoding: "utf8",
         timeout: 5_000,
         maxBuffer: 1024 * 1024,
@@ -359,7 +359,7 @@ async function gitRefExists(ref: string, cwd: string, env?: NodeJS.ProcessEnv): 
   try {
     await execFileAsync("git", ["show-ref", "--verify", "--quiet", ref], {
       cwd,
-      env: env ?? process.env,
+      env: stripDirectiveEnv(env ?? process.env),
     });
     return true;
   } catch {
@@ -485,6 +485,9 @@ async function runPrDone(
   });
 
   const worktrees = await listGitWorktrees(currentWorktree.primaryWorktreePath);
+  if (worktrees.some((wt) => wt.prunable && wt.branch === prBranch)) {
+    await execGit(["worktree", "prune"], currentWorktree.primaryWorktreePath, env);
+  }
   const branchMatch = worktrees.find((wt) => !wt.bare && !wt.prunable && wt.branch === prBranch);
   const pathMatch = worktrees.find(
     (wt) => !wt.bare && !wt.prunable && wt.path === expectedLane.targetPath,
@@ -545,7 +548,7 @@ async function runPrDone(
         configDir: options.configDir,
         homeDir: options.homeDir,
         registry: registryOpts,
-        env,
+        env: stripDirectiveEnv(env),
         keepState: false,
       });
       warnings.push(...downResult.warnings);
@@ -680,7 +683,11 @@ export async function runPr(options: PrOptions): Promise<PrResult> {
 
   const prBranch = `wtlane-pr-${parsed.number}`;
   const ghFetcher = options.ghFetcher ?? defaultGhPrMetadataFetcher;
-  const ghMeta = await ghFetcher(parsed.number, currentWorktree.primaryWorktreePath, env);
+  const ghMeta = await ghFetcher(
+    parsed.number,
+    currentWorktree.primaryWorktreePath,
+    stripDirectiveEnv(env),
+  );
   const metadata: PrMetadata = sanitizeMetadata(
     ghMeta ?? {
       ...(parsed.url ? { url: parsed.url } : {}),
@@ -773,7 +780,7 @@ export async function runPr(options: PrOptions): Promise<PrResult> {
         configDir: options.configDir,
         homeDir: options.homeDir,
         registry: registryOpts,
-        env,
+        env: stripDirectiveEnv(env),
         noProxy: Boolean(options.noProxy),
         skipBootstrap: Boolean(options.skipBootstrap),
         nonInteractive: Boolean(options.nonInteractive),
@@ -818,19 +825,16 @@ export async function runPr(options: PrOptions): Promise<PrResult> {
     primaryRoute?.url ?? (fallbackPort !== undefined ? `http://127.0.0.1:${fallbackPort}/` : null);
 
   const allowedDomains = [globalCfg.config.proxy.domain].filter(Boolean);
-  if (primaryRoute?.hostname) {
-    const parts = primaryRoute.hostname.toLowerCase().split(".");
-    if (parts.length >= 2) {
-      allowedDomains.push(parts.slice(1).join("."));
-    }
-  }
 
   let opened = false;
   if (options.open && previewUrl) {
     const safeUrl = assertSafeLocalLaneUrl(previewUrl, { allowedDomains });
     const openRes = options.openBrowserFn
       ? await options.openBrowserFn(safeUrl)
-      : await openLocalLaneUrlSafely(safeUrl, { env, allowedDomains });
+      : await openLocalLaneUrlSafely(safeUrl, {
+          env: stripDirectiveEnv(env),
+          allowedDomains,
+        });
     opened = openRes.opened;
   }
 

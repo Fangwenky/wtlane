@@ -52,7 +52,7 @@ const RUNNER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   npm: new Set(["-p", "--package", "-w", "--workspace", "-c", "--call"]),
   pnpm: new Set(["--filter", "-F", "--dir", "-C"]),
   yarn: new Set(["--cwd"]),
-  uv: new Set(["--with", "--python", "-p", "--extra", "--group", "--directory", "--project", "-m"]),
+  uv: new Set(["--with", "--python", "-p", "--extra", "--group", "--directory", "--project"]),
   poetry: new Set(["--directory", "-C"]),
 };
 
@@ -94,7 +94,7 @@ const RESERVED_PM_COMMANDS = new Set([
 
 const GENERIC_PORT_FLAG_PATTERN =
   /^(?:--port(?:=.*)?|-p(?:=\d+|\d+)?|--bind(?:=.*)?|--listen(?:=.*)?)$/i;
-const HELP_OR_VERSION_FLAG_PATTERN = /^(?:--help|-h|--version|-V)$/;
+const STRICT_HELP_OR_VERSION_FLAG_PATTERN = /^(?:--help|--version|-V)$/;
 const DJANGO_ADDR_PORT_PATTERN = /^(?:\d{1,5}|(?:\[[^\]]+\]|[^\s:-][^:\s]*):\d{1,5})$/;
 const SHELL_CHAIN_PATTERN = /[;&|><`$()]/;
 const FRAMEWORK_PORT_ENV_KEYS: Readonly<Record<SupportedFramework, readonly string[]>> = {
@@ -157,9 +157,24 @@ function baseCommandName(raw: string): string {
   return base.replace(/\.(?:cmd|exe|bat|ps1|mjs|cjs|js)$/i, "");
 }
 
-function hasHelpOrVersionFlag(args: readonly string[]): boolean {
-  for (const token of args) {
-    if (HELP_OR_VERSION_FLAG_PATTERN.test(token)) {
+function hasHelpOrVersionFlag(
+  args: readonly string[],
+  options?: { readonly shortHIsHost?: boolean },
+): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i] ?? "";
+    if (STRICT_HELP_OR_VERSION_FLAG_PATTERN.test(token)) {
+      return true;
+    }
+    if (token === "-h") {
+      if (options?.shortHIsHost) {
+        // In Flask (`flask run -h 0.0.0.0`), `-h` is `--host <host>`, NOT `--help`.
+        const next = args[i + 1];
+        if (next !== undefined && !next.startsWith("-")) {
+          i += 1;
+          continue;
+        }
+      }
       return true;
     }
   }
@@ -581,7 +596,7 @@ export function resolveFrameworkPortPassthrough(input: FrameworkPortInput): Fram
     };
   }
 
-  if (hasHelpOrVersionFlag(input.args)) {
+  if (hasHelpOrVersionFlag(input.args, { shortHIsHost: true })) {
     return {
       command: input.command,
       args: [...input.args],
@@ -609,6 +624,16 @@ export function resolveFrameworkPortPassthrough(input: FrameworkPortInput): Fram
   // 1. Direct framework command detection
   const directMatch = matchDirectFramework(input.command, input.args, port);
   if (directMatch) {
+    if (directMatch.framework !== "flask" && hasHelpOrVersionFlag(input.args)) {
+      return {
+        command: input.command,
+        args: [...input.args],
+        extraEnv: {},
+        injectedArgs: [],
+        injected: false,
+        skippedReason: "help_or_version",
+      };
+    }
     if (
       directMatch.alreadySpecified ||
       hasFrameworkPortEnvInRecord(directMatch.framework, input.existingEnv)
@@ -660,6 +685,16 @@ export function resolveFrameworkPortPassthrough(input: FrameworkPortInput): Fram
       if (scriptBin) {
         const scriptMatch = matchDirectFramework(scriptBin, scriptArgs, port);
         if (scriptMatch) {
+          if (scriptMatch.framework !== "flask" && hasHelpOrVersionFlag(input.args)) {
+            return {
+              command: input.command,
+              args: [...input.args],
+              extraEnv: {},
+              injectedArgs: [],
+              injected: false,
+              skippedReason: "help_or_version",
+            };
+          }
           const scriptSetsFrameworkPort =
             Boolean(scriptEnvAssignments.PORT) ||
             hasFrameworkPortEnvInRecord(scriptMatch.framework, scriptEnvAssignments);
@@ -698,6 +733,17 @@ export function resolveFrameworkPortPassthrough(input: FrameworkPortInput): Fram
         }
       }
     }
+  }
+
+  if (hasHelpOrVersionFlag(input.args)) {
+    return {
+      command: input.command,
+      args: [...input.args],
+      extraEnv: {},
+      injectedArgs: [],
+      injected: false,
+      skippedReason: "help_or_version",
+    };
   }
 
   // 3. Fallback for Express / Fastify / Go / generic servers:

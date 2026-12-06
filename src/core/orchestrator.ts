@@ -741,7 +741,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
               slotSize: config.ports.slot_size,
               portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
               baseVars,
-              hostEnv,
+              hostEnv: stripDirectiveEnv(hostEnv),
               registry: registryView,
               existingMeta,
               reservedMeta,
@@ -826,9 +826,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             homeDir: options.homeDir,
             repoKey,
             existingBootstrappedAt: originalEntry?.bootstrapped_at,
-            hookEnv: hostEnv,
+            hookEnv: stripDirectiveEnv(hostEnv),
             registry: registryOptions,
-            env: hostEnv,
+            env: stripDirectiveEnv(hostEnv),
             skipRegistryWrite: true,
             phaseAOnly: true,
           })
@@ -947,9 +947,9 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             portsPool: config.ports.pool,
             slotSize: config.ports.slot_size,
             portEnvVars: buildPortEnvVars(config, reservedAllocation.ports),
-            mergedEnv: rendered.mergedVars,
+            mergedEnv: stripDirectiveEnv(rendered.mergedVars),
             baseVars,
-            hostEnv,
+            hostEnv: stripDirectiveEnv(hostEnv),
             registry: registryView,
             existingMeta: target.meta,
             artifactStorage,
@@ -984,7 +984,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
             configSource,
             configPath,
             repoKey,
-            env: { ...hostEnv, ...rendered.mergedVars },
+            env: stripDirectiveEnv({ ...hostEnv, ...rendered.mergedVars }),
             registryOptions,
             configDir: options.configDir,
             homeDir: options.homeDir,
@@ -1123,7 +1123,7 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
         configSource,
         configPath,
         repoKey,
-        env: { ...hostEnv, ...committedRendered.mergedVars },
+        env: stripDirectiveEnv({ ...hostEnv, ...committedRendered.mergedVars }),
         registryOptions,
         configDir: options.configDir,
         homeDir: options.homeDir,
@@ -1273,7 +1273,7 @@ export async function runDown(options: DownOptions = {}): Promise<DownResult> {
         configSource: resolved.configSource,
         configPath: resolved.configPath,
         repoKey: resolved.repoKey,
-        env: hostEnv,
+        env: stripDirectiveEnv(hostEnv),
         registryOptions,
         configDir: options.configDir,
         homeDir: options.homeDir,
@@ -2011,7 +2011,7 @@ export async function prepareExecContext(
     homeDir: options.homeDir,
     env: hostEnv,
   });
-  const { config, configSource } = resolved;
+  let { config, configSource } = resolved;
   const hostStringEnv = extractStringEntries(hostEnv);
   const registryOptions: RegistryOptions = {
     env: hostEnv,
@@ -2055,6 +2055,17 @@ export async function prepareExecContext(
     renderedEnv = upResult.env;
     priorWarnings = upResult.warnings;
     autoUpped = true;
+
+    // Refresh effective config after auto-up because interactive TTY self-healing
+    // may have written a sidecar or repo wtlane.toml during upFn().
+    const refreshed = await resolveEffectiveConfig(worktree, {
+      configPath: options.configPath,
+      configDir: options.configDir,
+      homeDir: options.homeDir,
+      env: hostEnv,
+    });
+    config = refreshed.config;
+    configSource = refreshed.configSource;
   } else {
     const envResult = await runEnv({
       worktreePath: worktree.path,
