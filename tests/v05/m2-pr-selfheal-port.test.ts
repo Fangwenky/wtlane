@@ -25,6 +25,7 @@ import {
 } from "../../src/core/pr.js";
 import { PrimaryFuseError } from "../../src/core/primary-fuse.js";
 import { listGitWorktrees } from "../../src/core/worktree.js";
+import { stripAnsiAndControlChars } from "../../src/proxy/telemetry.js";
 import { createNoopProxyManager } from "../helpers/noop-proxy.js";
 
 const execFileAsync = promisify(execFile);
@@ -428,8 +429,8 @@ describe("v0.5.0 M2 — wtlane pr, first-run DB self-healing, and framework port
           },
         ),
       ).rejects.toBeInstanceOf(PrimaryFuseError);
-      expect(capturedPrompt).toContain("[Y/n/a]");
-      expect(capturedPrompt).toContain("DATABASE_URL");
+      expect(stripAnsiAndControlChars(capturedPrompt)).toContain("[Y/n/a]");
+      expect(stripAnsiAndControlChars(capturedPrompt)).toContain("DATABASE_URL");
       expect(stderrNo).toContain("wtlane init --global --auto-isolate");
       // Repo must remain untouched
       expect(existsSync(path.join(mainRepo, "wtlane.toml"))).toBe(false);
