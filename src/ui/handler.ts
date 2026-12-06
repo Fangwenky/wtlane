@@ -7,7 +7,11 @@ import { loadGlobalConfig } from "../config/global-schema.js";
 import { loadWtlaneConfig } from "../config/loader.js";
 import { appendWorkspaceAuditEvent, assertSafeWorkspaceAuditTarget } from "../core/audit.js";
 import { type DoctorOptions, type DoctorResult, runDoctor } from "../core/doctor.js";
-import { collectAndCorrelateLaneErrors, type ErrorLogSource } from "../core/error-correlator.js";
+import {
+  type CorrelatedLaneError,
+  collectAndCorrelateLaneErrors,
+  type ErrorLogSource,
+} from "../core/error-correlator.js";
 import { type GcOptions, type GcResult, runGc } from "../core/gc.js";
 import {
   type FollowRotatingLogHandle,
@@ -28,9 +32,14 @@ import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import {
   listManagedProcessesWithStatus,
   listWorkspaceLogCandidates,
+  type ManagedProcessWithStatus,
 } from "../core/process-manager.js";
 import { readRegistry } from "../core/registry.js";
-import type { ResourceMetadata, WorkspaceRegistryEntry } from "../core/registry-schema.js";
+import type {
+  ResourceMetadata,
+  RouteRegistryEntry,
+  WorkspaceRegistryEntry,
+} from "../core/registry-schema.js";
 import {
   type DeleteSnapshotOptions,
   type DeleteSnapshotResult,
@@ -361,6 +370,89 @@ function formatErrorPackBytes(bytes: number | null): string {
   return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 }
 
+function routeMatchesPathname(pathname: string, routePath: string): boolean {
+  if (routePath === "/") {
+    return true;
+  }
+  const normalized = routePath.endsWith("/") ? routePath.slice(0, -1) : routePath;
+  return pathname === normalized || pathname.startsWith(`${normalized}/`);
+}
+
+function selectErrorPackRoute(
+  routes: Readonly<Record<string, RouteRegistryEntry>>,
+  errHttp: { readonly service?: string; readonly pathname?: string } | undefined,
+): RouteRegistryEntry | undefined {
+  const routeEntries = Object.entries(routes);
+  const primaryRoute = routeEntries[0]?.[1];
+  if (!primaryRoute || !errHttp) {
+    return primaryRoute;
+  }
+
+  const targetService = errHttp.service?.trim().toLowerCase() ?? "";
+  const targetPathname = errHttp.pathname ?? "";
+
+  if (targetService.length > 0) {
+    const serviceMatches = routeEntries
+      .filter(
+        ([routeKey, route]) =>
+          routeKey.toLowerCase() === targetService ||
+          route.service.toLowerCase() === targetService ||
+          route.host.toLowerCase() === targetService ||
+          route.subdomain?.toLowerCase() === targetService,
+      )
+      .map(([, route]) => route);
+
+    if (serviceMatches.length > 0) {
+      if (targetPathname.length > 0) {
+        const pathMatches = serviceMatches
+          .filter((route) => routeMatchesPathname(targetPathname, route.path))
+          .sort((a, b) => b.path.length - a.path.length);
+        if (pathMatches[0]) {
+          return pathMatches[0];
+        }
+      }
+      return serviceMatches[0];
+    }
+  }
+
+  if (targetPathname.length > 0) {
+    const pathMatches = routeEntries
+      .map(([, route]) => route)
+      .filter((route) => route.path !== "/" && routeMatchesPathname(targetPathname, route.path))
+      .sort((a, b) => b.path.length - a.path.length);
+    if (pathMatches[0]) {
+      return pathMatches[0];
+    }
+  }
+
+  return primaryRoute;
+}
+
+function selectErrorPackProcess(
+  trackedProcs: readonly ManagedProcessWithStatus[],
+  correlatedErrors: readonly CorrelatedLaneError[],
+): {
+  readonly tracked: ManagedProcessWithStatus | undefined;
+  readonly correlatedProc: CorrelatedLaneError["process"] | undefined;
+} {
+  const latestErr = correlatedErrors[0];
+  const correlatedProc =
+    latestErr?.process ??
+    correlatedErrors.find((e) => e.kind === "process_crash" && e.process !== undefined)?.process ??
+    correlatedErrors.find((e) => e.process !== undefined)?.process;
+
+  if (correlatedProc) {
+    const matchedTracked = trackedProcs.find((p) => p.entry.proc_id === correlatedProc.proc_id);
+    if (matchedTracked) {
+      return { tracked: matchedTracked, correlatedProc };
+    }
+    return { tracked: undefined, correlatedProc };
+  }
+
+  const fallbackTracked = trackedProcs.find((p) => p.alive) ?? trackedProcs[0];
+  return { tracked: fallbackTracked, correlatedProc: undefined };
+}
+
 async function buildLaneErrorPack(params: {
   readonly workspaceId: string;
   readonly entry: WorkspaceRegistryEntry;
@@ -410,19 +502,24 @@ async function buildLaneErrorPack(params: {
 
   const latestErr = correlated.correlated_errors[0];
   const recent5xx = laneTelemetry.filter((r) => r.status >= 500);
-  const primaryRoute = Object.values(entry.routes)[0];
-  const routeUrl = primaryRoute
+  const targetHttp =
+    latestErr?.http ?? correlated.correlated_errors.find((e) => e.http !== undefined)?.http;
+  const matchedRoute = selectErrorPackRoute(entry.routes, targetHttp);
+  const routeUrl = matchedRoute
     ? formatRouteUrl(
-        primaryRoute.proxy_mode === "off" ? "http" : (primaryRoute.protocol ?? "http"),
-        primaryRoute.proxy_mode === "off" ? "127.0.0.1" : primaryRoute.host,
-        primaryRoute.proxy_mode === "off"
-          ? primaryRoute.port
-          : (primaryRoute.proxy_port ?? DEFAULT_PROXY_PORT),
-        latestErr?.http?.pathname ?? primaryRoute.path,
+        matchedRoute.proxy_mode === "off" ? "http" : (matchedRoute.protocol ?? "http"),
+        matchedRoute.proxy_mode === "off" ? "127.0.0.1" : matchedRoute.host,
+        matchedRoute.proxy_mode === "off"
+          ? matchedRoute.port
+          : (matchedRoute.proxy_port ?? DEFAULT_PROXY_PORT),
+        latestErr?.http?.pathname ?? targetHttp?.pathname ?? matchedRoute.path,
       )
     : null;
 
-  const activeProc = trackedProcs.find((p) => p.alive) ?? trackedProcs[0];
+  const { tracked: activeProc, correlatedProc } = selectErrorPackProcess(
+    trackedProcs,
+    correlated.correlated_errors,
+  );
   const procRss = activeProc?.alive
     ? await measurePgidRssBytes(activeProc.entry.pgid).catch(() => null)
     : null;
@@ -456,6 +553,10 @@ async function buildLaneErrorPack(params: {
     headerLines.push(
       `- process: ${redactTextLine(activeProc.entry.command_display)} · pid ${activeProc.entry.pid} · ${activeProc.alive ? "running" : "exited"} · ${formatErrorPackBytes(procRss)}`,
     );
+  } else if (correlatedProc) {
+    headerLines.push(
+      `- process: ${redactTextLine(correlatedProc.command_display)} · ${correlatedProc.alive ? "running" : "exited"} · ${formatErrorPackBytes(null)}`,
+    );
   }
   if (stateSummaries.length > 0) {
     const dbPart = stateSummaries.map((s) => s.summary).join(", ");
@@ -469,7 +570,11 @@ async function buildLaneErrorPack(params: {
   if (latestErr && latestErr.stack_excerpt.length > 0) {
     stderrLines = [...latestErr.stack_excerpt];
   } else if (candidates[0]) {
-    const tail = await readTailLines(candidates[0].logPath, 30).catch((err) => {
+    const preferredProcId = correlatedProc?.proc_id ?? activeProc?.entry.proc_id;
+    const fallbackCandidate =
+      (preferredProcId ? candidates.find((c) => c.procId === preferredProcId) : undefined) ??
+      candidates[0];
+    const tail = await readTailLines(fallbackCandidate.logPath, 30).catch((err) => {
       if (err instanceof XdgPathSecurityError) throw err;
       return {
         exists: false,

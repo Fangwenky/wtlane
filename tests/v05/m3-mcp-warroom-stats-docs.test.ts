@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { access, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -18,6 +18,9 @@ import {
 } from "../../src/cli/receipts.js";
 import { acquireFileLock } from "../../src/core/lock.js";
 import { runUp } from "../../src/core/orchestrator.js";
+import { captureProcessIdentity } from "../../src/core/pid-guard.js";
+import { PROCESS_LEDGER_VERSION, writeProcessLedgerEntry } from "../../src/core/process-ledger.js";
+import { updateRegistry } from "../../src/core/registry.js";
 import { listLaneSnapshots } from "../../src/core/snapshot.js";
 import {
   readWtlaneStats,
@@ -27,7 +30,7 @@ import {
 import { detectWorktree } from "../../src/core/worktree.js";
 import { runHook } from "../../src/hooks/runner.js";
 import { createMcpServer, MCP_RESTORE_TOOL_DEFINITION } from "../../src/mcp/server.js";
-import { createDefaultProxyManager } from "../../src/proxy/index.js";
+import { createDefaultProxyManager, ProxyTelemetryStore } from "../../src/proxy/index.js";
 import {
   createControlTowerHandler,
   generateCspNonce,
@@ -375,10 +378,10 @@ describe("v0.5.0 M3 — MCP --allow-ops (wtlane_snapshot / wtlane_restore)", () 
 });
 
 describe("v0.5.0 M3 — War Room Control Tower (size, gzip, Error Spotlight, Error Pack, Snap APIs)", () => {
-  it("enforces <= 45 KiB UTF-8 and <= 16 KiB gzip across random high-entropy tokens, zero duplicate IDs, and zero CSS collisions", () => {
+  it("enforces <= 45 KiB UTF-8 and <= 16 KiB gzip across 100 random high-entropy tokens, zero duplicate IDs, and zero CSS collisions", () => {
     let maxRaw = 0;
     let maxGz = 0;
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 100; i++) {
       const html = renderControlTowerPage(generateCsrfToken(), generateCspNonce());
       const raw = Buffer.byteLength(html, "utf8");
       const gz = gzipSync(Buffer.from(html, "utf8")).length;
@@ -611,7 +614,10 @@ describe("v0.5.0 M3 — War Room Control Tower (size, gzip, Error Spotlight, Err
       branch: "feat/clean",
       config_source: "repo",
       artifact_storage: "worktree",
-      ports: [],
+      ports: [
+        { service: "web", port: 14201, listening: true, latency_ms: 2 },
+        { service: "worker", port: 14202, listening: false, latency_ms: null },
+      ],
       routes: [],
       states: [{ name: "db", driver: "sqlite", summary: "sqlite:app.sqlite" }],
       processes: [],
@@ -659,6 +665,16 @@ describe("v0.5.0 M3 — War Room Control Tower (size, gzip, Error Spotlight, Err
       (n) => n.tagName === "A" && n.href?.startsWith("cursor://file/"),
     );
     expect(editorAnchor?.href).toBe("cursor://file/tmp/repo/feat-clean");
+    // Idle port pill wraps "idle" in a separate <span class="t3 xs"> flex item so it never glues onto "worker:14202"
+    const idlePill = lrNodes.find((n) => n.tagName === "SPAN" && n.className === "pc t3");
+    expect(idlePill).toBeDefined();
+    expect(idlePill?.childNodes).toHaveLength(3);
+    expect(idlePill?.childNodes[0]?.className).toBe("dt d3");
+    expect(idlePill?.childNodes[1]?.nodeType).toBe(3);
+    expect(idlePill?.childNodes[1]?.textContent).toBe("worker:14202");
+    expect(idlePill?.childNodes[2]?.tagName).toBe("SPAN");
+    expect(idlePill?.childNodes[2]?.className).toBe("t3 xs");
+    expect(idlePill?.childNodes[2]?.textContent).toBe("idle");
     // Footer stats rendered
     expect(healthyHarness.byId.get("ft")?.hidden).toBe(false);
     expect(healthyHarness.byId.get("ft")?.textContent).toContain("Blocked 4 primary-DB writes");
@@ -896,6 +912,246 @@ describe("v0.5.0 M3 — War Room Control Tower (size, gzip, Error Spotlight, Err
       expect(delData.snapshots.some((s) => s.id === snapId)).toBe(false);
     } finally {
       handler.dispose();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("prefers the real 5xx route and offending/crashed process in Error Pack headers on multi-route, multi-process lanes", async () => {
+    const fx = await createSqliteFixture();
+    const linkedWsId = fx.linkedInfo.workspaceId;
+
+    // Register multiple routes: primary "web" route first, secondary "api" route second
+    await updateRegistry(
+      (reg) => {
+        const current = reg.workspaces[linkedWsId];
+        if (!current) return reg;
+        return {
+          ...reg,
+          workspaces: {
+            ...reg.workspaces,
+            [linkedWsId]: {
+              ...current,
+              routes: {
+                web: {
+                  service: "web",
+                  host: "web-multi.localhost",
+                  subdomain: "web-multi",
+                  path: "/",
+                  port: 18100,
+                  proxy_mode: "builtin",
+                  protocol: "http",
+                  proxy_port: 1355,
+                },
+                api: {
+                  service: "api",
+                  host: "api-multi.localhost",
+                  subdomain: "api-multi",
+                  path: "/",
+                  port: 18101,
+                  proxy_mode: "builtin",
+                  protocol: "http",
+                  proxy_port: 1355,
+                },
+              },
+            },
+          },
+        };
+      },
+      { stateDir: fx.stateDir, env: fx.env },
+    );
+
+    const logsDir = path.join(fx.stateDir, "workspaces", linkedWsId, "logs");
+    await mkdir(logsDir, { recursive: true });
+
+    const webProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    const apiProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 10_000)"], {
+      stdio: "ignore",
+      detached: true,
+    });
+    const telemetryStore = new ProxyTelemetryStore();
+
+    let boundPort = 0;
+    const handler = createControlTowerHandler({
+      stateDir: fx.stateDir,
+      configDir: fx.configDir,
+      env: fx.env,
+      cwd: fx.linkedWt,
+      proxyManager: noopProxy,
+      telemetryStore,
+      getAllowedPorts: () => (boundPort > 0 ? [boundPort] : []),
+    });
+    const server = http.createServer((req, res) => {
+      void handler.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    boundPort = port;
+    const host = `127.0.0.1:${port}`;
+
+    try {
+      const webPid = webProc.pid as number;
+      const apiPid = apiProc.pid as number;
+      const [webIdent, apiIdent] = await Promise.all([
+        captureProcessIdentity({
+          pid: webPid,
+          command: process.execPath,
+          args: ["-e", "setInterval(() => {}, 10_000)"],
+        }),
+        captureProcessIdentity({
+          pid: apiPid,
+          command: process.execPath,
+          args: ["-e", "setInterval(() => {}, 10_000)"],
+        }),
+      ]);
+      if (!webIdent || !apiIdent) {
+        throw new Error("Expected live process identities for spawned test processes");
+      }
+
+      const nowMs = Date.now();
+      const errIso = new Date(nowMs).toISOString();
+      const webLogPath = path.join(logsDir, "proc_a_web.log");
+      const apiLogPath = path.join(logsDir, "proc_b_api.log");
+
+      await writeFile(
+        webLogPath,
+        `${JSON.stringify({ ts: errIso, stream: "stdout", line: "web ready on :18100" })}\n`,
+        "utf8",
+      );
+      await writeFile(
+        apiLogPath,
+        `${[
+          JSON.stringify({
+            ts: errIso,
+            stream: "stderr",
+            line: `${errIso} TypeError: Order total cannot be negative`,
+          }),
+          JSON.stringify({
+            ts: errIso,
+            stream: "stderr",
+            line: "    at createOrder (/app/src/orders.ts:42:11)",
+          }),
+        ].join("\n")}\n`,
+        "utf8",
+      );
+
+      await writeProcessLedgerEntry(
+        {
+          version: PROCESS_LEDGER_VERSION,
+          proc_id: "proc_a_web",
+          workspace_id: linkedWsId,
+          pid: webIdent.pid,
+          pgid: webIdent.pgid,
+          platform: webIdent.platform,
+          ...(webIdent.boot_id ? { boot_id: webIdent.boot_id } : {}),
+          ...(webIdent.start_ticks ? { start_ticks: webIdent.start_ticks } : {}),
+          ...(webIdent.lstart_utc ? { lstart_utc: webIdent.lstart_utc } : {}),
+          command_fingerprint: webIdent.command_fingerprint,
+          command_display: "pnpm --filter web dev",
+          cwd: fx.linkedWt,
+          mode: "daemon",
+          log_path: webLogPath,
+          started_at: new Date(nowMs - 10_000).toISOString(),
+        },
+        { stateDir: fx.stateDir, env: fx.env },
+      );
+
+      await writeProcessLedgerEntry(
+        {
+          version: PROCESS_LEDGER_VERSION,
+          proc_id: "proc_b_api",
+          workspace_id: linkedWsId,
+          pid: apiIdent.pid,
+          pgid: apiIdent.pgid,
+          platform: apiIdent.platform,
+          ...(apiIdent.boot_id ? { boot_id: apiIdent.boot_id } : {}),
+          ...(apiIdent.start_ticks ? { start_ticks: apiIdent.start_ticks } : {}),
+          ...(apiIdent.lstart_utc ? { lstart_utc: apiIdent.lstart_utc } : {}),
+          command_fingerprint: apiIdent.command_fingerprint,
+          command_display: "node api-server.js",
+          cwd: fx.linkedWt,
+          mode: "daemon",
+          log_path: apiLogPath,
+          started_at: new Date(nowMs - 5_000).toISOString(),
+        },
+        { stateDir: fx.stateDir, env: fx.env },
+      );
+
+      // Scenario 1: HTTP 500 hits the secondary `api` route and correlates with `proc_b_api`
+      telemetryStore.record({
+        workspace_id: linkedWsId,
+        slug: fx.linkedUp.slug,
+        service: "api",
+        method: "POST",
+        rawUrl: "/v1/orders",
+        status: 500,
+        duration_ms: 87,
+        protocol: "http",
+        now: nowMs,
+      });
+
+      const res1 = await sendHttpRaw({
+        port,
+        method: "GET",
+        path: `/api/lanes/${linkedWsId}/error-pack`,
+        headers: { Host: host, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(res1.status).toBe(200);
+      const pack1 = JSON.parse(res1.body) as { ok: boolean; markdown: string };
+      expect(pack1.ok).toBe(true);
+      expect(pack1.markdown).toContain("- url: http://api-multi.localhost:1355/v1/orders");
+      expect(pack1.markdown).not.toContain("- url: http://web-multi.localhost:1355");
+      expect(pack1.markdown).toContain(`- process: node api-server.js · pid ${apiPid} · running`);
+      expect(pack1.markdown).not.toContain("- process: pnpm --filter web dev");
+
+      // Scenario 2: A newer exited worker crash takes priority over the still-running web process
+      const workerCrashIso = new Date(nowMs + 5_000).toISOString();
+      const workerLogPath = path.join(logsDir, "proc_c_worker.log");
+      await writeFile(
+        workerLogPath,
+        `${JSON.stringify({
+          ts: workerCrashIso,
+          stream: "stderr",
+          line: `${workerCrashIso} FATAL Exited with code 1: worker queue disconnected`,
+        })}\n`,
+        "utf8",
+      );
+      await writeProcessLedgerEntry(
+        {
+          version: PROCESS_LEDGER_VERSION,
+          proc_id: "proc_c_worker",
+          workspace_id: linkedWsId,
+          pid: 999_999,
+          pgid: 999_999,
+          platform: process.platform === "darwin" ? "darwin" : "linux",
+          command_fingerprint: "node",
+          command_display: "node worker.js",
+          cwd: fx.linkedWt,
+          mode: "daemon",
+          log_path: workerLogPath,
+          started_at: new Date(nowMs - 2_000).toISOString(),
+        },
+        { stateDir: fx.stateDir, env: fx.env },
+      );
+
+      const res2 = await sendHttpRaw({
+        port,
+        method: "GET",
+        path: `/api/lanes/${linkedWsId}/error-pack`,
+        headers: { Host: host, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(res2.status).toBe(200);
+      const pack2 = JSON.parse(res2.body) as { ok: boolean; markdown: string };
+      expect(pack2.ok).toBe(true);
+      expect(pack2.markdown).toContain("- process: node worker.js · pid 999999 · exited");
+      expect(pack2.markdown).not.toContain("- process: pnpm --filter web dev");
+    } finally {
+      webProc.kill("SIGKILL");
+      apiProc.kill("SIGKILL");
+      await handler.dispose();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -1456,7 +1712,10 @@ describe("v0.5.0 M3 — Micro-Receipts, Privacy-Free stats.json & Docs/Hard-Boun
       branch: "feat/r1",
       config_source: "repo",
       artifact_storage: "worktree",
-      ports: [],
+      ports: [
+        { service: "web", port: 14201, listening: true, latency_ms: 2 },
+        { service: "worker", port: 14202, listening: false, latency_ms: null },
+      ],
       routes: [],
       states: [{ name: "db", driver: "sqlite", summary: "sqlite:app.sqlite" }],
       processes: [],

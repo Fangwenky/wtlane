@@ -816,7 +816,7 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
     expect(JSON.parse(statsContent).total.orphans_reclaimed).toBeGreaterThanOrEqual(1);
   });
 
-  it("P0-1: restores Postgres schema via 2-phase atomic rename swap (no pre-CREATE SCHEMA) and rolls back cleanly on pg_restore failure", async () => {
+  it("P0-1: restores Postgres schema via pg_namespace check -> RENAME -> CREATE SCHEMA -> pg_restore -> DROP old (and handles missing schema + failure rollback)", async () => {
     const rootDir = await makeTempDir("wtlane-m3-p01-pg-schema-");
     const primaryWt = path.join(rootDir, "repo");
     const linkedWt = path.join(rootDir, "repo-schema");
@@ -895,6 +895,8 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
 
     const events: string[] = [];
     let failRestore = false;
+    let schemaExists = true;
+    let failDropOld = false;
     const pgToolRunner: PgToolRunner = async (file, args) => {
       events.push(`${file}:${args.join(" ")}`);
       if (file === "pg_dump") {
@@ -915,6 +917,12 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
         if (sql.includes("pg_total_relation_size")) {
           return { rows: [{ size_bytes: "2048" }] };
         }
+        if (sql.includes("FROM pg_namespace WHERE nspname = $1")) {
+          return { rows: schemaExists ? [{ "?column?": 1 }] : [] };
+        }
+        if (failDropOld && sql.includes('DROP SCHEMA IF EXISTS "wtlane_old_')) {
+          throw new Error("simulated drop old schema warning");
+        }
         return { rows: [] };
       },
       async end() {},
@@ -931,9 +939,11 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
       pgToolRunner,
     });
 
-    // 1. Success path: advisory lock -> ALTER SCHEMA target RENAME TO old (NO CREATE SCHEMA!) -> pg_restore --schema target -> DROP old -> unlock
+    // 1. Success path (existing schema): lock -> pg_namespace check -> RENAME target->old -> CREATE SCHEMA target -> pg_restore --schema target -> DROP old -> unlock
     events.length = 0;
     failRestore = false;
+    schemaExists = true;
+    failDropOld = false;
     await restoreLaneSnapshot({
       worktreePath: linkedWt,
       target: "schema-good",
@@ -946,24 +956,30 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
     });
 
     const lockIdx = events.findIndex((e) => e.includes("pg_advisory_lock"));
+    const checkNsIdx = events.findIndex((e) => e.includes("FROM pg_namespace WHERE nspname = $1"));
     const renameAsideIdx = events.findIndex((e) =>
       e.includes('ALTER SCHEMA "wtlane_feat_atomic" RENAME TO "wtlane_old_'),
+    );
+    const createSchemaIdx = events.findIndex((e) =>
+      e.includes('CREATE SCHEMA "wtlane_feat_atomic"'),
     );
     const pgRestoreIdx = events.findIndex((e) => e.startsWith("pg_restore:"));
     const dropOldIdx = events.findIndex((e) => e.includes('DROP SCHEMA IF EXISTS "wtlane_old_'));
     const unlockIdx = events.findIndex((e) => e.includes("pg_advisory_unlock"));
 
-    expect(events.some((e) => e.includes('CREATE SCHEMA "wtlane_feat_atomic"'))).toBe(false);
     expect(lockIdx).toBeGreaterThanOrEqual(0);
-    expect(renameAsideIdx).toBeGreaterThan(lockIdx);
-    expect(pgRestoreIdx).toBeGreaterThan(renameAsideIdx);
+    expect(checkNsIdx).toBeGreaterThan(lockIdx);
+    expect(renameAsideIdx).toBeGreaterThan(checkNsIdx);
+    expect(createSchemaIdx).toBeGreaterThan(renameAsideIdx);
+    expect(pgRestoreIdx).toBeGreaterThan(createSchemaIdx);
     expect(events[pgRestoreIdx]).toContain("--schema wtlane_feat_atomic");
     expect(dropOldIdx).toBeGreaterThan(pgRestoreIdx);
     expect(unlockIdx).toBeGreaterThan(dropOldIdx);
 
-    // 2. Failure path: pg_restore throws -> drops partial target + renames oldSchema BACK to targetSchema + unlocks
+    // 2. Failure path (existing schema): pg_restore throws -> drops empty/partial targetSchema + renames oldSchema BACK to targetSchema + unlocks
     events.length = 0;
     failRestore = true;
+    schemaExists = true;
     await expect(
       restoreLaneSnapshot({
         worktreePath: linkedWt,
@@ -985,6 +1001,95 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
     expect(dropPartialIdx).toBeGreaterThan(0);
     expect(rollbackRenameIdx).toBeGreaterThan(dropPartialIdx);
     expect(unlockOnFailIdx).toBeGreaterThan(rollbackRenameIdx);
+
+    // 3. Missing schema path (dropped by a bad migration): skips RENAME, runs CREATE SCHEMA -> pg_restore, no DROP old
+    events.length = 0;
+    failRestore = false;
+    schemaExists = false;
+    await restoreLaneSnapshot({
+      worktreePath: linkedWt,
+      target: "schema-good",
+      skipSafetySnapshot: true,
+      env,
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner,
+    });
+    expect(events.some((e) => e.includes("RENAME TO"))).toBe(false);
+    expect(events.some((e) => e.includes('CREATE SCHEMA "wtlane_feat_atomic"'))).toBe(true);
+    expect(events.some((e) => e.includes('DROP SCHEMA IF EXISTS "wtlane_old_'))).toBe(false);
+
+    // 4. Phase 3 cleanup error never fails an already succeeded restore (surfaces warning instead)
+    events.length = 0;
+    failRestore = false;
+    schemaExists = true;
+    failDropOld = true;
+    const resWithCleanupWarn = await restoreLaneSnapshot({
+      worktreePath: linkedWt,
+      target: "schema-good",
+      skipSafetySnapshot: true,
+      env,
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner,
+    });
+    expect(resWithCleanupWarn.restored.name).toBe("schema-good");
+    expect(resWithCleanupWarn.warnings.some((w) => w.includes("temporary backup schema"))).toBe(
+      true,
+    );
+
+    // 5. Cross-version PG 17+ client -> PG 16 server fallback strips `SET transaction_timeout = 0;` and applies atomically via psql
+    events.length = 0;
+    failRestore = false;
+    schemaExists = true;
+    failDropOld = false;
+    let capturedPsqlInput = "";
+    const crossVersionRunner: PgToolRunner = async (file, args, opts) => {
+      events.push(`${file}:${args.join(" ")}`);
+      if (file === "pg_restore" && args.includes("-d")) {
+        throw new Error(
+          'pg_restore failed: pg_restore: error: could not execute query: ERROR:  unrecognized configuration parameter "transaction_timeout"\nCommand was: SET transaction_timeout = 0;',
+        );
+      }
+      if (file === "pg_restore") {
+        expect(args).toContain("-f");
+        expect(args).toContain("-");
+        return {
+          stdout: [
+            "SET statement_timeout = 0;",
+            "SET transaction_timeout = 0;",
+            "SET client_encoding = 'UTF8';",
+            "CREATE TABLE wtlane_feat_atomic.notes (id int);",
+            "",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (file === "psql") {
+        capturedPsqlInput = opts.input ?? "";
+        expect(opts.env.PGPASSWORD).toBe("secret");
+        expect(opts.env.WTLANE_DIRECTIVE_FILE).toBeUndefined();
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const crossRes = await restoreLaneSnapshot({
+      worktreePath: linkedWt,
+      target: "schema-good",
+      skipSafetySnapshot: true,
+      env: { ...env, WTLANE_DIRECTIVE_FILE: "/tmp/should-not-leak" },
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner: crossVersionRunner,
+    });
+    expect(crossRes.restored.name).toBe("schema-good");
+    expect(events.some((e) => e.startsWith("psql:") && e.includes("--single-transaction"))).toBe(
+      true,
+    );
+    expect(capturedPsqlInput).not.toContain("SET transaction_timeout = 0;");
+    expect(capturedPsqlInput).toContain("CREATE TABLE wtlane_feat_atomic.notes");
   });
 
   it("P0-2: restoring oldest auto-1 when max_auto_snapshots=3 preserves auto-1, saves pre_restore, and prunes only oldest non-protected auto-2", async () => {
