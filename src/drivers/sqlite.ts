@@ -229,7 +229,11 @@ export async function backupSqliteDatabaseSafe(
     }
   }
 
-  if ((await hasNonEmptyWalFile(sourcePath)) || (await pathExists(`${sourcePath}-journal`))) {
+  if (
+    (await hasNonEmptyWalFile(sourcePath)) ||
+    (await pathExists(`${sourcePath}-shm`)) ||
+    (await pathExists(`${sourcePath}-journal`))
+  ) {
     throw new DriverError(
       "SQLITE_WAL_UNSAFE_COPY",
       "sqlite",
@@ -967,7 +971,11 @@ export class SqliteDriver implements StateDriver<SqliteStateConfig, SqliteResour
 
     // Tier 3: Static copy fallback — ONLY allowed when there is NO non-empty `-wal`
     // and NO active rollback `-journal` file.
-    if ((await hasNonEmptyWalFile(sourcePath)) || (await pathExists(`${sourcePath}-journal`))) {
+    if (
+      (await hasNonEmptyWalFile(sourcePath)) ||
+      (await pathExists(`${sourcePath}-shm`)) ||
+      (await pathExists(`${sourcePath}-journal`))
+    ) {
       throw new DriverError(
         "SQLITE_WAL_UNSAFE_COPY",
         "sqlite",

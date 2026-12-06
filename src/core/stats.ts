@@ -297,13 +297,18 @@ export async function readWtlaneStats(options: StatePathOptions = {}): Promise<W
   return parseStatsStore(raw);
 }
 
+export interface RecordStatEventOptions extends StatePathOptions {
+  /** Optional file-lock acquisition timeout in ms (e.g., short 250ms budget for hook deny paths). */
+  readonly lockTimeoutMs?: number;
+}
+
 /**
  * Atomically increments local privacy-free usage counts in `$WTLANE_STATE_DIR/stats.json`
  * (`0o600`, anti-symlink, lock-serialized). Never stores credentials, tokens, or file paths.
  */
 export async function recordWtlaneStatEvent(
   increment: WtlaneStatIncrement,
-  options: StatePathOptions = {},
+  options: RecordStatEventOptions = {},
 ): Promise<{ readonly store: WtlaneStatsStore; readonly summary: WtlaneStatsSummary }> {
   const realStateDir = await ensureStateDir(resolveStateDir(options));
   const statsPath = resolveStatsPath({ ...options, stateDir: realStateDir });
@@ -312,75 +317,82 @@ export async function recordWtlaneStatEvent(
   await assertSafeStatsFile(realStateDir, statsPath);
   await assertSafeLockPath(lockPath);
 
-  const updated = await withFileLock(lockPath, async () => {
-    await assertSafeStatsFile(realStateDir, statsPath);
-    const current = await readWtlaneStats({ ...options, stateDir: realStateDir });
-    const now = increment.now ?? new Date();
-    const monthKey = formatUtcMonth(now);
+  const lockOpts =
+    options.lockTimeoutMs !== undefined ? { timeoutMs: options.lockTimeoutMs } : undefined;
+  const updated = await withFileLock(
+    lockPath,
+    async () => {
+      await assertSafeStatsFile(realStateDir, statsPath);
+      const current = await readWtlaneStats({ ...options, stateDir: realStateDir });
+      const now = increment.now ?? new Date();
+      const monthKey = formatUtcMonth(now);
 
-    const addCounters = (base: WtlaneStatsCounters): WtlaneStatsCounters => ({
-      guard_blocks: base.guard_blocks + sanitizeNonNegativeInt(increment.guard_blocks),
-      fuse_blocks: base.fuse_blocks + sanitizeNonNegativeInt(increment.fuse_blocks),
-      auto_snapshots: base.auto_snapshots + sanitizeNonNegativeInt(increment.auto_snapshots),
-      manual_snapshots: base.manual_snapshots + sanitizeNonNegativeInt(increment.manual_snapshots),
-      snapshots_restored:
-        base.snapshots_restored + sanitizeNonNegativeInt(increment.snapshots_restored),
-      gc_runs: base.gc_runs + sanitizeNonNegativeInt(increment.gc_runs),
-      orphans_reclaimed:
-        base.orphans_reclaimed + sanitizeNonNegativeInt(increment.orphans_reclaimed),
-      ports_reclaimed: base.ports_reclaimed + sanitizeNonNegativeInt(increment.ports_reclaimed),
-      bytes_reclaimed: base.bytes_reclaimed + sanitizeNonNegativeInt(increment.bytes_reclaimed),
-    });
+      const addCounters = (base: WtlaneStatsCounters): WtlaneStatsCounters => ({
+        guard_blocks: base.guard_blocks + sanitizeNonNegativeInt(increment.guard_blocks),
+        fuse_blocks: base.fuse_blocks + sanitizeNonNegativeInt(increment.fuse_blocks),
+        auto_snapshots: base.auto_snapshots + sanitizeNonNegativeInt(increment.auto_snapshots),
+        manual_snapshots:
+          base.manual_snapshots + sanitizeNonNegativeInt(increment.manual_snapshots),
+        snapshots_restored:
+          base.snapshots_restored + sanitizeNonNegativeInt(increment.snapshots_restored),
+        gc_runs: base.gc_runs + sanitizeNonNegativeInt(increment.gc_runs),
+        orphans_reclaimed:
+          base.orphans_reclaimed + sanitizeNonNegativeInt(increment.orphans_reclaimed),
+        ports_reclaimed: base.ports_reclaimed + sanitizeNonNegativeInt(increment.ports_reclaimed),
+        bytes_reclaimed: base.bytes_reclaimed + sanitizeNonNegativeInt(increment.bytes_reclaimed),
+      });
 
-    const existingBucket = current.monthly[monthKey] ?? {
-      month: monthKey,
-      ...createEmptyStatsCounters(),
-    };
-    const nextMonthlyMap: Record<string, WtlaneMonthlyStats> = {
-      ...current.monthly,
-      [monthKey]: {
+      const existingBucket = current.monthly[monthKey] ?? {
         month: monthKey,
-        ...addCounters(existingBucket),
-      },
-    };
+        ...createEmptyStatsCounters(),
+      };
+      const nextMonthlyMap: Record<string, WtlaneMonthlyStats> = {
+        ...current.monthly,
+        [monthKey]: {
+          month: monthKey,
+          ...addCounters(existingBucket),
+        },
+      };
 
-    // Prune oldest monthly buckets beyond 12 months.
-    const sortedMonths = Object.keys(nextMonthlyMap).sort();
-    while (sortedMonths.length > MAX_MONTHLY_BUCKETS) {
-      const oldest = sortedMonths.shift();
-      if (oldest) {
-        delete nextMonthlyMap[oldest];
-      }
-    }
-
-    const nextCold: Record<string, number> = { ...current.last_cold_install_ms };
-    if (
-      increment.repoCommonDir &&
-      increment.coldInstallDurationMs !== undefined &&
-      increment.coldInstallDurationMs > 0
-    ) {
-      const repoHash = hashRepoAnonymousId(increment.repoCommonDir);
-      nextCold[repoHash] = Math.round(increment.coldInstallDurationMs);
-      const keys = Object.keys(nextCold);
-      if (keys.length > MAX_COLD_INSTALL_REPOS) {
-        const dropKey = keys[0];
-        if (dropKey && dropKey !== repoHash) {
-          delete nextCold[dropKey];
+      // Prune oldest monthly buckets beyond 12 months.
+      const sortedMonths = Object.keys(nextMonthlyMap).sort();
+      while (sortedMonths.length > MAX_MONTHLY_BUCKETS) {
+        const oldest = sortedMonths.shift();
+        if (oldest) {
+          delete nextMonthlyMap[oldest];
         }
       }
-    }
 
-    const nextStore: WtlaneStatsStore = {
-      version: STATS_STORE_VERSION,
-      total: addCounters(current.total),
-      monthly: nextMonthlyMap,
-      last_cold_install_ms: nextCold,
-      updated_at: now.toISOString(),
-    };
+      const nextCold: Record<string, number> = { ...current.last_cold_install_ms };
+      if (
+        increment.repoCommonDir &&
+        increment.coldInstallDurationMs !== undefined &&
+        increment.coldInstallDurationMs > 0
+      ) {
+        const repoHash = hashRepoAnonymousId(increment.repoCommonDir);
+        nextCold[repoHash] = Math.round(increment.coldInstallDurationMs);
+        const keys = Object.keys(nextCold);
+        if (keys.length > MAX_COLD_INSTALL_REPOS) {
+          const dropKey = keys[0];
+          if (dropKey && dropKey !== repoHash) {
+            delete nextCold[dropKey];
+          }
+        }
+      }
 
-    await writeFileAtomic(statsPath, `${JSON.stringify(nextStore, null, 2)}\n`, { mode: 0o600 });
-    return nextStore;
-  });
+      const nextStore: WtlaneStatsStore = {
+        version: STATS_STORE_VERSION,
+        total: addCounters(current.total),
+        monthly: nextMonthlyMap,
+        last_cold_install_ms: nextCold,
+        updated_at: now.toISOString(),
+      };
+
+      await writeFileAtomic(statsPath, `${JSON.stringify(nextStore, null, 2)}\n`, { mode: 0o600 });
+      return nextStore;
+    },
+    lockOpts,
+  );
 
   return {
     store: updated,

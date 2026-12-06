@@ -13,8 +13,10 @@ import { readRegistry, updateRegistry } from "../../src/core/registry.js";
 import {
   assertPgSnapDbAllowed,
   cleanupOrphanPgSnapshotDbs,
+  cleanupWorkspaceSnapshots,
   deleteLaneSnapshot,
   listLaneSnapshots,
+  listWorkspaceSnapshotsReadOnly,
   restoreLaneSnapshot,
   saveLaneSnapshot,
 } from "../../src/core/snapshot.js";
@@ -24,6 +26,7 @@ import type {
   PostgresClientFactory,
   PostgresClientLike,
 } from "../../src/drivers/postgres.js";
+import { backupSqliteDatabaseSafe } from "../../src/drivers/sqlite.js";
 import { createDefaultProxyManager } from "../../src/proxy/index.js";
 
 const execFileAsync = promisify(execFile);
@@ -811,5 +814,584 @@ describe("v0.5.0 M3 — Database Time Machine (wtlane snap)", () => {
     await expect(access(orphanSnapDir)).rejects.toThrow();
     const statsContent = await readFile(path.join(sqliteFx.stateDir, "stats.json"), "utf8");
     expect(JSON.parse(statsContent).total.orphans_reclaimed).toBeGreaterThanOrEqual(1);
+  });
+
+  it("P0-1: restores Postgres schema via 2-phase atomic rename swap (no pre-CREATE SCHEMA) and rolls back cleanly on pg_restore failure", async () => {
+    const rootDir = await makeTempDir("wtlane-m3-p01-pg-schema-");
+    const primaryWt = path.join(rootDir, "repo");
+    const linkedWt = path.join(rootDir, "repo-schema");
+    const stateDir = path.join(rootDir, "state");
+    const configDir = path.join(rootDir, "config");
+
+    await mkdir(primaryWt, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(configDir, { recursive: true });
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: primaryWt });
+    await execFileAsync("git", ["config", "user.email", "test@wtlane.dev"], { cwd: primaryWt });
+    await execFileAsync("git", ["config", "user.name", "wtlane-test"], { cwd: primaryWt });
+    await writeFile(
+      path.join(primaryWt, "wtlane.toml"),
+      [
+        "version = 1",
+        "[project]",
+        'name = "pg-schema-atomic"',
+        "[env]",
+        'output_mode = "none"',
+        "[proxy]",
+        'mode = "off"',
+        "[state.db]",
+        'driver = "postgres"',
+        'strategy = "schema"',
+        'prefix = "wtlane_"',
+        'url_env = "DATABASE_URL"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await execFileAsync("git", ["add", "wtlane.toml"], { cwd: primaryWt });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: primaryWt });
+    await execFileAsync("git", ["worktree", "add", linkedWt, "-b", "feat/schema-atomic"], {
+      cwd: primaryWt,
+    });
+
+    const wtInfo = await detectWorktree(linkedWt);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      WTLANE_STATE_DIR: stateDir,
+      WTLANE_CONFIG_DIR: configDir,
+      DATABASE_URL: "postgres://pguser:secret@127.0.0.1:5432/appdb?schema=wtlane_feat_atomic",
+    };
+
+    await updateRegistry(
+      (reg) => ({
+        ...reg,
+        workspaces: {
+          ...reg.workspaces,
+          [wtInfo.workspaceId]: {
+            workspace_id: wtInfo.workspaceId,
+            repo_common_dir: wtInfo.gitCommonDir,
+            worktree_path: wtInfo.path,
+            slug: "feat-atomic",
+            slot: 2,
+            ports: { web: 14020 },
+            resources: {
+              db: {
+                driver: "postgres",
+                kind: "postgres",
+                strategy: "schema",
+                database: "appdb",
+                schema: "wtlane_feat_atomic",
+              },
+            },
+            routes: {},
+            aliases: [],
+            state: "active",
+            updated_at: new Date().toISOString(),
+          },
+        },
+      }),
+      { stateDir, env },
+    );
+
+    const events: string[] = [];
+    let failRestore = false;
+    const pgToolRunner: PgToolRunner = async (file, args) => {
+      events.push(`${file}:${args.join(" ")}`);
+      if (file === "pg_dump") {
+        const fIdx = args.indexOf("-f");
+        if (fIdx >= 0 && args[fIdx + 1]) {
+          await writeFile(args[fIdx + 1] as string, "PGDMP-SCHEMA", "utf8");
+        }
+      }
+      if (file === "pg_restore" && failRestore) {
+        throw new Error("simulated pg_restore failure");
+      }
+      return { stdout: "", stderr: "" };
+    };
+    const mockClient: PostgresClientLike = {
+      async connect() {},
+      async query(sql: string) {
+        events.push(`sql:${sql}`);
+        if (sql.includes("pg_total_relation_size")) {
+          return { rows: [{ size_bytes: "2048" }] };
+        }
+        return { rows: [] };
+      },
+      async end() {},
+    };
+
+    await saveLaneSnapshot({
+      worktreePath: linkedWt,
+      name: "schema-good",
+      kind: "manual",
+      env,
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner,
+    });
+
+    // 1. Success path: advisory lock -> ALTER SCHEMA target RENAME TO old (NO CREATE SCHEMA!) -> pg_restore --schema target -> DROP old -> unlock
+    events.length = 0;
+    failRestore = false;
+    await restoreLaneSnapshot({
+      worktreePath: linkedWt,
+      target: "schema-good",
+      skipSafetySnapshot: true,
+      env,
+      registry: { stateDir, env },
+      configDir,
+      pgClientFactory: () => mockClient,
+      pgToolRunner,
+    });
+
+    const lockIdx = events.findIndex((e) => e.includes("pg_advisory_lock"));
+    const renameAsideIdx = events.findIndex((e) =>
+      e.includes('ALTER SCHEMA "wtlane_feat_atomic" RENAME TO "wtlane_old_'),
+    );
+    const pgRestoreIdx = events.findIndex((e) => e.startsWith("pg_restore:"));
+    const dropOldIdx = events.findIndex((e) => e.includes('DROP SCHEMA IF EXISTS "wtlane_old_'));
+    const unlockIdx = events.findIndex((e) => e.includes("pg_advisory_unlock"));
+
+    expect(events.some((e) => e.includes('CREATE SCHEMA "wtlane_feat_atomic"'))).toBe(false);
+    expect(lockIdx).toBeGreaterThanOrEqual(0);
+    expect(renameAsideIdx).toBeGreaterThan(lockIdx);
+    expect(pgRestoreIdx).toBeGreaterThan(renameAsideIdx);
+    expect(events[pgRestoreIdx]).toContain("--schema wtlane_feat_atomic");
+    expect(dropOldIdx).toBeGreaterThan(pgRestoreIdx);
+    expect(unlockIdx).toBeGreaterThan(dropOldIdx);
+
+    // 2. Failure path: pg_restore throws -> drops partial target + renames oldSchema BACK to targetSchema + unlocks
+    events.length = 0;
+    failRestore = true;
+    await expect(
+      restoreLaneSnapshot({
+        worktreePath: linkedWt,
+        target: "schema-good",
+        skipSafetySnapshot: true,
+        env,
+        registry: { stateDir, env },
+        configDir,
+        pgClientFactory: () => mockClient,
+        pgToolRunner,
+      }),
+    ).rejects.toThrow(/simulated pg_restore failure/i);
+
+    const dropPartialIdx = events.findIndex((e) =>
+      e.includes('DROP SCHEMA IF EXISTS "wtlane_feat_atomic" CASCADE'),
+    );
+    const rollbackRenameIdx = events.findIndex((e) => e.includes('RENAME TO "wtlane_feat_atomic"'));
+    const unlockOnFailIdx = events.findIndex((e) => e.includes("pg_advisory_unlock"));
+    expect(dropPartialIdx).toBeGreaterThan(0);
+    expect(rollbackRenameIdx).toBeGreaterThan(dropPartialIdx);
+    expect(unlockOnFailIdx).toBeGreaterThan(rollbackRenameIdx);
+  });
+
+  it("P0-2: restoring oldest auto-1 when max_auto_snapshots=3 preserves auto-1, saves pre_restore, and prunes only oldest non-protected auto-2", async () => {
+    const fx = await setupSqliteRepoFixture();
+    const linkedDb = path.join(fx.linkedWt, ".wtlane", "app.sqlite");
+
+    // Create 3 rolling auto snapshots with distinct timestamps
+    updateSqliteItems(linkedDb, "auto-state-1");
+    const a1 = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      kind: "auto",
+      trigger: "pre_migrate",
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    updateSqliteItems(linkedDb, "auto-state-2");
+    const a2 = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      kind: "auto",
+      trigger: "pre_migrate",
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    updateSqliteItems(linkedDb, "auto-state-3");
+    const a3 = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      kind: "auto",
+      trigger: "pre_migrate",
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Mutate DB and restore the OLDEST auto snapshot (a1)
+    updateSqliteItems(linkedDb, "current-mutated-state");
+    const a1Id = a1.snapshot?.id as string;
+    const a2Id = a2.snapshot?.id as string;
+    const a3Id = a3.snapshot?.id as string;
+
+    const restored = await restoreLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      target: a1Id,
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+
+    // Target a1 restored cleanly and pre_restore safety snapshot was saved
+    expect(readSqliteItems(linkedDb)).toEqual(["auto-state-1"]);
+    expect(restored.restored.id).toBe(a1Id);
+    expect(restored.safetySnapshot?.trigger).toBe("pre_restore");
+
+    const listed = await listLaneSnapshots({
+      worktreePath: fx.linkedWt,
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+    });
+    const autoIds = listed.snapshots.filter((s) => s.kind === "auto").map((s) => s.id);
+    expect(autoIds).toHaveLength(3);
+    expect(autoIds).toContain(a1Id);
+    expect(autoIds).toContain(a3Id);
+    expect(autoIds).toContain(restored.safetySnapshot?.id);
+    expect(autoIds).not.toContain(a2Id);
+  });
+
+  it("P1-1, P1-3 & P2: cleanupOrphanPgSnapshotDbs connects to postgres (never template1), sweeps wtlane_tmp_* + wtlane_snap_*, and gc --all works outside git repo", async () => {
+    const rootDir = await makeTempDir("wtlane-m3-p11-p13-");
+    const primaryWt = path.join(rootDir, "repo");
+    const linkedWt = path.join(rootDir, "repo-lane");
+    const outsideDir = path.join(rootDir, "outside-git");
+    const stateDir = path.join(rootDir, "state");
+    const configDir = path.join(rootDir, "config");
+
+    await mkdir(primaryWt, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(configDir, { recursive: true });
+    await execFileAsync("git", ["init", "-b", "main"], { cwd: primaryWt });
+    await execFileAsync("git", ["config", "user.email", "test@wtlane.dev"], { cwd: primaryWt });
+    await execFileAsync("git", ["config", "user.name", "wtlane-test"], { cwd: primaryWt });
+    await writeFile(
+      path.join(primaryWt, "wtlane.toml"),
+      [
+        "version = 1",
+        "[project]",
+        'name = "pg-p11"',
+        "[env]",
+        'output_mode = "none"',
+        "[proxy]",
+        'mode = "off"',
+        "[state.db]",
+        'driver = "postgres"',
+        'strategy = "template"',
+        'prefix = "wtlane_"',
+        'url_env = "DATABASE_URL"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await execFileAsync("git", ["add", "wtlane.toml"], { cwd: primaryWt });
+    await execFileAsync("git", ["commit", "-m", "init"], { cwd: primaryWt });
+    await execFileAsync("git", ["worktree", "add", linkedWt, "-b", "feat/pg-p11"], {
+      cwd: primaryWt,
+    });
+
+    const wtInfo = await detectWorktree(linkedWt);
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      WTLANE_STATE_DIR: stateDir,
+      WTLANE_CONFIG_DIR: configDir,
+      DATABASE_URL: "postgres://pguser:secret@127.0.0.1:5432/appdb",
+    };
+    const loadedCfg = await loadWtlaneConfig(path.join(primaryWt, "wtlane.toml"));
+
+    await updateRegistry(
+      (reg) => ({
+        ...reg,
+        workspaces: {
+          ...reg.workspaces,
+          [wtInfo.workspaceId]: {
+            workspace_id: wtInfo.workspaceId,
+            repo_common_dir: wtInfo.gitCommonDir,
+            worktree_path: wtInfo.path,
+            slug: "feat-pg-p11",
+            slot: 1,
+            ports: { web: 14010 },
+            resources: {
+              db: {
+                driver: "postgres",
+                kind: "postgres",
+                strategy: "template",
+                database: "wtlane_pg_p11_lane",
+              },
+            },
+            routes: {},
+            aliases: [],
+            state: "active",
+            updated_at: new Date().toISOString(),
+          },
+        },
+      }),
+      { stateDir, env },
+    );
+
+    const connectedUrls: string[] = [];
+    const droppedSqls: string[] = [];
+    const pgClientFactory: PostgresClientFactory = (connectionString) => {
+      connectedUrls.push(connectionString);
+      return {
+        async connect() {},
+        async query(sql: string) {
+          if (sql.includes("server_version_num")) {
+            return { rows: [{ server_version_num: "150000" }] };
+          }
+          if (sql.includes("FROM pg_database WHERE")) {
+            return {
+              rows: [
+                { datname: "wtlane_snap_deadbeef_11223344" },
+                { datname: "wtlane_tmp_deadbeef_55667788" },
+              ],
+            };
+          }
+          if (sql.includes("DROP DATABASE")) {
+            droppedSqls.push(sql);
+          }
+          return { rows: [] };
+        },
+        async end() {},
+      };
+    };
+
+    // P1-1 + P1-3: connects to /postgres (never /template1) and sweeps both wtlane_snap_* and wtlane_tmp_*
+    const orphanRes = await cleanupOrphanPgSnapshotDbs({
+      activeWorkspaceIds: [wtInfo.workspaceId],
+      config: loadedCfg,
+      baseVars: {},
+      hostEnv: env,
+      pgClientFactory,
+    });
+    expect(connectedUrls.length).toBeGreaterThan(0);
+    for (const url of connectedUrls) {
+      expect(new URL(url).pathname).toBe("/postgres");
+    }
+    expect(orphanRes.dropped).toEqual([
+      "wtlane_snap_deadbeef_11223344",
+      "wtlane_tmp_deadbeef_55667788",
+    ]);
+
+    // P2: gc --all invoked outside a git directory still scans known repos and drops orphan PG snapshot/tmp DBs
+    connectedUrls.length = 0;
+    droppedSqls.length = 0;
+    await runGc({
+      cwd: outsideDir,
+      all: true,
+      registry: { stateDir, env },
+      env,
+      configDir,
+      proxyManager: noopProxy,
+      pgClientFactory,
+    });
+    expect(connectedUrls.some((u) => new URL(u).pathname === "/postgres")).toBe(true);
+    expect(droppedSqls.some((q) => q.includes("wtlane_snap_deadbeef_11223344"))).toBe(true);
+    expect(droppedSqls.some((q) => q.includes("wtlane_tmp_deadbeef_55667788"))).toBe(true);
+
+    // P1-3: cleanupWorkspaceSnapshots sweeps detached wtlane_tmp_<wsHash8>_* too
+    const wsHash8 = (await import("node:crypto"))
+      .createHash("sha256")
+      .update(wtInfo.workspaceId)
+      .digest("hex")
+      .slice(0, 8);
+    const detachedTmpDb = `wtlane_tmp_${wsHash8}_aabbccdd`;
+    const cleanupRes = await cleanupWorkspaceSnapshots({
+      workspaceId: wtInfo.workspaceId,
+      entry: (await readRegistry({ stateDir, env })).workspaces[wtInfo.workspaceId],
+      config: loadedCfg,
+      baseVars: {},
+      hostEnv: env,
+      registryOptions: { stateDir, env },
+      pgClientFactory: () => ({
+        async connect() {},
+        async query(sql: string) {
+          if (sql.includes("server_version_num"))
+            return { rows: [{ server_version_num: "150000" }] };
+          if (sql.includes("FROM pg_database WHERE")) return { rows: [{ datname: detachedTmpDb }] };
+          return { rows: [] };
+        },
+        async end() {},
+      }),
+    });
+    expect(cleanupRes.droppedPgDbs).toContain(detachedTmpDb);
+  });
+
+  it("P1-2, P1-4 & P2: respects per-state auto_snapshot_before_migrate=false, fails closed on corrupt/future index.json, enforces SQLite size limit, ID name collision & -shm check", async () => {
+    const fx = await setupSqliteRepoFixture();
+    const linkedInfo = await detectWorktree(fx.linkedWt);
+    const linkedDb = path.join(fx.linkedWt, ".wtlane", "app.sqlite");
+
+    // P1-2: opt out single SQLite state from auto_snapshot_before_migrate
+    await writeFile(
+      path.join(fx.linkedWt, "wtlane.toml"),
+      [
+        "version = 1",
+        "[project]",
+        'name = "snap-demo"',
+        "[ports.services]",
+        "web = 0",
+        "[env]",
+        'output_mode = "file"',
+        'target = ".env.local"',
+        "[proxy]",
+        'mode = "off"',
+        "[state.db]",
+        'driver = "sqlite"',
+        'mode = "copy"',
+        'source = "dev.sqlite"',
+        'target = ".wtlane/app.sqlite"',
+        'url_env = "DATABASE_URL"',
+        "auto_snapshot_before_migrate = false",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const optedOut = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      kind: "auto",
+      trigger: "pre_migrate",
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    expect(optedOut.skipped).toBe(true);
+    expect(optedOut.snapshot).toBeNull();
+
+    // Manual snapshot still succeeds and duplicate name matching existing snapshot ID is rejected
+    const manualSnap = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      name: "manual-ok",
+      kind: "manual",
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    expect(manualSnap.snapshot).not.toBeNull();
+    await expect(
+      saveLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        name: manualSnap.snapshot?.id,
+        kind: "manual",
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/already exists/i);
+
+    // P2: SQLite snapshot_max_mb guard (manual fails without force, auto skips cleanly)
+    await expect(
+      saveLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        name: "too-big-manual",
+        kind: "manual",
+        maxMb: 0.0001,
+        force: false,
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/exceeds/i);
+
+    const autoTooBig = await saveLaneSnapshot({
+      worktreePath: fx.linkedWt,
+      kind: "auto",
+      trigger: "pre_restore",
+      maxMb: 0.0001,
+      force: false,
+      env: fx.env,
+      registry: { stateDir: fx.stateDir, env: fx.env },
+      configDir: fx.configDir,
+    });
+    expect(autoTooBig.skipped).toBe(true);
+    expect(autoTooBig.snapshot).toBeNull();
+
+    // P2: SQLite Tier 3 refuses static copy when -shm sidecar exists
+    const shmTestDir = await makeTempDir("wtlane-shm-");
+    const shmDb = path.join(shmTestDir, "app.sqlite");
+    await writeFile(shmDb, "SQLite mock", "utf8");
+    await writeFile(`${shmDb}-shm`, "shm-header", "utf8");
+    await expect(
+      backupSqliteDatabaseSafe(shmDb, path.join(shmTestDir, "copy.sqlite"), {
+        stateName: "db",
+        ficloneBackup: null,
+        nodeSqliteBackup: null,
+        cliBackup: null,
+      }),
+    ).rejects.toThrow(/WAL\/journal/i);
+
+    // P1-4: Corrupt JSON index.json fails closed on save/restore/delete without overwriting
+    const indexPath = path.join(
+      fx.stateDir,
+      "workspaces",
+      linkedInfo.workspaceId,
+      "snapshots",
+      "index.json",
+    );
+    const corruptContent = "{not-valid-json";
+    await writeFile(indexPath, corruptContent, "utf8");
+
+    await expect(
+      saveLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        name: "after-corrupt",
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/corrupted/i);
+    await expect(
+      restoreLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        target: "latest",
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/corrupted/i);
+    await expect(
+      deleteLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        target: "manual-ok",
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/corrupted/i);
+    expect(await readFile(indexPath, "utf8")).toBe(corruptContent);
+    // Read-only listing stays lenient
+    expect(
+      await listWorkspaceSnapshotsReadOnly(linkedInfo.workspaceId, {
+        stateDir: fx.stateDir,
+        env: fx.env,
+      }),
+    ).toEqual([]);
+
+    // Unsupported future version also fails closed without overwriting
+    const futureContent = JSON.stringify({
+      version: 99,
+      workspace_id: linkedInfo.workspaceId,
+      snapshots: [],
+      updated_at: new Date().toISOString(),
+    });
+    await writeFile(indexPath, futureContent, "utf8");
+    await expect(
+      saveLaneSnapshot({
+        worktreePath: fx.linkedWt,
+        name: "after-future",
+        env: fx.env,
+        registry: { stateDir: fx.stateDir, env: fx.env },
+        configDir: fx.configDir,
+      }),
+    ).rejects.toThrow(/unsupported version/i);
+    expect(await readFile(indexPath, "utf8")).toBe(futureContent);
+    expect(readSqliteItems(linkedDb)).toEqual(["primary-v1"]);
   });
 });

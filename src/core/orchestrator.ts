@@ -97,6 +97,7 @@ import {
 } from "./registry-schema.js";
 import {
   cleanupWorkspaceSnapshots,
+  deleteLaneSnapshot,
   resolveSnapshotSettings,
   saveLaneSnapshot,
 } from "./snapshot.js";
@@ -511,6 +512,8 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
     let envExistedBefore = false;
     let deliveredNewEnvFile = false;
     let skipLifecycleCommands = false;
+    let createdPreMigrateSnapshotId: string | null = null;
+    let preMigrateEntryForRollback: WorkspaceRegistryEntry | undefined;
 
     let registryView: Registry = phase1RegistrySnapshot;
 
@@ -530,6 +533,31 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
       // 0b. Clean up newly created env file if `deliverEnvFile` wrote one before failure.
       if (deliveredNewEnvFile && !envExistedBefore) {
         await cleanupEnvFile(worktree.path, config).catch(() => {});
+      }
+
+      // 0c. Clean up any pre_migrate snapshot created during this `up` if lifecycle commands failed
+      //     (prevents leaked PG `wtlane_snap_*` databases when first-time `runUp` rolls back).
+      if (createdPreMigrateSnapshotId) {
+        if (!originalEntry) {
+          await cleanupWorkspaceSnapshots({
+            workspaceId: worktree.workspaceId,
+            entry: preMigrateEntryForRollback,
+            config,
+            baseVars,
+            hostEnv,
+            registryOptions,
+          }).catch(() => {});
+        } else {
+          await deleteLaneSnapshot({
+            worktreePath: worktree.path,
+            target: createdPreMigrateSnapshotId,
+            configPath: options.configPath,
+            configDir: options.configDir,
+            homeDir: options.homeDir,
+            registry: registryOptions,
+            env: hostEnv,
+          }).catch(() => {});
+        }
       }
 
       // 1. Best-effort external teardown ONLY for truly brand-new resources not
@@ -1009,6 +1037,10 @@ export async function runUp(options: UpOptions = {}): Promise<UpResult> {
               force: false,
               entryOverride: nextEntry,
             });
+            if (autoSnap.snapshot) {
+              createdPreMigrateSnapshotId = autoSnap.snapshot.id;
+              preMigrateEntryForRollback = nextEntry;
+            }
             if (autoSnap.warnings.length > 0) {
               driverWarnings.push(...autoSnap.warnings);
             }

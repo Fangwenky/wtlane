@@ -14,8 +14,9 @@ Use `wtlane` whenever creating, switching, working in, or removing linked git wo
 ## 1. Create, Switch & Provision Lanes (`go`, `pr`, `wt`, `up`, `bootstrap`, `trust`)
 
 ```sh
-wtlane go <branch>                             # create/reuse worktree + bootstrap + up (1-step lane)
-wtlane pr <number>                             # checkout GitHub PR into an isolated worktree via gh
+wtlane                                         # interactive lane picker (wtlane --help --all lists every subcommand)
+wtlane go <branch|-> [-x <cmd...>]             # create/reuse worktree + bootstrap + up (or jump back / exec in lane)
+wtlane pr <number> [--open | --done]           # checkout GitHub PR into an isolated worktree via gh (open or clean up)
 wtlane wt add ../<repo>-<branch> -b <branch>   # explicit path: git worktree add + wtlane up + bootstrap
 wtlane up                                      # idempotently allocate ports, state & .localhost routes
 wtlane wt remove ../<repo>-<branch>            # stops PGID procs + wtlane down + git worktree remove
@@ -40,7 +41,7 @@ Before starting servers or opening browser tabs, inspect the worktree lane:
   - `wtlane_recent_errors({ cwd, window_sec })` — ±2000ms correlated proxy 5xx + stderr stack traces.
 - **Opt-in MCP operational tools** (disabled by default; require `wtlane mcp --allow-up` or `--allow-ops`; non-primary only, `ops.lock` + redacted `audit.jsonl`, zero arbitrary commands):
   - `wtlane_ensure({ cwd })` (`--allow-up` / `--allow-ops`) — idempotent `up` with Primary-State Fuse enforced.
-  - `wtlane_restart({ cwd, proc_id })` (`--allow-ops`) — safe PGID restart strictly from stored `restart_spec`.
+  - `wtlane_restart({ cwd, proc_id? })` (`--allow-ops`) — safe PGID restart strictly from stored `restart_spec` (`proc_id` optional when only one managed process exists).
   - `wtlane_snapshot({ cwd, name? })` (`--allow-ops`) — save SQLite/Postgres lane snapshot.
   - `wtlane_restore({ cwd, snapshot? })` (`--allow-ops`) — restore lane snapshot (saves a pre-restore safety snapshot first).
 - **CLI JSON fallback**: `wtlane status --json`, `wtlane env --json`, `wtlane doctor --json`, `wtlane snap list --json`.
@@ -50,7 +51,7 @@ Before starting servers or opening browser tabs, inspect the worktree lane:
 Always wrap dev servers, test runners, migrations, and Compose commands with `wtlane run --` (or `wtlane exec --`):
 
 ```sh
-wtlane run -- pnpm dev                         # PGID-managed foreground + framework port auto-injection
+wtlane run [--no-auto-snap] [--no-port-inject] [--service <name>] -- pnpm dev # PGID-managed + port auto-injection
 wtlane exec --daemon -- pnpm dev               # Detached background daemon with redacted rotating logs
 wtlane exec -i -- psql "$DATABASE_URL"         # Native TTY passthrough for interactive CLIs
 wtlane snap save [name]                        # Save SQLite / Postgres snapshot (non-primary only)
@@ -88,14 +89,14 @@ wtlane gc --dry-run && wtlane gc --all         # Preview & reclaim orphaned DBs,
 
 | Goal                              | MCP Tool (preferred)                      | CLI Equivalent                                           |
 | --------------------------------- | ----------------------------------------- | -------------------------------------------------------- |
-| Create / switch isolated lane     | —                                         | `wtlane go <branch>` / `wtlane pr <num>`                 |
+| Create / switch isolated lane     | —                                         | `wtlane` / `wtlane go <branch\|-> [-x]` / `wtlane pr <num> [--open\|--done]` |
 | Provision / re-sync current lane  | `wtlane_ensure({ cwd })` (`--allow-up`)   | `wtlane up`                                              |
 | Check lane, ports & routes        | `wtlane_status` / `wtlane_routes`         | `wtlane status --json` / `wtlane proxy status --json`    |
 | Preview redacted env & diagnostics | `wtlane_env` / `wtlane_doctor`           | `wtlane env --json` / `wtlane doctor --json`             |
 | Run foreground / daemon / TTY     | —                                         | `wtlane run -- <cmd>` / `wtlane exec --daemon -- <cmd>`  |
 | Save / restore DB snapshot        | `wtlane_snapshot` / `wtlane_restore` (`--allow-ops`) | `wtlane snap save` / `wtlane snap restore [name]` |
 | Inspect processes, logs & 5xx     | `wtlane_ps` / `wtlane_logs` / `wtlane_recent_errors` | `wtlane ps` / `wtlane logs --follow`             |
-| Restart managed lane process      | `wtlane_restart({ cwd, proc_id })` (`--allow-ops`) | —                                               |
+| Restart managed lane process      | `wtlane_restart({ cwd, proc_id? })` (`--allow-ops`) | —                                               |
 | Auto-isolate DB/Compose (sidecar) | —                                         | `wtlane init --global --auto-isolate`                    |
 | War Room UI / terminal monitor    | —                                         | `wtlane ui` / `wtlane top`                               |
 | Teardown / orphan GC              | —                                         | `wtlane down` / `wtlane gc --dry-run`                    |

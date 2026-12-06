@@ -63,7 +63,7 @@ _병렬 에이전트. 충돌 제로. 좀비 프로세스 제로._<br />
 ## 핵심 기능
 
 1. **제로 마찰 일상 워크플로 & 고속 엔진 (`go`, `run`, `pr`, `shell-init`, `[bootstrap]`, `wtlane trust`)**
-   6개 핵심 동사(`go` / `run` / `pr` / `snap` / `ui` / `down`), 지연 로딩 CLI, 고속 `dist/hook-fast.js` 진입점. `wtlane go <branch>` 한 줄로 worktree 생성/재사용 + bootstrap + 프로비저닝 + 비 `eval` 지시 파일 방식 `wtlane shell-init <zsh|bash|fish>` 디렉터리 전환까지 완료(인자 없이 대화형 피커, `wtlane pr <num>`으로 `gh` 기반 PR 격리 체크아웃). `wtlane run -- <cmd>`는 Next.js/Vite/Astro/Nuxt/Remix/Rails/Django/FastAPI 포트 플래그를 자동 주입하고 이모지 없는 1줄 실측 마이크로 영수증을 출력합니다. `.worktreeinclude` 복사(`.env*`/`.venv` 제외) 및 CoW `node_modules` 복제는 `wtlane trust` 승인 게이트로 보호됩니다.
+   6개 핵심 동사(`go` / `run` / `pr` / `snap` / `ui` / `down`, 전체 목록은 `wtlane --help --all`), 지연 로딩 CLI, 고속 `dist/hook-fast.js` 진입점. `wtlane go <branch|-> [-x <cmd...>]` 한 줄로 worktree 생성/재사용·이전 레인 복귀(`-`)·레인 내 직접 실행(`-x`) + bootstrap + 프로비저닝 + 비 `eval` 지시 파일 방식 `wtlane shell-init <zsh|bash|fish>` 디렉터리 전환까지 완료(인자 없이 `wtlane`으로 대화형 피커, `wtlane pr <num> [--open | --done]`으로 `gh` 기반 PR 격리 체크아웃·미리보기·정리). `wtlane run -- <cmd>`는 Next.js/Vite/Nuxt/Astro/Remix/Uvicorn/Flask/Django/Rails 포트 플래그를 자동 주입하고(`--no-port-inject` / `--service <name>` / `--no-auto-snap` 지원) 이모지 없는 1줄 실측 마이크로 영수증을 출력합니다. `.worktreeinclude` 복사(`.env*`/`.venv` 제외) 및 CoW `node_modules` 복제는 `wtlane trust` 승인 게이트로 보호됩니다.
 
 2. **DB 타임머신 (`wtlane snap`), 무설정 Compose & DB 격리 (네이티브 애드온 0개)**
    - **DB 타임머신 (`wtlane snap save/restore/list/delete`)**: SQLite(`FICLONE` + 읽기 잠금 WAL 체크포인트 → `VACUUM INTO`, sidecar 정리 포함 원자 복원)와 PostgreSQL(`template` 2단계 임시 DB 원자 교체 + `schema` `pg_dump`/`pg_restore`, `PGPASSWORD` 환경변수 전용). 마이그레이션 전 자동 스냅샷(최근 3개 롤링 유지, 수동 스냅샷 보존, `> 500 MB` 자동 건너뜀), 복원/초기화 전 안전 스냅샷 자동 저장, Primary 레인 차단(`PRIMARY_LANE_FORBIDDEN`), `down`/`gc`에서 고아 `wtlane_snap_*` 회수(PG `< 13` 호환).
@@ -106,21 +106,21 @@ wtlane top
 
 ## CLI 요약표
 
-| 명령어                                                                                                                  | 설명                                                                                                           |
-| ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `wtlane go [branch] [--from <ref>]` / `wtlane shell-init <zsh\|bash\|fish>` / `wtlane pr <num>`                         | 1단계 격리 레인 생성·전환(비 `eval` `cd` / 대화형 피커 / `gh` PR 체크아웃)                                     |
-| `wtlane run [--daemon \| -i] -- <cmd...>` (`exec`) / `wtlane snap save\|restore\|list\|delete`                          | 포트 자동 주입 PGID 실행 + SQLite/PG DB 타임머신(자동 3개 유지, 500 MB 보호, 복원 전 안전 스냅샷)              |
-| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]` | 전역 Skill, 멀티 저장소 MCP(7개 에이전트), 계층형 `guard` 훅(Claude/Cursor/Codex/Gemini/Antigravity) 자동 설정 |
-| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                | `wtlane.toml` 또는 무오염 사이드카 생성, DB/Compose 자동 격리, Claude/Cursor/Worktrunk 브리지 선택 통합        |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`              | worktree 생성/삭제와 `up` / bootstrap / 좀비 제로 `down` 자동 연동                                             |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | 포트 할당, bootstrap, 격리 상태 드라이버, 프록시 라우트 및 환경 프로비저닝                                     |
-| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID 프로세스 그룹 안전 종료, 격리 상태/스냅샷/볼륨/라우트 정리 및 포트 해제                                   |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 관리 프로세스 목록 조회 및 마스킹 로테이션 로그 실시간 스트리밍                                                |
-| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | 저장소 훅 지문 승인/철회 및 worktree bootstrap 실행                                                            |
-| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | War Room Web 컨트롤 타워 또는 대화형 터미널 대시보드 실행                                                      |
-| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | `portless`(Chain Mode 릴레이) 또는 내장 `:1355` HTTP/HTTPS 리버스 프록시 관리                                  |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                   | 고아 DB, `wtlane_snap_*` 스냅샷, 라벨링 Docker 컨테이너/볼륨 회수 및 모노레포 진단                             |
-| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]` / `wtlane hook <event>`                                    | 기본 8개 읽기 전용 MCP 서버(`--allow-ops`로 12개) 및 fail-open 에이전트 훅 실행                                |
+| 명령어                                                                                                                    | 설명                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `wtlane` / `wtlane --help --all` / `wtlane go <branch\|-> [-x <cmd...>]` / `wtlane pr <num> [--open\|--done]`             | 대화형 피커(`wtlane`)·전체 도움말·1단계 격리 레인 생성·전환(비 `eval` `cd` / `-x` / `gh` PR 체크아웃·정리)     |
+| `wtlane run [--daemon \| -i] [--no-auto-snap] [--no-port-inject] [--service <name>] -- <cmd...>` (`exec`) / `wtlane snap` | 포트 자동 주입 PGID 실행 + SQLite/PG DB 타임머신(자동 3개 유지, 500 MB 보호, 복원 전 안전 스냅샷)              |
+| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]`   | 전역 Skill, 멀티 저장소 MCP(7개 에이전트), 계층형 `guard` 훅(Claude/Cursor/Codex/Gemini/Antigravity) 자동 설정 |
+| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                  | `wtlane.toml` 또는 무오염 사이드카 생성, DB/Compose 자동 격리, Claude/Cursor/Worktrunk 브리지 선택 통합        |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`                | worktree 생성/삭제와 `up` / bootstrap / 좀비 제로 `down` 자동 연동                                             |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`              | 포트 할당, bootstrap, 격리 상태 드라이버, 프록시 라우트 및 환경 프로비저닝                                     |
+| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                               | PGID 프로세스 그룹 안전 종료, 격리 상태/스냅샷/볼륨/라우트 정리 및 포트 해제                                   |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                        | 관리 프로세스 목록 조회 및 마스킹 로테이션 로그 실시간 스트리밍                                                |
+| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                     | 저장소 훅 지문 승인/철회 및 worktree bootstrap 실행                                                            |
+| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                            | War Room Web 컨트롤 타워 또는 대화형 터미널 대시보드 실행                                                      |
+| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                      | `portless`(Chain Mode 릴레이) 또는 내장 `:1355` HTTP/HTTPS 리버스 프록시 관리                                  |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                     | 고아 DB, `wtlane_snap_*` 스냅샷, 라벨링 Docker 컨테이너/볼륨 회수 및 모노레포 진단                             |
+| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]` / `wtlane hook <event>`                                      | 기본 8개 읽기 전용 MCP 서버(`--allow-ops`로 12개) 및 fail-open 에이전트 훅 실행                                |
 
 ## 문서 및 예제
 

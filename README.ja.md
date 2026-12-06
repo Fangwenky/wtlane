@@ -63,7 +63,7 @@ _並列エージェント。衝突ゼロ。ゾンビプロセスゼロ。_<br />
 ## 主な機能
 
 1. **ゼロ摩擦デイリーワークフロー ＆ 高速起動エンジン（`go`、`run`、`pr`、`shell-init`、`[bootstrap]`、`wtlane trust`）**
-   6 動詞の簡潔なヘルプ（`go` / `run` / `pr` / `snap` / `ui` / `down`）、遅延ロード、`dist/hook-fast.js` 高速パス。`wtlane go <branch>` で worktree 作成・再利用・bootstrap・プロビジョニングと非 `eval` 型の `wtlane shell-init <zsh|bash|fish>` によるディレクトリ移動を一括実行（引数なしで対話ピッカー、`wtlane pr <num>` で `gh` 経由 PR チェックアウト）。`wtlane run -- <cmd>` は Next.js/Vite/Astro/Nuxt/Remix/Rails/Django/FastAPI のポート引数を自動注入し、絵文字なしの簡潔な 1 行実測マイクロレシートを表示します。`.worktreeinclude` コピー（`.env*`/`.venv` 厳格除外）と CoW `node_modules` クローン（`deps = "cow"`）は `wtlane trust` で保護。
+   6 動詞の簡潔なヘルプ（`go` / `run` / `pr` / `snap` / `ui` / `down`、全一覧は `wtlane --help --all`）、遅延ロード、`dist/hook-fast.js` 高速パス。`wtlane go <branch|-> [-x <cmd...>]` で worktree 作成・再利用・直前レーン復帰（`-`）・レーン内実行（`-x`）・bootstrap・プロビジョニングと非 `eval` 型の `wtlane shell-init <zsh|bash|fish>` によるディレクトリ移動を一括実行（引数なしの `wtlane` で対話ピッカー、`wtlane pr <num> [--open | --done]` で `gh` 経由 PR レーンの作成・プレビュー・後片付け）。`wtlane run -- <cmd>` は Next.js/Vite/Nuxt/Astro/Remix/Uvicorn/Flask/Django/Rails のポート引数を自動注入し（`--no-port-inject` / `--service <name>` / `--no-auto-snap` 対応）、絵文字なしの簡潔な 1 行実測マイクロレシートを表示します。`.worktreeinclude` コピー（`.env*`/`.venv` 厳格除外）と CoW `node_modules` クローン（`deps = "cow"`）は `wtlane trust` で保護。
 
 2. **DB タイムマシン（`wtlane snap`）・ゼロ設定 Compose ＆ DB 隔離（ネイティブアドオン 0）**
    - **DB タイムマシン（`wtlane snap save/restore/list/delete`）**：SQLite（`FICLONE`＋読取ロック WAL チェックポイント→`VACUUM INTO`、sidecar 掃除付き原子復元）と PostgreSQL（`template` 2 段階一時 DB 原子リネーム＋`schema` `pg_dump`/`pg_restore`、`PGPASSWORD` 環境変数のみ使用）。マイグレーション前自動スナップ（最新 3 件ローリング保持、手動スナップ不削除、`> 500 MB` 自動スキップ）、復元／リセット前の自動安全スナップ、Primary レーン強制拒否（`PRIMARY_LANE_FORBIDDEN`）、`down`/`gc` での `wtlane_snap_*` 完全回収（PG `< 13` 互換）。
@@ -106,21 +106,21 @@ wtlane top
 
 ## CLI チートシート
 
-| コマンド                                                                                                                | 説明                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `wtlane go [branch] [--from <ref>]` / `wtlane shell-init <zsh\|bash\|fish>` / `wtlane pr <num>`                         | 1 ステップで隔離レーン作成・切替（非 `eval` `cd` / 対話ピッカー / `gh` PR チェックアウト）                        |
-| `wtlane run [--daemon \| -i] -- <cmd...>` (`exec`) / `wtlane snap save\|restore\|list\|delete`                          | ポート自動注入付き PGID 実行＋SQLite/PG DB タイムマシン（自動 3 件保持・500 MB 保護・復元前安全スナップ）         |
-| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]` | グローバル Skill・MCP（7 エージェント）・階層型 `guard` Hooks（Claude/Cursor/Codex/Gemini/Antigravity）を一括設定 |
-| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                | `wtlane.toml` または無汚染サイドカーを生成し、DB/Compose 自動隔離や Claude/Cursor/Worktrunk 連携を設定            |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`              | worktree の作成・削除を `up` / bootstrap / ゼロゾンビ `down` と連携                                               |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | ポート確保・bootstrap・隔離状態ドライバー・プロキシルート・環境変数をプロビジョニング                             |
-| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID プロセス群を安全停止し、隔離状態・スナップショット・ボリューム・ルート・ポートを解放                         |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 管理プロセス一覧とマスク済みローテーションログの追跡                                                              |
-| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | リポジトリフックスクリプトの承認・取消と worktree bootstrap の実行                                                |
-| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | War Room Web コントロールタワーまたは対話型端末ダッシュボードを起動                                               |
-| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | `portless`（Chain Mode リレー）または内蔵 `:1355` HTTP/HTTPS リバースプロキシを管理                               |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                   | 孤児 DB・`wtlane_snap_*`・ラベル付き Docker コンテナ/巻を回収、サブパッケージ含む環境診断を実行                   |
-| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]` / `wtlane hook <event>`                                    | 既定 8 読み取り専用 MCP サーバー（`--allow-ops` で 12 ツール）と fail-open エージェントフックを実行               |
+| コマンド                                                                                                                  | 説明                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `wtlane` / `wtlane --help --all` / `wtlane go <branch\|-> [-x <cmd...>]` / `wtlane pr <num> [--open\|--done]`             | 対話ピッカー（`wtlane`）・全ヘルプ・1 ステップ隔離レーン切替（非 `eval` `cd` / `-x` / `gh` PR）                   |
+| `wtlane run [--daemon \| -i] [--no-auto-snap] [--no-port-inject] [--service <name>] -- <cmd...>` (`exec`) / `wtlane snap` | ポート自動注入付き PGID 実行＋SQLite/PG DB タイムマシン（自動 3 件保持・500 MB 保護・復元前安全スナップ）         |
+| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]`   | グローバル Skill・MCP（7 エージェント）・階層型 `guard` Hooks（Claude/Cursor/Codex/Gemini/Antigravity）を一括設定 |
+| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                  | `wtlane.toml` または無汚染サイドカーを生成し、DB/Compose 自動隔離や Claude/Cursor/Worktrunk 連携を設定            |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`                | worktree の作成・削除を `up` / bootstrap / ゼロゾンビ `down` と連携                                               |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`              | ポート確保・bootstrap・隔離状態ドライバー・プロキシルート・環境変数をプロビジョニング                             |
+| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                               | PGID プロセス群を安全停止し、隔離状態・スナップショット・ボリューム・ルート・ポートを解放                         |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                        | 管理プロセス一覧とマスク済みローテーションログの追跡                                                              |
+| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                     | リポジトリフックスクリプトの承認・取消と worktree bootstrap の実行                                                |
+| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                            | War Room Web コントロールタワーまたは対話型端末ダッシュボードを起動                                               |
+| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                      | `portless`（Chain Mode リレー）または内蔵 `:1355` HTTP/HTTPS リバースプロキシを管理                               |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                     | 孤児 DB・`wtlane_snap_*`・ラベル付き Docker コンテナ/巻を回収、サブパッケージ含む環境診断を実行                   |
+| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]` / `wtlane hook <event>`                                      | 既定 8 読み取り専用 MCP サーバー（`--allow-ops` で 12 ツール）と fail-open エージェントフックを実行               |
 
 ## ドキュメント＆サンプル
 

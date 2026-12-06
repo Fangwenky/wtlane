@@ -1080,6 +1080,7 @@ export function createProgram(options: CreateProgramOptions = {}): Command {
                   const snapRes = await saveLaneSnapshot({
                     worktreePath: prepared.worktree.path,
                     configPath: cmdOpts.config,
+                    homeDir: options.homeDir,
                     registry: registryOpts,
                     env: baseEnv,
                     kind: "auto",

@@ -71,9 +71,9 @@ _并行 Agent，零冲突，零僵尸进程。_<br />
 ## 核心能力全景
 
 1. **零摩擦日常工作流与极速启动引擎（`go`、`run`、`pr`、`shell-init`、`[bootstrap]`、`wtlane trust`）**
-   - 极简 6 动词帮助页（`go`、`run`、`pr`、`snap`、`ui`、`down`），子命令按需懒加载 + 独立快路径 Hook 入口（`dist/hook-fast.js`）。
-   - `wtlane go <branch>` 一步完成创建/复用 worktree、bootstrap 与环境拉起，并配合无 `eval` 指令文件模式的 `wtlane shell-init <zsh|bash|fish>` 自动切换目录（无参 `wtlane go` 打开交互式车道选择器；`wtlane pr <number>` 通过 `gh` 一键拉起隔离 PR 车道）。
-   - `wtlane run -- <cmd>` 自动识别 Next.js/Vite/Astro/Nuxt/Remix/Rails/Django/FastAPI 并透传端口参数，同时输出克制的单行实测微回执（零 emoji、`NO_COLOR` 兼容）。
+   - 极简 6 动词帮助页（`go`、`run`、`pr`、`snap`、`ui`、`down`，完整列表见 `wtlane --help --all`），子命令按需懒加载 + 独立快路径 Hook 入口（`dist/hook-fast.js`）。
+   - `wtlane go <branch|-> [-x <cmd...>]` 一步完成创建/复用 worktree（`-` 切回上一车道、`-x` 在目标车道直接执行命令）、bootstrap 与环境拉起，并配合无 `eval` 指令文件模式的 `wtlane shell-init <zsh|bash|fish>` 自动切换目录（裸跑 `wtlane` 打开交互式车道选择器；`wtlane pr <number> [--open | --done]` 通过 `gh` 一键拉起、打开或回收隔离 PR 车道）。
+   - `wtlane run -- <cmd>` 自动识别 Next.js/Vite/Nuxt/Astro/Remix/Uvicorn/Flask/Django/Rails 并透传端口参数（支持 `--no-port-inject` / `--service <name>` / `--no-auto-snap`），同时输出克制的单行实测微回执（零 emoji、`NO_COLOR` 兼容）。
    - 首次 `wtlane up` 自动拷贝 `.worktreeinclude`（强制排除 `.env*`/`.wtlane/`/`.venv`）并在 lockfile SHA-256 一致时 CoW 克隆 `node_modules`（`deps = "cow"`），仓库自定义脚本受 `wtlane trust` 保护。
 
 2. **数据库时光机（`wtlane snap`）、真零配置 Compose 与数据库隔离（0 Native Addon）**
@@ -127,25 +127,26 @@ wtlane top
 
 ## CLI 速查表
 
-| 命令                                                                                                                    | 说明                                                                                                       |
-| ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `wtlane go [branch] [--from <ref>] [--no-up] [--json]` / `wtlane shell-init <zsh\|bash\|fish>`                          | 一步进入或交互选择隔离车道（创建/复用 + bootstrap + up + 无 `eval` 目录切换）                              |
-| `wtlane pr <number> [--no-up] [--json]`                                                                                 | 通过 `gh` 将 GitHub PR 拉起到独立隔离车道                                                                  |
-| `wtlane run [--daemon \| -i] [--worktree <path>] -- <cmd...>` (`exec`)                                                  | 注入隔离环境、自动透传框架端口参数、迁移前自动快照并托管 PGID 进程                                         |
-| `wtlane snap save [name] \| restore [name\|latest] \| list \| delete <name>`                                            | SQLite / Postgres 数据库时光机（自动保留 3 份滚动快照、`> 500 MB` 保护、恢复前安全快照、硬禁主车道）       |
-| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]` | 配置全局 Skill、多仓库 MCP（7 大 Agent）与分级 `guard` Hooks（Claude、Cursor、Codex、Gemini、Antigravity） |
-| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                | 生成 `wtlane.toml` 或零污染侧挂配置、自动隔离数据库/Compose，并按需接入 Claude/Cursor/Worktrunk 桥接       |
-| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`              | 创建或移除 git worktree 并自动串联 `up` / bootstrap / 零僵尸 `down`                                        |
-| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | 分配端口、执行冷启动 bootstrap、拉起隔离状态驱动、注册路由与环境                                           |
-| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | 优雅停机 PGID 进程组、销毁隔离状态/快照/卷、注销路由并释放端口                                             |
-| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 查看各车道托管进程与实时追踪脱敏轮转日志                                                                   |
-| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | 信任/撤销仓库脚本指纹与手动触发 worktree 冷启动 bootstrap                                                  |
-| `wtlane status [--all] [--json]` / `wtlane config show [--json]` / `wtlane env [--shell ...]`                           | 查看活跃车道、生效配置层与导出隔离环境变量                                                                 |
-| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | 打开副屏作战室 Web 控制塔或交互式终端实时看板                                                              |
-| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | 管理 `portless`（Chain Mode 遥测中继）或内置 `:1355` HTTP/HTTPS 反向代理                                   |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                   | 回收孤儿数据库、`wtlane_snap_*` 快照与带标签 Docker 容器/卷；体检子包硬编码端口、Compose 与驱动            |
-| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]`                                                            | 启动全局多仓库 MCP（默认严格 8 只读工具；`--allow-ops` 解锁 ensure/restart/snapshot/restore）              |
-| `wtlane hook <claude-*\|cursor-before-shell\|codex-pre-tool\|gemini-before-tool\|antigravity-pre-tool>`                 | 确定性 fail-open Agent Hooks（默认 `guard`）与 Claude `WorktreeCreate`/`WorktreeRemove` 桥接               |
+| 命令                                                                                                                          | 说明                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `wtlane` / `wtlane --help --all`                                                                                              | 裸跑 `wtlane` 打开交互式车道选择器；`--help --all` 展示全部子命令                                          |
+| `wtlane go <branch\|-> [-x <cmd...>] [--no-up] [--json]` / `wtlane shell-init <zsh\|bash\|fish>`                              | 一步进入或切回（`-`）隔离车道（创建/复用 + bootstrap + up + 无 `eval` 目录切换或 `-x` 直跑命令）           |
+| `wtlane pr <number> [--open] [--done] [--no-up] [--json]`                                                                     | 通过 `gh` 将 GitHub PR 拉起到独立隔离车道，支持 `--open` 打开预览与 `--done` 一键清理回收                  |
+| `wtlane run [--daemon \| -i] [--no-auto-snap] [--no-port-inject] [--service <name>] [--worktree <path>] -- <cmd...>` (`exec`) | 注入隔离环境、自动透传框架端口参数、迁移前自动快照并托管 PGID 进程                                         |
+| `wtlane snap save [name] \| restore [name\|latest] \| list \| delete <name>`                                                  | SQLite / Postgres 数据库时光机（自动保留 3 份滚动快照、`> 500 MB` 保护、恢复前安全快照、硬禁主车道）       |
+| `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]`       | 配置全局 Skill、多仓库 MCP（7 大 Agent）与分级 `guard` Hooks（Claude、Cursor、Codex、Gemini、Antigravity） |
+| `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                      | 生成 `wtlane.toml` 或零污染侧挂配置、自动隔离数据库/Compose，并按需接入 Claude/Cursor/Worktrunk 桥接       |
+| `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`                    | 创建或移除 git worktree 并自动串联 `up` / bootstrap / 零僵尸 `down`                                        |
+| `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`                  | 分配端口、执行冷启动 bootstrap、拉起隔离状态驱动、注册路由与环境                                           |
+| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                                   | 优雅停机 PGID 进程组、销毁隔离状态/快照/卷、注销路由并释放端口                                             |
+| `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                            | 查看各车道托管进程与实时追踪脱敏轮转日志                                                                   |
+| `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                         | 信任/撤销仓库脚本指纹与手动触发 worktree 冷启动 bootstrap                                                  |
+| `wtlane status [--all] [--json]` / `wtlane config show [--json]` / `wtlane env [--shell ...]`                                 | 查看活跃车道、生效配置层与导出隔离环境变量                                                                 |
+| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                                | 打开副屏作战室 Web 控制塔或交互式终端实时看板                                                              |
+| `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                          | 管理 `portless`（Chain Mode 遥测中继）或内置 `:1355` HTTP/HTTPS 反向代理                                   |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                         | 回收孤儿数据库、`wtlane_snap_*` 快照与带标签 Docker 容器/卷；体检子包硬编码端口、Compose 与驱动            |
+| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]`                                                                  | 启动全局多仓库 MCP（默认严格 8 只读工具；`--allow-ops` 解锁 ensure/restart/snapshot/restore）              |
+| `wtlane hook <claude-*\|cursor-before-shell\|codex-pre-tool\|gemini-before-tool\|antigravity-pre-tool>`                       | 确定性 fail-open Agent Hooks（默认 `guard`）与 Claude `WorktreeCreate`/`WorktreeRemove` 桥接               |
 
 ## 文档与示例
 

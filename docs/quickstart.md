@@ -81,20 +81,26 @@ source <(wtlane shell-init bash)
 wtlane shell-init fish | source
 ```
 
-### Jump Into a Parallel Lane (`wtlane go` & `wtlane pr`)
+### Jump Into a Parallel Lane (`wtlane`, `wtlane go` & `wtlane pr`)
 
 ```sh
 # Create or reuse a linked worktree + bootstrap + provision ports/DB/routes in one command
 wtlane go feat-auth
 
-# Interactive lane picker (lists active lanes across your repo)
-wtlane go
+# Jump back to the previous lane, or launch a command directly inside a lane without switching shell
+wtlane go -
+wtlane go feat-auth -x pnpm dev
 
-# Check out a GitHub PR into its own isolated worktree lane (via gh)
-wtlane pr 42
+# Interactive lane picker (lists active lanes across your repo; use `wtlane --help --all` for full CLI reference)
+wtlane
 
-# Run your dev server (PGID-managed + transparent port flag injection for Vite/Next/Astro/Nuxt/etc.)
+# Check out a GitHub PR into its own isolated worktree lane (via gh), open preview, and clean up when done
+wtlane pr 42 --open
+wtlane pr 42 --done
+
+# Run your dev server (PGID-managed + transparent port flag injection for Next.js/Vite/Nuxt/Astro/Remix/Uvicorn/Flask/Django/Rails)
 wtlane run -- pnpm dev
+wtlane run --service api --no-auto-snap -- pnpm migrate
 
 # Or run as a detached background daemon and stream redacted logs
 wtlane exec --daemon -- pnpm dev

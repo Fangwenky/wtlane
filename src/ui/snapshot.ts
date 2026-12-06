@@ -1,4 +1,4 @@
-import { lstat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   type ArtifactStorage,
@@ -18,7 +18,7 @@ import {
   collectAndCorrelateLaneErrors,
   type ErrorLogSource,
 } from "../core/error-correlator.js";
-import { measurePgidRssBytes } from "../core/pid-guard.js";
+import { measurePgidRssBytesBatch } from "../core/pid-guard.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import type { ProcessMode } from "../core/process-ledger.js";
 import {
@@ -211,6 +211,15 @@ async function pathExists(targetPath: string): Promise<boolean> {
   try {
     await lstat(targetPath);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+async function isExistingDirectory(targetPath: string): Promise<boolean> {
+  try {
+    const st = await stat(targetPath);
+    return st.isDirectory();
   } catch {
     return false;
   }
@@ -559,6 +568,30 @@ export async function collectControlTowerSnapshot(
     }
   }
 
+  // Pre-collect managed processes for all scoped lanes and batch-measure RSS in ONE OS scan
+  // (single `/proc` scan on Linux or single `ps -ax` on macOS) to avoid N-process spawn storms.
+  const trackedProcsEntries = await Promise.all(
+    scopedEntries.map(async (entry) => {
+      const procs = await listManagedProcessesWithStatus(entry.workspace_id, {
+        stateDir: effectiveStateDir,
+        env: hostEnv,
+      });
+      return [entry.workspace_id, procs] as const;
+    }),
+  );
+  const trackedProcsByWs = new Map(trackedProcsEntries);
+  const alivePgids = new Set<number>();
+  for (const [, procs] of trackedProcsEntries) {
+    for (const proc of procs) {
+      if (proc.alive && Number.isSafeInteger(proc.entry.pgid) && proc.entry.pgid > 1) {
+        alivePgids.add(proc.entry.pgid);
+      }
+    }
+  }
+  const rssByPgid = await measurePgidRssBytesBatch(Array.from(alivePgids)).catch(
+    () => new Map<number, number>(),
+  );
+
   const repoBuckets = new Map<
     string,
     {
@@ -570,8 +603,9 @@ export async function collectControlTowerSnapshot(
   >();
 
   for (const entry of scopedEntries) {
-    const [pathPresent, canonicalWorktreePath, gitWorktrees] = await Promise.all([
+    const [pathPresent, worktreeIsDir, canonicalWorktreePath, gitWorktrees] = await Promise.all([
       pathExists(entry.worktree_path),
+      isExistingDirectory(entry.worktree_path),
       canonicalizePath(entry.worktree_path),
       getLiveGitWorktrees(entry),
     ]);
@@ -590,7 +624,10 @@ export async function collectControlTowerSnapshot(
     }
 
     const { repoName, repoRoot } = deriveRepoIdentity(entry.repo_common_dir, gitWorktrees);
-    const canonicalRepoRoot = await canonicalizePath(repoRoot);
+    const [canonicalRepoRoot, repoRootIsDir] = await Promise.all([
+      canonicalizePath(repoRoot),
+      isExistingDirectory(repoRoot),
+    ]);
     const isPrimary = canonicalWorktreePath === canonicalRepoRoot;
     const isCurrent =
       currentWorktree !== null && entry.workspace_id === currentWorktree.workspaceId;
@@ -599,11 +636,8 @@ export async function collectControlTowerSnapshot(
     const nowMs = Date.now();
     const isValidWsId = WORKSPACE_ID_PATTERN.test(entry.workspace_id);
 
-    const [trackedProcs, logCandidates, rawSnapshots] = await Promise.all([
-      listManagedProcessesWithStatus(entry.workspace_id, {
-        stateDir: effectiveStateDir,
-        env: hostEnv,
-      }),
+    const trackedProcs = trackedProcsByWs.get(entry.workspace_id) ?? [];
+    const [logCandidates, rawSnapshots] = await Promise.all([
       isValidWsId
         ? listWorkspaceLogCandidates(entry.workspace_id, {
             stateDir: effectiveStateDir,
@@ -618,18 +652,16 @@ export async function collectControlTowerSnapshot(
         : Promise.resolve([]),
     ]);
 
-    const processes: ControlTowerProcessInfo[] = await Promise.all(
-      trackedProcs.map(async (item) => ({
-        procId: item.entry.proc_id,
-        pid: item.entry.pid,
-        pgid: item.entry.pgid,
-        mode: item.entry.mode,
-        commandDisplay: sanitizeSafeText(item.entry.command_display),
-        startedAt: item.entry.started_at,
-        alive: item.alive,
-        rss_bytes: item.alive ? await measurePgidRssBytes(item.entry.pgid).catch(() => null) : null,
-      })),
-    );
+    const processes: ControlTowerProcessInfo[] = trackedProcs.map((item) => ({
+      procId: item.entry.proc_id,
+      pid: item.entry.pid,
+      pgid: item.entry.pgid,
+      mode: item.entry.mode,
+      commandDisplay: sanitizeSafeText(item.entry.command_display),
+      startedAt: item.entry.started_at,
+      alive: item.alive,
+      rss_bytes: item.alive ? (rssByPgid.get(item.entry.pgid) ?? null) : null,
+    }));
     const hasAliveManagedProcess = processes.some((p) => p.alive);
     const laneRssBytes = processes.reduce(
       (sum, p) =>
@@ -688,7 +720,9 @@ export async function collectControlTowerSnapshot(
       lastActivityMs > 0 ? Math.max(0, Math.floor((nowMs - lastActivityMs) / 1_000)) : null;
 
     const editorTargets: ControlTowerEditorTargets | null =
-      pathPresent &&
+      status !== "orphaned" &&
+      worktreeIsDir &&
+      repoRootIsDir &&
       path.isAbsolute(canonicalWorktreePath) &&
       path.isAbsolute(canonicalRepoRoot) &&
       !hasControlChars(canonicalWorktreePath) &&

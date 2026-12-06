@@ -80,7 +80,7 @@ export interface SnapshotDriverRecord {
   readonly target_schema?: string;
   readonly target_path?: string;
   readonly size_bytes: number;
-  readonly skipped_reason?: "pg_over_500mb_skip";
+  readonly skipped_reason?: "pg_over_500mb_skip" | "size_limit_exceeded";
   readonly pg_size_mb?: number;
 }
 
@@ -117,7 +117,7 @@ export interface SnapshotSummaryItem {
     readonly driver: SnapshotDriverKind;
     readonly strategy: SnapshotDriverStrategy;
     readonly size_bytes: number;
-    readonly skipped_reason?: "pg_over_500mb_skip";
+    readonly skipped_reason?: "pg_over_500mb_skip" | "size_limit_exceeded";
     readonly pg_size_mb?: number;
   }[];
 }
@@ -147,6 +147,8 @@ export interface SaveSnapshotOptions extends CommonSnapshotOptions {
   readonly force?: boolean;
   readonly maxMb?: number;
   readonly maxAutoSnapshots?: number;
+  /** Snapshot IDs that MUST NOT be pruned by rolling auto-snapshot retention (e.g., active restore target). */
+  readonly protectedSnapshotIds?: readonly string[];
   /** Optional pre-commit workspace entry (used by `runUp` before deferred `migrate_cmd`/`seed_cmd`). */
   readonly entryOverride?: WorkspaceRegistryEntry;
 }
@@ -455,6 +457,7 @@ async function assertSafeSnapshotFile(
 async function readSnapshotIndexFromDir(
   workspaceId: string,
   realSnapshotsDir: string,
+  strict = false,
 ): Promise<SnapshotIndex> {
   const indexPath = path.join(realSnapshotsDir, SNAPSHOT_INDEX_FILENAME);
   await assertSafeSnapshotFile(realSnapshotsDir, indexPath, SNAPSHOT_INDEX_FILENAME);
@@ -485,29 +488,53 @@ async function readSnapshotIndexFromDir(
     throw error;
   }
 
+  let parsed: Partial<SnapshotIndex>;
   try {
-    const parsed = JSON.parse(raw) as Partial<SnapshotIndex>;
-    if (parsed && parsed.version === SNAPSHOT_INDEX_VERSION && Array.isArray(parsed.snapshots)) {
-      const validSnapshots = parsed.snapshots.filter(
-        (item): item is SnapshotRecord =>
-          typeof item === "object" &&
-          item !== null &&
-          typeof item.id === "string" &&
-          typeof item.name === "string" &&
-          (item.kind === "manual" || item.kind === "auto") &&
-          typeof item.created_at === "string" &&
-          Array.isArray(item.drivers),
-      );
-      return {
-        version: SNAPSHOT_INDEX_VERSION,
-        workspace_id: workspaceId,
-        snapshots: validSnapshots,
-        updated_at:
-          typeof parsed.updated_at === "string" ? parsed.updated_at : new Date().toISOString(),
-      };
-    }
+    parsed = JSON.parse(raw) as Partial<SnapshotIndex>;
   } catch {
-    // Corrupted index: treat as empty rather than crashing read-only inspection.
+    if (strict) {
+      throw new CliError(
+        "SNAPSHOT_INDEX_CORRUPT",
+        `Snapshot index "${SNAPSHOT_INDEX_FILENAME}" is corrupted and cannot be parsed as JSON. Refusing to overwrite existing snapshot metadata.`,
+      );
+    }
+    return {
+      version: SNAPSHOT_INDEX_VERSION,
+      workspace_id: workspaceId,
+      snapshots: [],
+      updated_at: new Date().toISOString(),
+    };
+  }
+
+  if (parsed && parsed.version === SNAPSHOT_INDEX_VERSION && Array.isArray(parsed.snapshots)) {
+    const validSnapshots = parsed.snapshots.filter(
+      (item): item is SnapshotRecord =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof item.id === "string" &&
+        typeof item.name === "string" &&
+        (item.kind === "manual" || item.kind === "auto") &&
+        typeof item.created_at === "string" &&
+        Array.isArray(item.drivers),
+    );
+    return {
+      version: SNAPSHOT_INDEX_VERSION,
+      workspace_id: workspaceId,
+      snapshots: validSnapshots,
+      updated_at:
+        typeof parsed.updated_at === "string" ? parsed.updated_at : new Date().toISOString(),
+    };
+  }
+
+  if (strict) {
+    const foundVersion =
+      parsed && typeof parsed === "object" && "version" in parsed
+        ? String(parsed.version)
+        : "unknown";
+    throw new CliError(
+      "SNAPSHOT_INDEX_CORRUPT",
+      `Snapshot index "${SNAPSHOT_INDEX_FILENAME}" has unsupported version "${foundVersion}" or invalid structure (expected version ${SNAPSHOT_INDEX_VERSION}). Refusing to overwrite existing snapshot metadata.`,
+    );
   }
 
   return {
@@ -648,8 +675,7 @@ function resolvePgConnectionForSnapshot(params: {
   }
 
   const targetDb = meta.database ?? "postgres";
-  const maintenanceDb =
-    config?.maintenance_db ?? (targetDb !== "postgres" ? "postgres" : "template1");
+  const maintenanceDb = config?.maintenance_db ?? "postgres";
 
   const maintUrl = new URL(parsed.toString());
   maintUrl.pathname = `/${encodeURIComponent(maintenanceDb)}`;
@@ -770,8 +796,24 @@ async function queryPgSchemaSizeBytes(
 }
 
 function sanitizeArtifactFileBase(stateName: string): string {
-  const cleaned = stateName.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+/, "");
+  const cleaned = stateName
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .replace(/\.{2,}/g, "_")
+    .replace(/^\.+/, "");
   return cleaned.length > 0 ? cleaned : "state";
+}
+
+function buildPgOldSchemaName(targetSchema: string): string {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = `wtlane_old_${randomBytes(4).toString("hex")}`;
+    if (
+      candidate !== targetSchema &&
+      Buffer.byteLength(candidate, "utf8") <= PG_MAX_IDENTIFIER_BYTES
+    ) {
+      return candidate;
+    }
+  }
+  return `wtlane_old_${randomBytes(6).toString("hex")}`;
 }
 
 async function deleteSnapshotArtifacts(params: {
@@ -783,9 +825,10 @@ async function deleteSnapshotArtifacts(params: {
   readonly hostEnv: NodeJS.ProcessEnv;
   readonly pgClientFactory: PostgresClientFactory;
   readonly warnings: string[];
-}): Promise<void> {
+}): Promise<readonly string[]> {
   const { record, realSnapshotsDir, entry, config, baseVars, hostEnv, pgClientFactory, warnings } =
     params;
+  const droppedPgDbs: string[] = [];
 
   // 1. Drop any PG snapshot databases registered in this snapshot record.
   for (const drv of record.drivers) {
@@ -816,6 +859,7 @@ async function deleteSnapshotArtifacts(params: {
               .catch(() => {});
           }
         });
+        droppedPgDbs.push(drv.pg_snap_db);
       } catch (error) {
         warnings.push(
           `Failed to drop PostgreSQL snapshot database "${drv.pg_snap_db}": ${sanitizeDiagnosticText(
@@ -844,6 +888,8 @@ async function deleteSnapshotArtifacts(params: {
       )}`,
     );
   }
+
+  return droppedPgDbs;
 }
 
 async function loadLaneSnapshotContext(
@@ -966,20 +1012,55 @@ export async function saveLaneSnapshot(
       const limitBytes = limitMb * 1024 * 1024;
       const maxAutoSnapshots = options.maxAutoSnapshots ?? settings.maxAutoSnapshots;
 
-      const targets = getSnapshottableResources(ctx.entry);
-      if (targets.length === 0) {
+      const allTargets = getSnapshottableResources(ctx.entry);
+      if (allTargets.length === 0) {
         throw new CliError(
           "NO_SNAPSHOTTABLE_STATE",
           `Lane "${ctx.entry.slug}" has no isolated SQLite or PostgreSQL state resources to snapshot.`,
         );
       }
 
+      // Respect per-state `[state.<name>].auto_snapshot_before_migrate = false` on auto pre_migrate/pre_seed triggers.
+      const isAutoMigrateTrigger =
+        kind === "auto" && (trigger === "pre_migrate" || trigger === "pre_seed");
+      const targets = isAutoMigrateTrigger
+        ? allTargets.filter(([stateName]) => {
+            const stateCfg = ctx.config?.state[stateName];
+            if (
+              stateCfg &&
+              (stateCfg.driver === "sqlite" || stateCfg.driver === "postgres") &&
+              stateCfg.auto_snapshot_before_migrate === false
+            ) {
+              return false;
+            }
+            return true;
+          })
+        : allTargets;
+
+      if (targets.length === 0) {
+        return {
+          worktree: ctx.worktree,
+          slug: ctx.entry.slug,
+          snapshot: null,
+          skipped: true,
+          pgOver500MbSkip: false,
+          limitMb,
+          prunedSnapshotIds: [],
+          warnings: [],
+          durationMs: Math.max(1, Date.now() - startedAt),
+        };
+      }
+
       const realSnapshotsDir = await ensureWorkspaceSnapshotsDir(
         ctx.worktree.workspaceId,
         ctx.registryOptions,
       );
-      const index = await readSnapshotIndexFromDir(ctx.worktree.workspaceId, realSnapshotsDir);
-      const existingNames = new Set(index.snapshots.map((s) => s.name));
+      const index = await readSnapshotIndexFromDir(
+        ctx.worktree.workspaceId,
+        realSnapshotsDir,
+        true,
+      );
+      const existingNames = new Set<string>(index.snapshots.flatMap((s) => [s.name, s.id]));
 
       const now = new Date();
       let snapName: string;
@@ -1005,6 +1086,7 @@ export async function saveLaneSnapshot(
       }> = [];
       let realSnapDir: string | null = null;
       let pgOver500MbSkip = false;
+      let sizeLimitSkip = false;
       let skippedDbName: string | undefined;
       let skippedSizeMb: number | undefined;
       let totalSizeBytes = 0;
@@ -1033,6 +1115,44 @@ export async function saveLaneSnapshot(
               artifactStorage: ctx.artifactStorage,
               workspaceArtifactDir: ctx.workspaceArtifactDir,
             });
+
+            // Enforce `snapshot_max_mb` guard on SQLite databases as well (including WAL file size).
+            const sourceStat = await stat(safeSource);
+            const walStat = await stat(`${safeSource}-wal`).catch(() => null);
+            const sqliteSizeBytes = sourceStat.size + (walStat?.size ?? 0);
+            const sqliteSizeMb = Math.round((sqliteSizeBytes / (1024 * 1024)) * 10) / 10;
+            if (sqliteSizeBytes > limitBytes) {
+              if (kind === "auto") {
+                sizeLimitSkip = true;
+                skippedDbName = stateName;
+                skippedSizeMb = sqliteSizeMb;
+                warnings.push(
+                  `Skipped auto-snapshot for SQLite state "${stateName}" (${Math.round(sqliteSizeMb)} MB exceeds ${limitMb} MB limit).`,
+                );
+                driverRecords.push({
+                  state_name: stateName,
+                  driver: "sqlite",
+                  strategy: "sqlite-file",
+                  target_path: safeSource,
+                  size_bytes: sqliteSizeBytes,
+                  skipped_reason: "size_limit_exceeded",
+                });
+                continue;
+              }
+              if (!options.force) {
+                throw new CliError(
+                  "SNAPSHOT_SIZE_LIMIT_EXCEEDED",
+                  `SQLite database "${stateName}" is ${Math.round(sqliteSizeMb)} MB (exceeds ${limitMb} MB snapshot limit). Re-run with --force to snapshot anyway.`,
+                  {
+                    details: {
+                      state_name: stateName,
+                      size_bytes: sqliteSizeBytes,
+                      limit_mb: limitMb,
+                    },
+                  },
+                );
+              }
+            }
 
             const snapDir = await ensureSnapDir();
             const artifactFile = `${sanitizeArtifactFileBase(stateName)}.sqlite`;
@@ -1320,13 +1440,13 @@ export async function saveLaneSnapshot(
       }
 
       const capturedDrivers = driverRecords.filter((d) => !d.skipped_reason);
-      if (capturedDrivers.length === 0 && pgOver500MbSkip) {
+      if (capturedDrivers.length === 0 && (pgOver500MbSkip || sizeLimitSkip)) {
         return {
           worktree: ctx.worktree,
           slug: ctx.entry.slug,
           snapshot: null,
           skipped: true,
-          pgOver500MbSkip: true,
+          pgOver500MbSkip,
           skippedDbName,
           skippedSizeMb,
           limitMb,
@@ -1353,22 +1473,33 @@ export async function saveLaneSnapshot(
       const prunedSnapshotIds: string[] = [];
 
       // Rolling auto-snapshot retention: keep strictly <= maxAutoSnapshots (default 3)
-      // of kind === "auto", NEVER deleting kind === "manual" snapshots!
+      // of kind === "auto", sorted by created_at ascending, NEVER deleting manual snapshots
+      // or protected snapshot IDs (e.g., an active restore target).
       if (kind === "auto") {
-        const autoIndices: number[] = [];
-        for (let i = 0; i < nextSnapshots.length; i += 1) {
-          if (nextSnapshots[i]?.kind === "auto") {
-            autoIndices.push(i);
+        const protectedIds = new Set<string>([record.id, ...(options.protectedSnapshotIds ?? [])]);
+        const autoEntries = nextSnapshots
+          .map((snap, idx) => ({ snap, idx }))
+          .filter((entry) => entry.snap.kind === "auto")
+          .sort((a, b) => a.snap.created_at.localeCompare(b.snap.created_at) || b.idx - a.idx);
+        let autoCount = autoEntries.length;
+        const toPruneIds = new Set<string>();
+        for (const candidate of autoEntries) {
+          if (autoCount <= maxAutoSnapshots) {
+            break;
           }
+          if (protectedIds.has(candidate.snap.id)) {
+            continue;
+          }
+          toPruneIds.add(candidate.snap.id);
+          autoCount -= 1;
         }
-        while (autoIndices.length > maxAutoSnapshots) {
-          const oldestIdx = autoIndices.pop();
-          if (oldestIdx === undefined) break;
-          const [removed] = nextSnapshots.splice(oldestIdx, 1);
-          if (removed) {
-            prunedSnapshotIds.push(removed.id);
+        for (let i = nextSnapshots.length - 1; i >= 0; i -= 1) {
+          const item = nextSnapshots[i];
+          if (item && toPruneIds.has(item.id)) {
+            nextSnapshots.splice(i, 1);
+            prunedSnapshotIds.push(item.id);
             await deleteSnapshotArtifacts({
-              record: removed,
+              record: item,
               realSnapshotsDir,
               entry: ctx.entry,
               config: ctx.config,
@@ -1454,7 +1585,11 @@ export async function restoreLaneSnapshot(
         ctx.worktree.workspaceId,
         ctx.registryOptions,
       );
-      const index = await readSnapshotIndexFromDir(ctx.worktree.workspaceId, realSnapshotsDir);
+      const index = await readSnapshotIndexFromDir(
+        ctx.worktree.workspaceId,
+        realSnapshotsDir,
+        true,
+      );
       const sorted = [...index.snapshots].sort((a, b) => b.created_at.localeCompare(a.created_at));
 
       const rawTarget = (options.target ?? "latest").trim();
@@ -1489,6 +1624,7 @@ export async function restoreLaneSnapshot(
       let safetySkippedOver500Mb = false;
 
       // Save an automatic pre-restore safety snapshot first so the user can undo.
+      // Protect `targetRecord.id` from rolling auto-snapshot pruning!
       if (!options.skipSafetySnapshot) {
         try {
           const safetyRes = await saveLaneSnapshot({
@@ -1497,6 +1633,7 @@ export async function restoreLaneSnapshot(
             kind: "auto",
             trigger: "pre_restore",
             force: false,
+            protectedSnapshotIds: [targetRecord.id],
           });
           safetySnapshot = safetyRes.snapshot;
           safetySkippedOver500Mb = safetyRes.pgOver500MbSkip;
@@ -1614,7 +1751,10 @@ export async function restoreLaneSnapshot(
           });
 
           const tmpDb = buildPgTempSwapDbName(ctx.worktree.workspaceId);
-          const oldDb = buildPgTempSwapDbName(ctx.worktree.workspaceId);
+          let oldDb = buildPgTempSwapDbName(ctx.worktree.workspaceId);
+          while (oldDb === tmpDb) {
+            oldDb = buildPgTempSwapDbName(ctx.worktree.workspaceId);
+          }
           assertPgTempDbAllowed(tmpDb, targetDb);
           assertPgTempDbAllowed(oldDb, targetDb);
 
@@ -1663,6 +1803,7 @@ export async function restoreLaneSnapshot(
                   `ALTER DATABASE ${quotePgIdentifier(tmpDb, "temp database")} RENAME TO ${quotePgIdentifier(targetDb, "database")}`,
                 );
                 createdTmp = false;
+                renamedTargetToOld = false;
 
                 // Step 3: Clean up the old isolated DB copy (PG >= 13 FORCE / PG < 13 legacy drop).
                 await dropPgManagedHelperDb(client, oldDb, "tmp", versionNum).catch(() => {});
@@ -1690,7 +1831,9 @@ export async function restoreLaneSnapshot(
           continue;
         }
 
-        // PostgreSQL `schema` restore
+        // PostgreSQL `schema` restore: 2-phase atomic rename swap under pg_advisory_lock.
+        // Never pre-create `<targetSchema>`, because `pg_dump -Fc --schema <targetSchema>`
+        // emits `CREATE SCHEMA "<targetSchema>";` which would collide inside `--single-transaction`.
         if (!drv.artifact_file) {
           throw new CliError(
             "SNAPSHOT_CORRUPT",
@@ -1706,6 +1849,12 @@ export async function restoreLaneSnapshot(
           config: pgCfg,
           stateName: drv.state_name,
         });
+        if (!drv.target_schema || drv.target_schema !== targetSchema) {
+          throw new CliError(
+            "SNAPSHOT_SCHEMA_MISMATCH",
+            `PostgreSQL schema snapshot "${targetRecord.name}" targets schema "${drv.target_schema ?? ""}", which does not match lane schema "${targetSchema}".`,
+          );
+        }
 
         const snapDir = await ensureSecureNonSymlinkSubdir(realSnapshotsDir, validSnapId, 0o700);
         const safeArtifactName = path.basename(drv.artifact_file);
@@ -1726,12 +1875,6 @@ export async function restoreLaneSnapshot(
           );
         }
 
-        await withPgClient(pgClientFactory, conn.targetDbUrl, drv.state_name, async (client) => {
-          const qSchema = quotePgIdentifier(targetSchema, "schema");
-          await client.query(`DROP SCHEMA IF EXISTS ${qSchema} CASCADE`);
-          await client.query(`CREATE SCHEMA ${qSchema}`);
-        });
-
         const toolEnv: NodeJS.ProcessEnv = stripDirectiveEnv({
           ...ctx.hostEnv,
           ...(conn.password.length > 0 ? { PGPASSWORD: conn.password } : {}),
@@ -1741,6 +1884,8 @@ export async function restoreLaneSnapshot(
           "--no-owner",
           "--no-privileges",
           "--single-transaction",
+          "--schema",
+          targetSchema,
           "-h",
           conn.host,
           "-p",
@@ -1750,7 +1895,38 @@ export async function restoreLaneSnapshot(
           targetDb,
           dumpPath,
         ];
-        await pgToolRunner("pg_restore", restoreArgs, { env: toolEnv, timeoutMs: 120_000 });
+
+        const oldSchema = buildPgOldSchemaName(targetSchema);
+        const qSchema = quotePgIdentifier(targetSchema, "schema");
+        const qOldSchema = quotePgIdentifier(oldSchema, "old schema");
+
+        await withPgClient(pgClientFactory, conn.targetDbUrl, drv.state_name, async (client) => {
+          await client.query("SELECT pg_advisory_lock(hashtext($1))", [targetSchema]);
+          let renamedToOld = false;
+          try {
+            // Phase 1: Atomically move live schema aside (do NOT pre-create targetSchema).
+            await client.query(`ALTER SCHEMA ${qSchema} RENAME TO ${qOldSchema}`);
+            renamedToOld = true;
+
+            // Phase 2: Restore targetSchema from dump in a single transaction.
+            await pgToolRunner("pg_restore", restoreArgs, { env: toolEnv, timeoutMs: 120_000 });
+            renamedToOld = false;
+
+            // Phase 3: Drop old backup schema only after restore succeeded.
+            await client.query(`DROP SCHEMA IF EXISTS ${qOldSchema} CASCADE`);
+          } catch (error) {
+            // Rollback guarantee: remove any partial targetSchema and rename oldSchema back.
+            if (renamedToOld) {
+              await client.query(`DROP SCHEMA IF EXISTS ${qSchema} CASCADE`).catch(() => {});
+              await client.query(`ALTER SCHEMA ${qOldSchema} RENAME TO ${qSchema}`).catch(() => {});
+            }
+            throw error;
+          } finally {
+            await client
+              .query("SELECT pg_advisory_unlock(hashtext($1))", [targetSchema])
+              .catch(() => {});
+          }
+        });
       }
 
       await recordWtlaneStatEvent({ snapshots_restored: 1 }, ctx.registryOptions).catch(() => {});
@@ -1833,7 +2009,11 @@ export async function deleteLaneSnapshot(
         ctx.worktree.workspaceId,
         ctx.registryOptions,
       );
-      const index = await readSnapshotIndexFromDir(ctx.worktree.workspaceId, realSnapshotsDir);
+      const index = await readSnapshotIndexFromDir(
+        ctx.worktree.workspaceId,
+        realSnapshotsDir,
+        true,
+      );
       const matchIdx = index.snapshots.findIndex((s) => s.id === rawTarget || s.name === rawTarget);
       if (matchIdx === -1) {
         throw new CliError(
@@ -1908,12 +2088,7 @@ export async function cleanupWorkspaceSnapshots(params: {
   if (realSnapshotsDir) {
     const index = await readSnapshotIndexFromDir(validWsId, realSnapshotsDir);
     for (const rec of index.snapshots) {
-      for (const drv of rec.drivers) {
-        if (drv.driver === "postgres" && drv.strategy === "pg-template" && drv.pg_snap_db) {
-          droppedPgDbs.add(drv.pg_snap_db);
-        }
-      }
-      await deleteSnapshotArtifacts({
+      const actuallyDropped = await deleteSnapshotArtifacts({
         record: rec,
         realSnapshotsDir,
         entry: params.entry,
@@ -1923,12 +2098,17 @@ export async function cleanupWorkspaceSnapshots(params: {
         pgClientFactory,
         warnings,
       });
+      for (const dbName of actuallyDropped) {
+        droppedPgDbs.add(dbName);
+      }
     }
     await rm(realSnapshotsDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  // Also sweep any detached `wtlane_snap_<wsHash8>_*` PG DBs on the server.
-  const wsPrefix = `${WTLANE_SNAP_DB_PREFIX}${buildWorkspaceHash8(validWsId)}_`;
+  // Also sweep any detached `wtlane_snap_<wsHash8>_*` and `wtlane_tmp_<wsHash8>_*` PG DBs on the server.
+  const wsHash8 = buildWorkspaceHash8(validWsId);
+  const snapWsPrefix = `${WTLANE_SNAP_DB_PREFIX}${wsHash8}_`;
+  const tmpWsPrefix = `${WTLANE_TMP_DB_PREFIX}${wsHash8}_`;
   const pgResources = Object.entries(params.entry?.resources ?? {}).filter(
     ([, meta]) => (meta.kind ?? meta.driver) === "postgres",
   );
@@ -1952,17 +2132,20 @@ export async function cleanupWorkspaceSnapshots(params: {
 
       await withPgClient(pgClientFactory, conn.maintenanceUrl, stateName, async (client) => {
         const versionNum = await detectPgServerVersionNum(client);
-        const res = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [
-          `${wsPrefix}%`,
-        ]);
+        const res = await client.query(
+          "SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2",
+          [`${snapWsPrefix}%`, `${tmpWsPrefix}%`],
+        );
         for (const row of res.rows) {
           const dbName = typeof row.datname === "string" ? row.datname : "";
-          if (!dbName.startsWith(wsPrefix) || !PG_SNAP_DB_PATTERN.test(dbName)) {
+          const isSnap = dbName.startsWith(snapWsPrefix) && PG_SNAP_DB_PATTERN.test(dbName);
+          const isTmp = dbName.startsWith(tmpWsPrefix) && PG_TMP_DB_PATTERN.test(dbName);
+          if (!isSnap && !isTmp) {
             continue;
           }
           await client.query("SELECT pg_advisory_lock(hashtext($1))", [dbName]);
           try {
-            await dropPgManagedHelperDb(client, dbName, "snap", versionNum);
+            await dropPgManagedHelperDb(client, dbName, isSnap ? "snap" : "tmp", versionNum);
             droppedPgDbs.add(dbName);
           } finally {
             await client.query("SELECT pg_advisory_unlock(hashtext($1))", [dbName]).catch(() => {});
@@ -2017,24 +2200,25 @@ export async function cleanupOrphanPgSnapshotDbs(params: {
 
       await withPgClient(pgClientFactory, conn.maintenanceUrl, stateName, async (client) => {
         const versionNum = await detectPgServerVersionNum(client);
-        const res = await client.query("SELECT datname FROM pg_database WHERE datname LIKE $1", [
-          `${WTLANE_SNAP_DB_PREFIX}%`,
-        ]);
+        const res = await client.query(
+          "SELECT datname FROM pg_database WHERE datname LIKE $1 OR datname LIKE $2",
+          [`${WTLANE_SNAP_DB_PREFIX}%`, `${WTLANE_TMP_DB_PREFIX}%`],
+        );
         for (const row of res.rows) {
           const dbName = typeof row.datname === "string" ? row.datname : "";
-          if (!PG_SNAP_DB_PATTERN.test(dbName)) {
+          const isSnap = PG_SNAP_DB_PATTERN.test(dbName);
+          const isTmp = PG_TMP_DB_PATTERN.test(dbName);
+          if (!isSnap && !isTmp) {
             continue;
           }
-          const wsHash8 = dbName.slice(
-            WTLANE_SNAP_DB_PREFIX.length,
-            WTLANE_SNAP_DB_PREFIX.length + 8,
-          );
+          const prefixLen = isSnap ? WTLANE_SNAP_DB_PREFIX.length : WTLANE_TMP_DB_PREFIX.length;
+          const wsHash8 = dbName.slice(prefixLen, prefixLen + 8);
           if (activeWsHashes.has(wsHash8)) {
             continue;
           }
           await client.query("SELECT pg_advisory_lock(hashtext($1))", [dbName]);
           try {
-            await dropPgManagedHelperDb(client, dbName, "snap", versionNum);
+            await dropPgManagedHelperDb(client, dbName, isSnap ? "snap" : "tmp", versionNum);
             dropped.push(dbName);
           } finally {
             await client.query("SELECT pg_advisory_unlock(hashtext($1))", [dbName]).catch(() => {});

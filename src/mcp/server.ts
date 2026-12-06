@@ -103,7 +103,7 @@ export const MAX_MCP_MESSAGE_BYTES = 1024 * 1024;
 
 export interface McpToolAnnotations {
   readonly readOnlyHint: boolean;
-  readonly destructiveHint: false;
+  readonly destructiveHint: boolean;
   readonly idempotentHint: boolean;
 }
 
@@ -153,6 +153,12 @@ const ENSURE_ANNOTATIONS: McpToolAnnotations = {
 const RESTART_ANNOTATIONS: McpToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: false,
+  idempotentHint: false,
+};
+
+const RESTORE_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
   idempotentHint: false,
 };
 
@@ -424,7 +430,7 @@ export const MCP_RESTORE_TOOL_DEFINITION: McpToolDefinition = {
     },
     additionalProperties: false,
   },
-  annotations: RESTART_ANNOTATIONS,
+  annotations: RESTORE_ANNOTATIONS,
 } as const;
 
 export interface McpToolSetOptions {
@@ -2536,17 +2542,23 @@ export class WtlaneMcpServer {
       );
     }
 
-    const rawTarget = args.name !== undefined ? args.name : args.snapshot;
-    let targetSelector = "latest";
-    if (rawTarget !== undefined) {
-      if (typeof rawTarget !== "string" || rawTarget.trim().length === 0) {
-        return makeErrorResponse(
-          id,
-          JSONRPC_INVALID_PARAMS,
-          'Invalid params for wtlane_restore: "name"/"snapshot" must be a non-empty string',
-        );
+    const validateRestoreSelector = (
+      rawVal: unknown,
+      fieldName: "name" | "snapshot",
+    ):
+      | { readonly ok: true; readonly value: string }
+      | { readonly ok: false; readonly error: JsonRpcResponse } => {
+      if (typeof rawVal !== "string" || rawVal.trim().length === 0) {
+        return {
+          ok: false,
+          error: makeErrorResponse(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            `Invalid params for wtlane_restore: "${fieldName}" must be a non-empty string`,
+          ),
+        };
       }
-      const trimmed = rawTarget.trim();
+      const trimmed = rawVal.trim();
       if (trimmed.toLowerCase() !== "latest") {
         const validAsId = SNAPSHOT_ID_PATTERN.test(trimmed);
         let validAsName = false;
@@ -2563,15 +2575,50 @@ export class WtlaneMcpServer {
           hasAsciiControlChar(trimmed) ||
           (!validAsId && !validAsName)
         ) {
-          return makeErrorResponse(
-            id,
-            JSONRPC_INVALID_PARAMS,
-            `Invalid params for wtlane_restore: invalid snapshot selector "${trimmed}"`,
-          );
+          return {
+            ok: false,
+            error: makeErrorResponse(
+              id,
+              JSONRPC_INVALID_PARAMS,
+              `Invalid params for wtlane_restore: invalid snapshot selector "${trimmed}"`,
+            ),
+          };
         }
       }
-      targetSelector = trimmed;
+      return { ok: true, value: trimmed };
+    };
+
+    let validatedName: string | undefined;
+    if (args.name !== undefined) {
+      const check = validateRestoreSelector(args.name, "name");
+      if (!check.ok) {
+        return check.error;
+      }
+      validatedName = check.value;
     }
+
+    let validatedSnapshot: string | undefined;
+    if (args.snapshot !== undefined) {
+      const check = validateRestoreSelector(args.snapshot, "snapshot");
+      if (!check.ok) {
+        return check.error;
+      }
+      validatedSnapshot = check.value;
+    }
+
+    if (
+      validatedName !== undefined &&
+      validatedSnapshot !== undefined &&
+      validatedName !== validatedSnapshot
+    ) {
+      return makeErrorResponse(
+        id,
+        JSONRPC_INVALID_PARAMS,
+        'Invalid params for wtlane_restore: conflicting "name" and "snapshot" arguments',
+      );
+    }
+
+    const targetSelector = validatedName ?? validatedSnapshot ?? "latest";
 
     const cwdCheck = await resolveValidatedCwd(this.cwd, args, "wtlane_restore");
     if (!cwdCheck.ok) {

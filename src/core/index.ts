@@ -159,6 +159,7 @@ export {
   listLinuxProcessGroupMembers,
   listMacOsProcessGroupMembers,
   measurePgidRssBytes,
+  measurePgidRssBytesBatch,
   normalizeMacOsLstart,
   type ParsedLinuxProcStat,
   type ParsedMacOsPsEntry,

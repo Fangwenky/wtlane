@@ -686,7 +686,10 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
     if (deny) {
       try {
         const { recordWtlaneStatEvent } = await import("../core/stats.js");
-        const { summary } = await recordWtlaneStatEvent({ guard_blocks: 1 }, { env });
+        const { summary } = await recordWtlaneStatEvent(
+          { guard_blocks: 1 },
+          { env, homeDir: options.homeDir, lockTimeoutMs: 250 },
+        );
         if (summary.guard_blocks_30d > 0) {
           const n = summary.guard_blocks_30d;
           const mod100 = n % 100;
@@ -746,7 +749,7 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
       if (deny) {
         const decision = {
           decision: "deny",
-          reason: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+          reason: `[wtlane] ${reasonText} (${modeLabel})${guardMonthNote}. Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
         };
         return {
           exitCode: 0,
@@ -773,8 +776,8 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
     if (deny) {
       const decision = {
         permission: "deny",
-        user_message: `[wtlane] Blocked unwrapped command in linked worktree (${modeLabel}). Run instead: ${match.suggestedCommand}`,
-        agent_message: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+        user_message: `[wtlane] Blocked unwrapped command in linked worktree (${modeLabel})${guardMonthNote}. Run instead: ${match.suggestedCommand}`,
+        agent_message: `[wtlane] ${reasonText} (${modeLabel})${guardMonthNote}. Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
       };
       return {
         exitCode: 0,

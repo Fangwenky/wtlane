@@ -51,32 +51,24 @@ auto_compose = false
 mode = "guard" # "guard" (default, blocks destructive commands & advises standard) | "advise" | "enforce"
 
 [lanes]
-worktree_dir = "../" # optional target base directory for `wtlane go` / `wtlane pr`
+dir_template = "{{repo}}-{{slug}}" # optional relative path template under repo parent dir (no "."/"..", must contain "{{slug}}")
 
 [exec]
-auto_port_flags = true # auto-inject framework port flags (Next.js/Vite/Astro/Nuxt/etc.) when omitted
-
-[snapshots]
-auto_snapshot_before_migrate = true # rolling pre-migrate/pre-seed snapshots (non-primary only)
-snapshot_max_mb = 500               # auto-skip Postgres DBs larger than 500 MB
-max_auto_snapshots = 3              # retain latest 3 auto snapshots (manual snapshots are never pruned)
+auto_inject_port = true # auto-inject framework port flags (Next.js/Vite/Nuxt/Astro/Remix/Uvicorn/Flask/Django/Rails) when omitted
 ```
 
-| Section / Field                          | Type                                         | Default           | Description                                                                                                                                                                                           |
-| ---------------------------------------- | -------------------------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ports.pool`                             | `[int, int]`                                 | `[14000, 19999]`  | Default port pool used when a repo/sidecar omits `[ports].pool`.                                                                                                                                      |
-| `ports.slot_size`                        | `int` (`1..1000`)                            | `10`              | Default ports reserved per worktree slot.                                                                                                                                                             |
-| `proxy.mode`                             | `"auto" \| "portless" \| "builtin" \| "off"` | `"auto"`          | Default reverse proxy mode.                                                                                                                                                                           |
-| `proxy.port`                             | `int`                                        | `1355`            | Default built-in / portless proxy port.                                                                                                                                                               |
-| `proxy.domain`                           | `string`                                     | `"localhost"`     | Default DNS routing suffix.                                                                                                                                                                           |
-| `zero_config.enabled`                    | `boolean`                                    | `true`            | Enable automatic runtime Zero-Config (including two-stage Monorepo & Go/Rust detection, up to 6 services) when no `wtlane.toml` or sidecar exists.                                                    |
-| `zero_config.auto_compose`               | `boolean`                                    | `false`           | Opt-in flag to enable the `[state.infra]` Docker Compose driver in Zero-Config mode (`ports_mode = "auto"`).                                                                                          |
-| `hooks.mode`                             | `"advise" \| "guard" \| "enforce"`           | `"guard"`         | Controls `wtlane hook` behavior in linked worktrees (`guard` blocks destructive DB/volume commands while keeping standard `dev`/`test` runs non-blocking; set via `wtlane setup --hook-mode <mode>`). |
-| `lanes.worktree_dir`                     | `string`                                     | Parent of primary | Base directory for worktrees created by `wtlane go <branch>` and `wtlane pr <number>`.                                                                                                                |
-| `exec.auto_port_flags`                   | `boolean`                                    | `true`            | Transparently inject framework port flags (`--port` / `-p`) for Vite, Next.js, Astro, Nuxt, Remix, Rails, Django, FastAPI, etc. when the user command does not already specify a port flag.           |
-| `snapshots.auto_snapshot_before_migrate` | `boolean`                                    | `true`            | Automatically save a rolling database snapshot before `migrate_cmd` / `seed_cmd` and recognized migration commands in linked worktrees.                                                               |
-| `snapshots.snapshot_max_mb`              | `int`                                        | `500`             | Maximum Postgres database size (MB) eligible for automatic snapshots (`> 500 MB` skips auto-snapshot cleanly; manual `wtlane snap save --force` still works).                                         |
-| `snapshots.max_auto_snapshots`           | `int`                                        | `3`               | Maximum rolling auto snapshots retained per lane (oldest auto snapshots are pruned automatically; manual snapshots are never deleted).                                                                |
+| Section / Field            | Type                                         | Default          | Description                                                                                                                                                                                                                        |
+| -------------------------- | -------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ports.pool`               | `[int, int]`                                 | `[14000, 19999]` | Default port pool used when a repo/sidecar omits `[ports].pool`.                                                                                                                                                                   |
+| `ports.slot_size`          | `int` (`1..1000`)                            | `10`             | Default ports reserved per worktree slot.                                                                                                                                                                                          |
+| `proxy.mode`               | `"auto" \| "portless" \| "builtin" \| "off"` | `"auto"`         | Default reverse proxy mode.                                                                                                                                                                                                        |
+| `proxy.port`               | `int`                                        | `1355`           | Default built-in / portless proxy port.                                                                                                                                                                                            |
+| `proxy.domain`             | `string`                                     | `"localhost"`    | Default DNS routing suffix.                                                                                                                                                                                                        |
+| `zero_config.enabled`      | `boolean`                                    | `true`           | Enable automatic runtime Zero-Config (including two-stage Monorepo & Go/Rust detection, up to 6 services) when no `wtlane.toml` or sidecar exists.                                                                                 |
+| `zero_config.auto_compose` | `boolean`                                    | `false`          | Opt-in flag to enable the `[state.infra]` Docker Compose driver in Zero-Config mode (`ports_mode = "auto"`).                                                                                                                       |
+| `hooks.mode`               | `"advise" \| "guard" \| "enforce"`           | `"guard"`        | Controls `wtlane hook` behavior in linked worktrees (`guard` blocks destructive DB/volume commands while keeping standard `dev`/`test` runs non-blocking; set via `wtlane setup --hook-mode <mode>`).                              |
+| `lanes.dir_template`       | `string`                                     | Sibling dir      | Optional relative worktree directory template under the repository's parent directory for `wtlane go <branch>` and `wtlane pr <number>` (forbids absolute paths, `.`, and `..` segments; must contain the `{{slug}}` placeholder). |
+| `exec.auto_inject_port`    | `boolean`                                    | `true`           | Transparently inject framework port flags/env for Next.js, Vite, Nuxt, Astro, Remix, Uvicorn, Flask, Django, and Rails when the user command does not already specify a port flag (disable per-run with `--no-port-inject`).       |
 
 ### Zero-Pollution Sidecar Config (`wtlane init --global [--auto-isolate]`)
 
@@ -135,6 +127,11 @@ subdomain = "api-{{worktree.slug}}"
 port_ref = "api"
 path = "/"
 websocket = true
+
+[snapshots]
+auto_snapshot_before_migrate = true
+snapshot_max_mb = 500
+max_auto_snapshots = 3
 ```
 
 ## `[project]`
@@ -205,7 +202,7 @@ Each `[state.<name>]` block selects a `driver`:
 | `maintenance_db`                 | `"postgres"` / `"template1"`            | Maintenance database used for `CREATE`/`DROP DATABASE`.                                                                                                                                                                                                                   |
 | `terminate_template_connections` | `false`                                 | Allow terminating active connections on the template DB on PG error `55006`.                                                                                                                                                                                              |
 | `on_template_busy`               | `"error"`                               | `"error" \| "schema-dump" \| "terminate"`. In `"schema-dump"` mode, PG `55006` automatically falls back to `pg_dump --schema-only` (password via `PGPASSWORD` env only) into a fresh `wtlane_*` DB followed by `seed_cmd`.                                                |
-| `hidden_template`                | `true`                                  | Maintains a hidden `ALLOW_CONNECTIONS = false` template copy (`wtlane_tpl_*`) for lock-free fast `CREATE DATABASE ... WITH TEMPLATE` cloning.                                                                                                                             |
+| `hidden_template`                | `false` (opt-in)                        | Opt-in zero-connection hidden template copy (`wtlane_tpl_*`, `ALLOW_CONNECTIONS = false`) for lock-free fast `CREATE DATABASE ... WITH TEMPLATE` cloning.                                                                                                                 |
 | `auto_snapshot_before_migrate`   | Inherited from `[snapshots]` (`true`)   | Override per-state automatic pre-migrate snapshot creation before `migrate_cmd` / `seed_cmd` (skips DBs `> 500 MB`).                                                                                                                                                      |
 | `url_schema_style`               | `"auto"`                                | `"auto" \| "search_path" \| "query-schema"`. `"auto"` emits `?schema=<wtlane_schema>` when `DATABASE_URL` uses `?schema=` or `prisma/schema.prisma` exists (Prisma compatible), else `options=-csearch_path%3D<schema>`.                                                  |
 | `migrate_cmd`                    | —                                       | Optional shell command executed inside the worktree with isolated DB env (`url_env` / `PGDATABASE` / `PGOPTIONS`, never primary) on initial creation (`created = true`) and `--reset-state`; skipped on idempotent re-`up`. Repo-defined commands require `wtlane trust`. |
@@ -248,6 +245,16 @@ Each `[state.<name>]` block selects a `driver`:
 | `volumes.down_volumes`    | `false`                                 | Pass `-v` during `docker compose down` teardown (can also be toggled per-run with `wtlane down --volumes`; `wtlane gc` always cleans orphaned project-scoped named volumes while never touching `external: true` volumes).                                                                                      |
 | `ports_mode`              | `"auto"`                                | `"auto" \| "manual"`. `"auto"` losslessly remaps short, long, protocol, IP, and range host port mappings from `compose_files` via `!override` (hand-written `services.<svc>.ports` always take precedence) and resets `container_name` via Compose v2.24.4+ `!reset null` with `networks.aliases` preservation. |
 | `services.<svc>.ports`    | `[]`                                    | Array of `{ container, port_ref, bind_host? }` overridden via Compose v2.20+ `!override`.                                                                                                                                                                                                                       |
+
+## `[snapshots]`
+
+Repository/sidecar database snapshot defaults for linked worktrees (`wtlane snap` and automatic pre-migrate snapshots):
+
+| Field                          | Type      | Default | Description                                                                                                                                                                                            |
+| ------------------------------ | --------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auto_snapshot_before_migrate` | `boolean` | `true`  | Automatically save a rolling database snapshot before `migrate_cmd` / `seed_cmd` and recognized migration commands in linked worktrees (can be overridden per state or skipped with `--no-auto-snap`). |
+| `snapshot_max_mb`              | `int`     | `500`   | Maximum database size in MB (`1..100000`) eligible for automatic snapshots (`> limit` skips auto-snapshot cleanly; manual `wtlane snap save` requires `--force`).                                      |
+| `max_auto_snapshots`           | `int`     | `3`     | Maximum rolling auto snapshots retained per lane (`1..50`); oldest non-protected auto snapshots are pruned automatically while manual snapshots are never deleted.                                     |
 
 ## `[proxy]` & `[routes.<name>]`
 

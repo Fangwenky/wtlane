@@ -16,6 +16,7 @@ import {
   formatGuardMicroReceipt,
   formatSnapMicroReceipt,
 } from "../../src/cli/receipts.js";
+import { acquireFileLock } from "../../src/core/lock.js";
 import { runUp } from "../../src/core/orchestrator.js";
 import { listLaneSnapshots } from "../../src/core/snapshot.js";
 import {
@@ -24,7 +25,8 @@ import {
   summarizeWtlaneStats,
 } from "../../src/core/stats.js";
 import { detectWorktree } from "../../src/core/worktree.js";
-import { createMcpServer } from "../../src/mcp/server.js";
+import { runHook } from "../../src/hooks/runner.js";
+import { createMcpServer, MCP_RESTORE_TOOL_DEFINITION } from "../../src/mcp/server.js";
 import { createDefaultProxyManager } from "../../src/proxy/index.js";
 import {
   createControlTowerHandler,
@@ -1043,6 +1045,670 @@ describe("v0.5.0 M3 — Micro-Receipts, Privacy-Free stats.json & Docs/Hard-Boun
           `Broken link "${rawTarget}" in ${relFile}`,
         ).resolves.toBeUndefined();
       }
+    }
+  });
+
+  it("Round 1 regression: P1-5/6/7 UI error-pack/reset/snapshot security & audit, P2 gzip;q=0 / method split / force validation / MCP restore destructiveHint, P1-8/9 & P2 DOM, P1-10 hook stats timeout & P1-11 docs", async () => {
+    const fx = await createSqliteFixture();
+    const linkedWsId = fx.linkedInfo.workspaceId;
+    const primaryWsId = fx.primaryInfo.workspaceId;
+
+    // 1. P2 MCP wtlane_restore destructiveHint + strict args.snapshot validation
+    expect(MCP_RESTORE_TOOL_DEFINITION.annotations.destructiveHint).toBe(true);
+    const mcp = createMcpServer({
+      cwd: fx.linkedWt,
+      env: fx.env,
+      stateDir: fx.stateDir,
+      allowOps: true,
+    });
+    const badSnapArg = await mcp.handleMessage({
+      jsonrpc: "2.0",
+      id: 91,
+      method: "tools/call",
+      params: {
+        name: "wtlane_restore",
+        arguments: { cwd: fx.linkedWt, name: "ok", snapshot: "../evil" },
+      },
+    });
+    expect(badSnapArg && "error" in badSnapArg ? badSnapArg.error.code : undefined).toBe(-32602);
+    const conflictSnapArg = await mcp.handleMessage({
+      jsonrpc: "2.0",
+      id: 92,
+      method: "tools/call",
+      params: { name: "wtlane_restore", arguments: { cwd: fx.linkedWt, name: "a", snapshot: "b" } },
+    });
+    expect(
+      conflictSnapArg && "error" in conflictSnapArg ? conflictSnapArg.error.code : undefined,
+    ).toBe(-32602);
+
+    // 2. UI backend P1-5, P1-6, P1-7 & P2 tests
+    let boundPort = 0;
+    const handler = createControlTowerHandler({
+      stateDir: fx.stateDir,
+      configDir: fx.configDir,
+      env: fx.env,
+      cwd: fx.linkedWt,
+      proxyManager: noopProxy,
+      getAllowedPorts: () => (boundPort > 0 ? [boundPort] : []),
+    });
+    const server = http.createServer((req, res) => {
+      void handler.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    boundPort = port;
+    const host = `127.0.0.1:${port}`;
+    const origin = `http://${host}`;
+
+    try {
+      // P2: Accept-Encoding: gzip;q=0 must NOT compress
+      const noGzRes = await sendHttpRaw({
+        port,
+        method: "GET",
+        path: "/",
+        headers: { Host: host, "Accept-Encoding": "gzip;q=0" },
+      });
+      expect(noGzRes.status).toBe(200);
+      expect(noGzRes.headers["content-encoding"]).toBeUndefined();
+      const csrf = noGzRes.body.match(/<meta name="wtlane-csrf" content="([^"]+)">/)?.[1] ?? "";
+      expect(csrf).toHaveLength(64);
+      const mutHeaders = {
+        Host: host,
+        Origin: origin,
+        "Sec-Fetch-Site": "same-origin",
+        "X-Wtlane-Token": csrf,
+        "Content-Type": "application/json",
+      };
+
+      // P2: Clear 405 separation between DELETE /:snapId and POST /:snapId/delete
+      const postBareDelete = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/snapshots/snap_deadbeef`,
+        headers: mutHeaders,
+        body: "{}",
+      });
+      expect(postBareDelete.status).toBe(405);
+      expect(postBareDelete.headers.allow).toBe("DELETE");
+
+      const delPostSuffix = await sendHttpRaw({
+        port,
+        method: "DELETE",
+        path: `/api/lanes/${linkedWsId}/snapshots/snap_deadbeef/delete`,
+        headers: mutHeaders,
+        body: "{}",
+      });
+      expect(delPostSuffix.status).toBe(405);
+      expect(delPostSuffix.headers.allow).toBe("POST");
+
+      // P2: POST /snapshots rejects non-boolean force and returns sanitized snapshot (no internal paths)
+      const badForce = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/snapshots`,
+        headers: mutHeaders,
+        body: JSON.stringify({ name: "s1", force: "yes" }),
+      });
+      expect(badForce.status).toBe(400);
+
+      const goodSnap = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/snapshots`,
+        headers: mutHeaders,
+        body: JSON.stringify({ name: "sanitized-1" }),
+      });
+      expect(goodSnap.status).toBe(200);
+      expect(goodSnap.body).not.toContain("target_path");
+      expect(goodSnap.body).not.toContain("artifact_file");
+
+      // P1-7: Primary 403 on snapshot write records `denied` audit event; missing target records `error` audit event
+      const primaryDeny = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${primaryWsId}/snapshots`,
+        headers: mutHeaders,
+        body: JSON.stringify({ name: "nope" }),
+      });
+      expect(primaryDeny.status).toBe(403);
+      const primaryAudit = await readFile(
+        path.join(fx.stateDir, "workspaces", primaryWsId, "audit.jsonl"),
+        "utf8",
+      );
+      expect(primaryAudit).toContain('"action":"ui_snapshot_save"');
+      expect(primaryAudit).toContain('"outcome":"denied"');
+
+      const missingRestore = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/snapshots/snap_000000000000000000000000/restore`,
+        headers: mutHeaders,
+        body: "{}",
+      });
+      expect(missingRestore.status).toBe(500);
+      const linkedAudit = await readFile(
+        path.join(fx.stateDir, "workspaces", linkedWsId, "audit.jsonl"),
+        "utf8",
+      );
+      expect(linkedAudit).toContain('"action":"ui_snapshot_restore"');
+      expect(linkedAudit).toContain('"outcome":"error"');
+
+      // P1-6: Reset records `allowed` audit event, and rejects symlinked audit.jsonl with 403
+      const resetOk = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/reset`,
+        headers: mutHeaders,
+        body: "{}",
+      });
+      expect(resetOk.status).toBe(200);
+      const auditAfterReset = await readFile(
+        path.join(fx.stateDir, "workspaces", linkedWsId, "audit.jsonl"),
+        "utf8",
+      );
+      expect(auditAfterReset).toContain('"action":"ui_reset"');
+      expect(auditAfterReset).toContain('"outcome":"allowed"');
+
+      const outsideTarget = path.join(fx.rootDir, "outside-audit.txt");
+      await writeFile(outsideTarget, "untouched\n", "utf8");
+      const linkedAuditPath = path.join(fx.stateDir, "workspaces", linkedWsId, "audit.jsonl");
+      await rm(linkedAuditPath, { force: true });
+      await symlink(outsideTarget, linkedAuditPath);
+      const resetSymlink = await sendHttpRaw({
+        port,
+        method: "POST",
+        path: `/api/lanes/${linkedWsId}/reset`,
+        headers: mutHeaders,
+        body: "{}",
+      });
+      expect(resetSymlink.status).toBe(403);
+      expect(JSON.parse(resetSymlink.body).error).toBe("path_security_violation");
+      expect(await readFile(outsideTarget, "utf8")).toBe("untouched\n");
+
+      // P1-5: GET /error-pack returns 403 path_security_violation when workspace logs/ is symlinked
+      const linkedLogsDir = path.join(fx.stateDir, "workspaces", linkedWsId, "logs");
+      await rm(linkedLogsDir, { recursive: true, force: true });
+      await symlink(fx.rootDir, linkedLogsDir);
+      const epSymlink = await sendHttpRaw({
+        port,
+        method: "GET",
+        path: `/api/lanes/${linkedWsId}/error-pack`,
+        headers: { Host: host, "Sec-Fetch-Site": "same-origin" },
+      });
+      expect(epSymlink.status).toBe(403);
+      expect(JSON.parse(epSymlink.body).error).toBe("path_security_violation");
+    } finally {
+      handler.dispose();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 3. P1-8, P1-9 & P2 Frontend VM DOM regression (re-alert after recovery & new 5xx ts, Cancel keeps popover open, POSIX cd escaping)
+    const html = renderControlTowerPage("a".repeat(64), "b".repeat(22));
+    const script = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i)?.[1] ?? "";
+    const byId = new Map<string, Record<string, unknown>>();
+    const docListeners: Record<string, Array<(e: unknown) => void>> = {};
+    let copiedText = "";
+
+    type VmNode = {
+      tagName?: string;
+      id: string;
+      className: string;
+      classList: { contains: (c: string) => boolean };
+      hidden: boolean;
+      textContent: string;
+      style: Record<string, string>;
+      childNodes: VmNode[];
+      parentNode: VmNode | null;
+      attrs: Map<string, string>;
+      listeners: Record<string, Array<(e: unknown) => void>>;
+      nextSibling: VmNode | null;
+      offsetWidth: number;
+      offsetHeight: number;
+      appendChild: (c: VmNode) => VmNode;
+      append: (...cs: VmNode[]) => void;
+      prepend: (...cs: VmNode[]) => void;
+      after: (c: VmNode) => void;
+      replaceChildren: (...cs: VmNode[]) => void;
+      addEventListener: (ev: string, fn: (e: unknown) => void) => void;
+      setAttribute: (k: string, v: string) => void;
+      removeAttribute: (k: string) => void;
+      getAttribute: (k: string) => string | null;
+      remove: () => void;
+      contains: (t: unknown) => boolean;
+      querySelector: (sel: string) => VmNode | null;
+      querySelectorAll: (sel: string) => VmNode[];
+      getBoundingClientRect: () => { right: number; bottom: number; top: number; left: number };
+      focus: () => void;
+    };
+
+    const collect = (n: VmNode): VmNode[] => [n, ...n.childNodes.flatMap(collect)];
+    const makeNode = (tag: string, id = ""): VmNode => {
+      const node: VmNode = {
+        tagName: tag.toUpperCase(),
+        id,
+        className: "",
+        classList: {
+          contains(c: string) {
+            return node.className.split(/\s+/).includes(c);
+          },
+        },
+        hidden: id === "pop" || id === "drw" || id === "mb",
+        textContent: "",
+        style: {},
+        childNodes: [],
+        parentNode: null,
+        attrs: new Map(),
+        listeners: {},
+        get nextSibling() {
+          if (!this.parentNode) return null;
+          const idx = this.parentNode.childNodes.indexOf(this);
+          return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+        },
+        offsetWidth: 336,
+        offsetHeight: 200,
+        appendChild(c) {
+          c.parentNode = this;
+          this.childNodes.push(c);
+          if (c.id) byId.set(c.id, c);
+          return c;
+        },
+        append(...cs) {
+          for (const c of cs) this.appendChild(c);
+        },
+        prepend(...cs) {
+          for (const c of [...cs].reverse()) {
+            c.parentNode = this;
+            this.childNodes.unshift(c);
+            if (c.id) byId.set(c.id, c);
+          }
+        },
+        after(c) {
+          if (!this.parentNode) return;
+          const idx = this.parentNode.childNodes.indexOf(this);
+          c.parentNode = this.parentNode;
+          this.parentNode.childNodes.splice(idx + 1, 0, c);
+        },
+        replaceChildren(...cs) {
+          this.childNodes = [];
+          for (const c of cs) this.appendChild(c);
+        },
+        addEventListener(ev, fn) {
+          const list = this.listeners[ev] ?? [];
+          list.push(fn);
+          this.listeners[ev] = list;
+        },
+        setAttribute(k, v) {
+          this.attrs.set(k, v);
+          if (k === "id") {
+            this.id = v;
+            byId.set(v, this);
+          }
+        },
+        removeAttribute(k) {
+          this.attrs.delete(k);
+        },
+        getAttribute(k) {
+          return this.attrs.get(k) ?? null;
+        },
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.childNodes = this.parentNode.childNodes.filter((c) => c !== this);
+            this.parentNode = null;
+          }
+          if (this.id) byId.delete(this.id);
+        },
+        contains(t) {
+          return collect(this).includes(t as VmNode);
+        },
+        querySelector(sel) {
+          if (sel === "button") return collect(this).find((n) => n.tagName === "BUTTON") ?? null;
+          return null;
+        },
+        querySelectorAll(sel) {
+          if (sel === ".ne") return collect(this).filter((n) => n.classList.contains("ne"));
+          return [];
+        },
+        getBoundingClientRect: () => ({ right: 500, bottom: 200, top: 170, left: 420 }),
+        focus() {},
+      };
+      if (id) byId.set(id, node);
+      return node;
+    };
+
+    for (const id of [
+      "lvs",
+      "sd",
+      "sl",
+      "pxi",
+      "rf",
+      "b-gc",
+      "gcb",
+      "b-rf",
+      "b-th",
+      "app",
+      "ka",
+      "kas",
+      "kp",
+      "kps",
+      "km",
+      "kms",
+      "kr",
+      "krs",
+      "lr",
+      "tc",
+      "tb",
+      "ft",
+      "pop",
+      "drw",
+      "dh",
+      "dk",
+      "dt",
+      "ls",
+      "dx",
+      "d2",
+      "lt",
+      "bep",
+      "bf",
+      "bc",
+      "bl",
+      "rc",
+      "rm",
+      "br",
+      "lw",
+      "lv",
+      "le",
+      "jp",
+      "df",
+      "db",
+      "mb",
+      "md",
+      "mi",
+      "mt",
+      "ms",
+      "mx",
+      "my",
+      "mc",
+      "mo",
+      "tr",
+    ]) {
+      makeNode("div", id);
+    }
+    const csrfMeta = makeNode("meta");
+    csrfMeta.attrs.set("content", "a".repeat(64));
+    const favLink = makeNode("link");
+    favLink.attrs.set(
+      "href",
+      "data:image/svg+xml,%3Csvg%20xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%3E%3C/svg%3E",
+    );
+
+    const trickyPath = "/tmp/repo/a'b$(id)";
+    const baseLane = {
+      workspace_id: "c".repeat(64),
+      slug: "feat-r1",
+      worktree_path: trickyPath,
+      repo_name: "demo",
+      repo_common_dir: "/tmp/repo/.git",
+      status: "active",
+      slot: 1,
+      is_current: true,
+      is_primary: false,
+      branch: "feat/r1",
+      config_source: "repo",
+      artifact_storage: "worktree",
+      ports: [],
+      routes: [],
+      states: [{ name: "db", driver: "sqlite", summary: "sqlite:app.sqlite" }],
+      processes: [],
+      rss_bytes: 0,
+      idle_seconds: 10,
+      recent_errors: [
+        {
+          kind: "http_5xx",
+          ts: "2026-12-06T10:00:00.000Z",
+          http: { method: "GET", pathname: "/api/boom", status: 500, duration_ms: 10 },
+          stack_excerpt: ["Error: boom 1"],
+        },
+      ],
+      snapshots: [
+        {
+          id: "snap_11112222",
+          name: "before-fix",
+          kind: "manual",
+          created_at: "2026-12-06T09:00:00.000Z",
+          duration_ms: 50,
+          size_bytes: 4096,
+          drivers: [],
+        },
+      ],
+      editor_targets: { worktree_path: "/tmp/repo/feat-r1", repo_root: "/tmp/repo" },
+      requests_60s: 1,
+      primary_fuse_protected: true,
+      updated_at: "2026-12-06T10:00:00.000Z",
+    };
+
+    let currentPayload: Record<string, unknown> = {
+      proxy: {
+        backend: "builtin",
+        running: true,
+        port: 1355,
+        uptime_ms: 1000,
+        telemetry_available: true,
+      },
+      summary: { active_lanes: 1, stopped_lanes: 0, orphaned_lanes: 0, total_requests_60s: 1 },
+      repos: [
+        {
+          repo_name: "demo",
+          repo_root: "/tmp/repo",
+          repo_common_dir: "/tmp/repo/.git",
+          lanes: [baseLane],
+        },
+      ],
+      lanes: [baseLane],
+      recent_requests: [],
+    };
+
+    const doc = {
+      title: "wtlane Control Tower",
+      documentElement: Object.assign(makeNode("html"), { dataset: {} as Record<string, string> }),
+      querySelector: (sel: string) => {
+        if (sel.includes("wtlane-csrf")) return csrfMeta;
+        if (sel.includes('rel="icon"')) return favLink;
+        const pfMatch = /^\[data-pf="([^"]+)"\]$/.exec(sel);
+        if (pfMatch?.[1]) {
+          return (
+            collect(byId.get("lr") as VmNode).find((n) => n.attrs.get("data-pf") === pfMatch[1]) ??
+            null
+          );
+        }
+        return null;
+      },
+      getElementById: (id: string) => (byId.get(id) as VmNode | undefined) ?? null,
+      createElement: (tag: string) => makeNode(tag),
+      createTextNode: (text: string) => Object.assign(makeNode("#text"), { textContent: text }),
+      createDocumentFragment: () => makeNode("#fragment"),
+      addEventListener: (ev: string, fn: (e: unknown) => void) => {
+        const list = docListeners[ev] ?? [];
+        list.push(fn);
+        docListeners[ev] = list;
+      },
+    };
+
+    vm.runInNewContext(script, {
+      window: { innerWidth: 1280, innerHeight: 800, matchMedia: () => ({ matches: false }) },
+      document: doc,
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => ({ ok: true, json: async () => currentPayload }),
+      URL,
+      setTimeout,
+      clearTimeout,
+      navigator: {
+        clipboard: {
+          writeText: async (s: string) => {
+            copiedText = s;
+          },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // P1-8: Dismiss 5xx -> refresh with newer 5xx timestamp -> #spot RE-APPEARS!
+    const spot1 = byId.get("spot") as VmNode;
+    expect(spot1).toBeDefined();
+    const dismissBtn = collect(spot1).find((n) => n.attrs.get("aria-label") === "Dismiss");
+    dismissBtn?.listeners.click?.[0]?.({ currentTarget: dismissBtn });
+    expect(byId.get("spot")).toBeUndefined();
+
+    // Update payload with a NEWER 5xx timestamp and click Refresh
+    const laneNew5xx = {
+      ...baseLane,
+      recent_errors: [
+        {
+          kind: "http_5xx",
+          ts: "2026-12-06T10:05:00.000Z",
+          http: { method: "GET", pathname: "/api/boom", status: 500, duration_ms: 12 },
+          stack_excerpt: ["Error: boom 2"],
+        },
+      ],
+    };
+    currentPayload = {
+      ...currentPayload,
+      repos: [
+        {
+          repo_name: "demo",
+          repo_root: "/tmp/repo",
+          repo_common_dir: "/tmp/repo/.git",
+          lanes: [laneNew5xx],
+        },
+      ],
+      lanes: [laneNew5xx],
+    };
+    const rfBtn = byId.get("b-rf") as VmNode;
+    rfBtn.listeners.click?.[0]?.({ currentTarget: rfBtn });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(byId.get("spot")).toBeDefined();
+
+    // P1-9: Snap popover inline restore Cancel keeps #pop open (stopPropagation + composedPath)
+    const snapBtn = collect(byId.get("lr") as VmNode).find(
+      (n) => n.tagName === "BUTTON" && n.attrs.get("aria-haspopup") === "dialog",
+    );
+    expect(snapBtn).toBeDefined();
+    snapBtn?.listeners.click?.[0]?.({ currentTarget: snapBtn, target: snapBtn });
+    const pop = byId.get("pop") as VmNode;
+    expect(pop.hidden).toBe(false);
+    const restoreTrigger = collect(pop).find(
+      (n) => n.tagName === "BUTTON" && n.textContent === "Restore",
+    );
+    restoreTrigger?.listeners.click?.[0]?.({
+      currentTarget: restoreTrigger,
+      target: restoreTrigger,
+    });
+    const cancelBtn = collect(pop).find(
+      (n) => n.tagName === "BUTTON" && n.textContent === "Cancel",
+    );
+    expect(cancelBtn).toBeDefined();
+    let stopped = false;
+    cancelBtn?.listeners.click?.[0]?.({
+      currentTarget: cancelBtn,
+      target: cancelBtn,
+      stopPropagation: () => {
+        stopped = true;
+      },
+    });
+    expect(stopped).toBe(true);
+    // Even if a synthetic global click fires with composedPath containing pop, #pop stays open!
+    for (const fn of docListeners.click ?? []) {
+      fn({ target: cancelBtn, composedPath: () => [cancelBtn, pop] });
+    }
+    expect(pop.hidden).toBe(false);
+
+    // P2: Copy cd path uses POSIX single-quote escaping (`'` -> `'\''`) so `$(id)` cannot execute
+    const moreBtn = collect(byId.get("lr") as VmNode).find(
+      (n) => n.tagName === "BUTTON" && n.attrs.get("aria-haspopup") === "menu",
+    );
+    moreBtn?.listeners.click?.[0]?.({ currentTarget: moreBtn, target: moreBtn });
+    const copyCdBtn = collect(pop).find((n) => n.textContent.includes("Copy cd path"));
+    expect(copyCdBtn).toBeDefined();
+    copyCdBtn?.listeners.click?.[0]?.({ currentTarget: copyCdBtn, target: copyCdBtn });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(copiedText).toBe("cd '/tmp/repo/a'\\''b$(id)'");
+
+    // 4. P1-10 & P2 Hook: lockTimeoutMs fails fast when stats.lock is held, homeDir forwarded, Gemini/Cursor include guardMonthNote
+    const statLockDir = await makeTempDir("wtlane-m3-p10-");
+    const held = await acquireFileLock(path.join(statLockDir, "stats.lock"));
+    const t0 = Date.now();
+    try {
+      await expect(
+        recordWtlaneStatEvent({ guard_blocks: 1 }, { stateDir: statLockDir, lockTimeoutMs: 120 }),
+      ).rejects.toThrow(/lock|timeout/i);
+      expect(Date.now() - t0).toBeLessThan(1500);
+    } finally {
+      await held.release();
+    }
+
+    const hookHome = await makeTempDir("wtlane-m3-hook-home-");
+    const hookEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete hookEnv.WTLANE_STATE_DIR;
+    delete hookEnv.XDG_STATE_HOME;
+    const gemRes = await runHook({
+      event: "gemini-before-tool",
+      cwd: fx.linkedWt,
+      env: hookEnv,
+      homeDir: hookHome,
+      stdin: JSON.stringify({
+        tool_name: "run_shell_command",
+        tool_input: { command: "prisma migrate reset" },
+      }),
+    });
+    expect(gemRes.exitCode).toBe(0);
+    expect(gemRes.stderr).toBe("");
+    const gemJson = JSON.parse(gemRes.stdout) as { decision: string; reason: string };
+    expect(gemJson.decision).toBe("deny");
+    expect(gemJson.reason).toContain("1st this month");
+
+    const curRes = await runHook({
+      event: "cursor-before-shell",
+      cwd: fx.linkedWt,
+      env: hookEnv,
+      homeDir: hookHome,
+      stdin: JSON.stringify({ command: "prisma migrate reset" }),
+    });
+    expect(curRes.exitCode).toBe(0);
+    const curJson = JSON.parse(curRes.stdout) as {
+      permission: string;
+      user_message: string;
+      agent_message: string;
+    };
+    expect(curJson.permission).toBe("deny");
+    expect(curJson.user_message).toContain("2nd this month");
+    expect(curJson.agent_message).toContain("2nd this month");
+    // Verify homeDir was forwarded to stats.json under hookHome
+    await expect(
+      access(path.join(hookHome, ".local", "state", "wtlane", "stats.json")),
+    ).resolves.toBeUndefined();
+
+    // 5. P1-11 & P2 Docs: real keys/defaults/commands across configuration.md & all 5 READMEs
+    const repoRoot = path.resolve(import.meta.dirname, "../..");
+    const configDoc = await readFile(path.join(repoRoot, "docs/configuration.md"), "utf8");
+    expect(configDoc).toContain("dir_template");
+    expect(configDoc).toContain("auto_inject_port");
+    expect(configDoc).toContain("false` (opt-in)");
+    expect(configDoc).not.toContain("worktree_dir");
+    expect(configDoc).not.toContain("auto_port_flags");
+    expect(configDoc).not.toContain("FastAPI");
+
+    for (const readme of [
+      "README.md",
+      "README.zh-CN.md",
+      "README.ja.md",
+      "README.ko.md",
+      "README.es.md",
+    ]) {
+      const text = await readFile(path.join(repoRoot, readme), "utf8");
+      expect(text, `${readme} must not mention nonexistent --from`).not.toContain("--from");
+      expect(text, `${readme} must align framework list to Uvicorn/Flask`).not.toContain("FastAPI");
+      expect(text, `${readme} should mention Uvicorn`).toContain("Uvicorn");
+      expect(text, `${readme} should mention Flask`).toContain("Flask");
     }
   });
 });
