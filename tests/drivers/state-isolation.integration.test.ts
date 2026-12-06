@@ -19,6 +19,7 @@ import {
   parseRedisConnectionOptions,
   RespRedisClient,
 } from "../../src/drivers/index.js";
+import { findFreePortBlock } from "../helpers/free-port-pool.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -906,14 +907,19 @@ db_range = [1, 2]
 
     it("keeps stopped workspace resources and Redis db_index leases across down --keep-state while releasing ports and supporting teardown from stopped", async () => {
       const templateUrl = replacePgDb(PG_TEST_URL, templateDbName);
-      // 1-slot port pool [56500, 56509] proves stopped entries release ports for other worktrees!
+      // 1-slot port pool in a safe non-ephemeral band proves stopped entries release ports for other worktrees!
+      const [singleSlotStart, singleSlotEnd] = await findFreePortBlock(10, {
+        rangeStart: 25000,
+        rangeEnd: 25999,
+        step: 10,
+      });
       const { mainDir, stateDir, worktrees } = await createRepoWithWorktrees(
         `
 version = 1
 [project]
 name = "keep-state-lease"
 [ports]
-pool = [56500, 56509]
+pool = [${singleSlotStart}, ${singleSlotEnd}]
 slot_size = 10
 [ports.services]
 web = 0

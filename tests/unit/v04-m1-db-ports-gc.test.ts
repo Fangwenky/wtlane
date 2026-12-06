@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,6 +26,7 @@ import {
   RedisDriver,
   resolvePostgresUrlSchemaStyle,
 } from "../../src/drivers/index.js";
+import { closeTcpServer, listenInFreePortBlock } from "../helpers/free-port-pool.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -355,14 +355,16 @@ flush_on_acquire = false
 
   describe("Dual-stack port probing (IPv4 + IPv6 + IPv6 disabled fallback)", () => {
     it("detects live IPv4 and IPv6 listeners and ignores EAFNOSUPPORT/EADDRNOTAVAIL on IPv6-disabled hosts", async () => {
-      // 1. Live IPv4 server makes port unavailable
-      const ipv4Server = net.createServer();
-      await new Promise<void>((resolve) => ipv4Server.listen(0, "127.0.0.1", () => resolve()));
-      const ipv4Port = (ipv4Server.address() as net.AddressInfo).port;
+      // 1. Live IPv4 server on a safe non-ephemeral port makes port unavailable until closed
+      const { server: ipv4Server, poolStart: ipv4Port } = await listenInFreePortBlock(1, {
+        rangeStart: 24000,
+        rangeEnd: 24999,
+        step: 1,
+      });
       try {
         expect(await isPortAvailable(ipv4Port)).toBe(false);
       } finally {
-        await new Promise<void>((resolve) => ipv4Server.close(() => resolve()));
+        await closeTcpServer(ipv4Server);
       }
       expect(await isPortAvailable(ipv4Port)).toBe(true);
 
