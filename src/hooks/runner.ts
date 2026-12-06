@@ -682,6 +682,31 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
     const reasonText = match.reason ?? "Unwrapped service command in linked worktree";
     const modeLabel = `${mode} mode`;
 
+    let guardMonthNote = "";
+    if (deny) {
+      try {
+        const { recordWtlaneStatEvent } = await import("../core/stats.js");
+        const { summary } = await recordWtlaneStatEvent({ guard_blocks: 1 }, { env });
+        if (summary.guard_blocks_30d > 0) {
+          const n = summary.guard_blocks_30d;
+          const mod100 = n % 100;
+          const suf =
+            mod100 >= 11 && mod100 <= 13
+              ? "th"
+              : n % 10 === 1
+                ? "st"
+                : n % 10 === 2
+                  ? "nd"
+                  : n % 10 === 3
+                    ? "rd"
+                    : "th";
+          guardMonthNote = ` (${n}${suf} this month)`;
+        }
+      } catch {
+        // Fail-open guarantee: stats recording errors must never disrupt hooks.
+      }
+    }
+
     if (
       options.event === "claude-pre-tool" ||
       options.event === "codex-pre-tool" ||
@@ -692,7 +717,7 @@ export async function runHook(options: RunHookOptions): Promise<RunHookResult> {
           hookSpecificOutput: {
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
-            permissionDecisionReason: `[wtlane] ${reasonText} (${modeLabel}). Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
+            permissionDecisionReason: `[wtlane] ${reasonText} (${modeLabel})${guardMonthNote}. Re-run with isolated ports/state: ${match.suggestedCommand} (or set WTLANE_BYPASS_HOOK=1 to bypass).`,
           },
         };
         return {

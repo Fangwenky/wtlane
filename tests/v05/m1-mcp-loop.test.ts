@@ -165,6 +165,8 @@ describe("v0.5.0 M1 — MCP Backend Observability Loop & --allow-ops Security", 
         "wtlane_recent_errors",
         "wtlane_ensure",
         "wtlane_restart",
+        "wtlane_snapshot",
+        "wtlane_restore",
       ]);
     });
   });

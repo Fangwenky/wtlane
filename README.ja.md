@@ -43,36 +43,37 @@ _並列エージェント。衝突ゼロ。ゾンビプロセスゼロ。_<br />
   </picture>
 </p>
 
-<p align="center"><em>内蔵ローカル Web コントロールタワー（<code>wtlane ui</code>）＆ インタラクティブ端末ダッシュボード（<code>wtlane top</code>）——マスク済み SSE ログ、安全な DB リセット、ワンクリック環境コピー、ゾンビゼロ停止。</em></p>
+<p align="center"><em>内蔵ローカル War Room Web コントロールタワー（<code>wtlane ui</code>）＆ インタラクティブ端末ダッシュボード（<code>wtlane top</code>）——Error Spotlight、ワンクリック脱敏 Copy Error Pack、メモリ／放置レーダー、DB スナップショット、Cursor/VS Code 起動、マスク済み SSE ログ、ゾンビゼロ停止。</em></p>
 
 ## なぜ `wtlane` なのか？
 
 `git worktree` はコードを隔離しますが、ランタイムまでは隔離しません。複数ブランチや AI エージェントを並列実行すると、ポート・データベース・Docker コンテナ・Cookie・孤児バックグラウンドプロセスが即座に衝突します。`wtlane` はローカルスタックのステートフルな部分をすべて隔離します。
 
-| `wtlane` なし                                                                                    | `wtlane` あり                                                                                                                                               |
-| ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 3 ブランチを並列起動 → `EADDRINUSE: address already in use :::3000`。                            | デュアルスタック TCP 実測（`127.0.0.1` + `::1`）＋2 段階 Monorepo 自動検出（pnpm/npm/yarn/Nx/Turbo/Go/Rust、最大 6 サービス）。                             |
-| Agent B が `prisma migrate reset` や `dropdb` を実行 → 開発中のローカルメイン DB が消失。        | 既定の **`guard`** ガードが未ラップの破壊コマンドを強制ブロック＋隔離 DB（`TEMPLATE`/schema-dump/Prisma `?schema=`/SQLite/Redis）＋**Primary-State Fuse**。 |
-| 終了後に子・孫サーバープロセスがゾンビとして残りポートを占有し続ける。                           | PGID プロセスグループ管理（`wtlane exec --daemon` / `ps` / `logs`）＋クロスプラットフォーム 4 要素 PID 再利用検証でゾンビを完全排除。                       |
-| 新規 worktree のたびに `node_modules` 再インストールと無視ファイル再作成で数分待機。             | `[bootstrap]` が `.worktreeinclude` コピー（`.env*`/`.venv` 厳格除外）と lockfile ハッシュ一致時の CoW クローン（`deps = "cow"`）＋`wtlane trust` を提供。  |
-| `docker-compose.yml` に `container_name` と固定ポートがあり、`rm -rf` で孤児コンテナ・巻が蓄積。 | ゼロ設定 Compose（`!reset null` + `networks.aliases` + `ports_mode = "auto"` + ラベル付き巻）と 4 重ガード付きラベル GC（`wtlane gc`）で完全回収。          |
+| `wtlane` なし                                                                                    | `wtlane` あり                                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 3 ブランチを並列起動 → `EADDRINUSE: address already in use :::3000`。                            | デュアルスタック TCP 実測（`127.0.0.1` + `::1`）＋2 段階 Monorepo 自動検出（pnpm/npm/yarn/Nx/Turbo/Go/Rust、最大 6 サービス）。                                                                  |
+| Agent B が `prisma migrate reset` や `dropdb` を実行 → 開発中のローカルメイン DB が消失。        | 既定の **`guard`** ガードが未ラップの破壊コマンドを強制ブロック＋隔離 DB（`TEMPLATE`/schema-dump/Prisma `?schema=`/SQLite/Redis）＋**Primary-State Fuse**。                                      |
+| 終了後に子・孫サーバープロセスがゾンビとして残りポートを占有し続ける。                           | PGID プロセスグループ管理（`wtlane exec --daemon` / `ps` / `logs`）＋クロスプラットフォーム 4 要素 PID 再利用検証でゾンビを完全排除。                                                            |
+| 新規 worktree のたびに `node_modules` 再インストールと無視ファイル再作成で数分待機。             | `[bootstrap]` が `.worktreeinclude` コピー（`.env*`/`.venv` 厳格除外）と lockfile ハッシュ一致時の CoW クローン（`deps = "cow"`）＋`wtlane trust` を提供。                                       |
+| `docker-compose.yml` に `container_name` と固定ポートがあり、`rm -rf` で孤児コンテナ・巻が蓄積。 | ゼロ設定 Compose（`!reset null` + `networks.aliases` + `ports_mode = "auto"` + ラベル付き巻）と 4 重ガード付きラベル GC（`wtlane gc`）で完全回収。                                               |
+| マイグレーション失敗で隔離 DB のテストデータが壊れ、毎回一から作り直しになる。                   | 内蔵 **DB タイムマシン**（`wtlane snap save/restore/list/delete`）がマイグレーション前に自動ローリング保存（最新 3 件保持・500 MB 超は自動スキップ）＆復元／リセット前に安全スナップを自動退避。 |
 
 **Zero-Config（ゼロ設定）**でそのまま使えます。`git status` を汚さずに Postgres/SQLite/Redis/Docker Compose を隔離したい場合は **`wtlane init --global --auto-isolate`** を、プロジェクト単位のネイティブ worktree 連携には **`wtlane init --with-claude`** / **`wtlane init --with-cursor`** を使用してください。
 
 ## 主な機能
 
-1. **コールドスタート Bootstrap ＆ リポジトリ信頼ゲート（`[bootstrap]`、`wtlane trust`、`wtlane bootstrap`）**
-   `.worktreeinclude` コピー（`.env*`・`.wtlane/`・Python `.venv` を厳格除外）と lockfile SHA-256 一致時の安全な CoW クローン（`deps = "cow"`：macOS 同一ボリューム `cp -cRP`、Linux `--reflink=always` 事前プローブ、`.venv` 絶対非コピー）。リポジトリ定義フックは `wtlane trust` のハッシュ承認を必須とし、非 TTY エージェントでの無断実行を防止します。
+1. **ゼロ摩擦デイリーワークフロー ＆ 高速起動エンジン（`go`、`run`、`pr`、`shell-init`、`[bootstrap]`、`wtlane trust`）**
+   6 動詞の簡潔なヘルプ（`go` / `run` / `pr` / `snap` / `ui` / `down`）、遅延ロード、`dist/hook-fast.js` 高速パス。`wtlane go <branch>` で worktree 作成・再利用・bootstrap・プロビジョニングと非 `eval` 型の `wtlane shell-init <zsh|bash|fish>` によるディレクトリ移動を一括実行（引数なしで対話ピッカー、`wtlane pr <num>` で `gh` 経由 PR チェックアウト）。`wtlane run -- <cmd>` は Next.js/Vite/Astro/Nuxt/Remix/Rails/Django/FastAPI のポート引数を自動注入し、絵文字なしの簡潔な 1 行実測マイクロレシートを表示します。`.worktreeinclude` コピー（`.env*`/`.venv` 厳格除外）と CoW `node_modules` クローン（`deps = "cow"`）は `wtlane trust` で保護。
 
-2. **真のゼロ設定 Docker Compose ＆ DB 隔離（ネイティブアドオン 0）**
-   - **Docker Compose**：元ファイル無修正で Compose v2.24.4+ `!reset null` ＋ `networks.aliases` 保全、`ports_mode = "auto"` による無損失ポート再マッピング、名前付きボリュームへの `com.wtlane.managed=true` ラベル付与、`wtlane down --volumes`、4 重ガード付きラベル GC（`external: true` 巻は不触）。
-   - **PostgreSQL / SQLite / Redis**：PG `on_template_busy = "error" | "schema-dump" | "terminate"` と `url_schema_style = "auto"`（Prisma `?schema=` 自動互換）、SQLite `VACUUM INTO`、Redis 排他 `db-index`（初回取得時 `flush_on_acquire = true`）、デュアルスタックポート検査。
+2. **DB タイムマシン（`wtlane snap`）・ゼロ設定 Compose ＆ DB 隔離（ネイティブアドオン 0）**
+   - **DB タイムマシン（`wtlane snap save/restore/list/delete`）**：SQLite（`FICLONE`＋読取ロック WAL チェックポイント→`VACUUM INTO`、sidecar 掃除付き原子復元）と PostgreSQL（`template` 2 段階一時 DB 原子リネーム＋`schema` `pg_dump`/`pg_restore`、`PGPASSWORD` 環境変数のみ使用）。マイグレーション前自動スナップ（最新 3 件ローリング保持、手動スナップ不削除、`> 500 MB` 自動スキップ）、復元／リセット前の自動安全スナップ、Primary レーン強制拒否（`PRIMARY_LANE_FORBIDDEN`）、`down`/`gc` での `wtlane_snap_*` 完全回収（PG `< 13` 互換）。
+   - **Docker Compose / PG / SQLite / Redis**：元ファイル無修正 Compose（`!reset null` ＋ `networks.aliases` ＋ `ports_mode = "auto"` ＋ラベル GC）、PG `hidden_template`（`wtlane_tpl_*`）・`on_template_busy`・`url_schema_style = "auto"`（Prisma `?schema=`）、Redis 排他 `db-index`、デュアルスタックポート検査。
 
-3. **PGID プロセスグループ管理 ＆ マスク済みローテーションログ（`exec`、`ps`、`logs`）**
-   `wtlane exec --daemon` / `-i`（対話 CLI はネイティブ TTY 直結）、`SIGTERM`・`SIGKILL` 各段階での 4 要素 PID 再利用検証（未管理外部プロセスは不殺）、`2 MB × 2` ローテーションログとマルチライン PEM 秘密鍵対応の共有ストリーミングマスク。
+3. **PGID プロセス管理 ＆ エージェント閉ループ MCP（`run`/`exec`、`ps`、`logs`、`mcp`）**
+   `wtlane run -- <cmd>` / `wtlane exec --daemon` / `-i`（対話 CLI はネイティブ TTY 直結）、4 要素 PID 再利用検証、`2 MB × 2` マスク済みローテーションログ。**`wtlane mcp`** は既定で厳格な 8 読み取り専用ツール（`status` / `env` / `routes` / `doctor` / `ps` / `logs` / `traffic` / `recent_errors`）、`--allow-ops` で非 Primary 限定の `wtlane_ensure` / `wtlane_restart` / `wtlane_snapshot` / `wtlane_restore`（`ops.lock` ＋脱敏 `audit.jsonl`）を有効化。
 
-4. **クローズドループ Web コントロールタワー（`wtlane ui`）＆ ライブ端末モニター（`wtlane top`）**
-   `< 35 KB`・外部 CDN ゼロ・`innerHTML` ゼロ・4 重 CSRF 保護の Web UI に **SSE マスク済みログドロワー**・**安全な DB リセット（Primary は `403` 拒否）**・**非機密 Env コピー**・**ゼロゾンビレーン停止** を搭載。`wtlane top` は `↑/↓/j/k`・`l`/`Enter`・`d`・`g` ショートカットに対応。
+4. **War Room コントロールタワー（`wtlane ui`）＆ ライブ端末モニター（`wtlane top`）**
+   `<= 45 KiB`（`gzip <= 16 KiB`、`Vary: Accept-Encoding`）・外部 CDN ゼロ・`innerHTML` ゼロ・4 重 CSRF 保護の Web UI。健全時は DOM から消える **Error Spotlight**（赤ドット favicon/タイトル、ワンクリック脱敏 **Copy Error Pack**）、4 KPI（`Lanes` / `Processes` / `Memory` / `Requests · 60s`）、RSS・放置時間レーダー、**Snap ポップオーバー**（保存・確認付き復元・`Reset to fresh…`）、**Open in Cursor / VS Code**、**SSE マスク済みログドロワー**、ローカル無プライバシー `$WTLANE_STATE_DIR/stats.json` ベースの月次保護サマリーを搭載。
 
 5. **階層型 `guard` Hooks・7+ エージェント対応 ＆ Opt-in Worktree ブリッジ**
    既定 **`guard`** モードが `prisma migrate reset`、`prisma db push --force-reset`、`drizzle-kit push`、`dropdb`、`rails db:reset/drop/purge`、`mix ecto.reset/drop`、`alembic downgrade`、`php artisan migrate:fresh/refresh/reset|db:wipe`、`sqlx database drop/reset`、`goose reset/down`、`docker compose down -v/--volumes`、`pnpm/npm/yarn/bun db:reset` を精密ブロック（主 worktree / submodule は `< 5ms` 短絡、エラー時は常に fail-open）。Claude Code・Cursor（二重発火抑止）・Codex CLI（`/hooks` 信頼案内）・Gemini CLI（純粋 JSON `BeforeTool`）・Antigravity（`~/.gemini/config` と `~/.gemini/antigravity-cli` 両対応 + `hooks.json`）・OpenCode・Windsurf に対応。
@@ -89,10 +90,10 @@ _並列エージェント。衝突ゼロ。ゾンビプロセスゼロ。_<br />
 npm i -g wtlane
 wtlane setup
 
-wtlane wt add ../feat-auth -b feat-auth
-wtlane exec --worktree ../feat-auth --daemon -- pnpm dev
-wtlane ps
-wtlane logs --worktree ../feat-auth --follow
+wtlane go feat-auth
+wtlane run -- pnpm dev
+wtlane snap save before-migration
+wtlane snap restore before-migration
 
 # ゼロ汚染サイドカーで Postgres / Redis / SQLite / Compose を自動隔離
 wtlane init --global --auto-isolate
@@ -107,18 +108,19 @@ wtlane top
 
 | コマンド                                                                                                                | 説明                                                                                                              |
 | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `wtlane go [branch] [--from <ref>]` / `wtlane shell-init <zsh\|bash\|fish>` / `wtlane pr <num>`                         | 1 ステップで隔離レーン作成・切替（非 `eval` `cd` / 対話ピッカー / `gh` PR チェックアウト）                        |
+| `wtlane run [--daemon \| -i] -- <cmd...>` (`exec`) / `wtlane snap save\|restore\|list\|delete`                          | ポート自動注入付き PGID 実行＋SQLite/PG DB タイムマシン（自動 3 件保持・500 MB 保護・復元前安全スナップ）         |
 | `wtlane setup [--agents <list>] [--hook-mode advise\|guard\|enforce] [--no-hooks] [--dry-run] [--status] [--uninstall]` | グローバル Skill・MCP（7 エージェント）・階層型 `guard` Hooks（Claude/Cursor/Codex/Gemini/Antigravity）を一括設定 |
 | `wtlane init [--global] [--auto-isolate] [--with-claude] [--with-cursor] [--with-wt] [--force] [--json]`                | `wtlane.toml` または無汚染サイドカーを生成し、DB/Compose 自動隔離や Claude/Cursor/Worktrunk 連携を設定            |
 | `wtlane wt add <path> [gitArgs...] [--no-up] [--skip-bootstrap] \| remove <path> [--force] [--keep-state]`              | worktree の作成・削除を `up` / bootstrap / ゼロゾンビ `down` と連携                                               |
 | `wtlane up [--worktree <path>] [--reset-state] [--no-proxy] [--skip-bootstrap] [--non-interactive] [--json]`            | ポート確保・bootstrap・隔離状態ドライバー・プロキシルート・環境変数をプロビジョニング                             |
-| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID プロセス群を安全停止し、隔離状態・ボリューム・ルート・ポートを解放                                           |
-| `wtlane exec [--daemon \| -i] [--worktree <path>] -- <cmd...>`                                                          | 隔離環境でプロセスを実行（PGID 管理 / `--daemon` バックグラウンド / `-i` TTY 直結）                               |
+| `wtlane down [--worktree <path>] [--volumes] [--keep-state] [--stop-timeout <ms>] [--json]`                             | PGID プロセス群を安全停止し、隔離状態・スナップショット・ボリューム・ルート・ポートを解放                         |
 | `wtlane ps [--all] [--json]` / `wtlane logs [--proc <id>] [--follow] [--tail <n>]`                                      | 管理プロセス一覧とマスク済みローテーションログの追跡                                                              |
 | `wtlane trust [--status] [--revoke] [--json]` / `wtlane bootstrap [--force] [--json]`                                   | リポジトリフックスクリプトの承認・取消と worktree bootstrap の実行                                                |
-| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | ローカル Web コントロールタワーまたは対話型端末ダッシュボードを起動                                               |
+| `wtlane ui [--port <n>] [--no-open] [--stop]` / `wtlane top [--repo] [--once]`                                          | War Room Web コントロールタワーまたは対話型端末ダッシュボードを起動                                               |
 | `wtlane proxy start [--port <p>] [--tls [mkcert\|custom]] \| stop \| status \| logs`                                    | `portless`（Chain Mode リレー）または内蔵 `:1355` HTTP/HTTPS リバースプロキシを管理                               |
-| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                   | 孤児 DB・ラベル付き Docker コンテナ/巻を回収、サブパッケージ含む環境診断を実行                                    |
-| `wtlane mcp [--worktree <path>] [--allow-up]` / `wtlane hook <event>`                                                   | 読み取り専用 MCP サーバーと fail-open エージェントフック／Claude Worktree ブリッジを実行                          |
+| `wtlane gc [--dry-run] [--all] [--force] [--json]` / `wtlane doctor [--fix] [--json]`                                   | 孤児 DB・`wtlane_snap_*`・ラベル付き Docker コンテナ/巻を回収、サブパッケージ含む環境診断を実行                   |
+| `wtlane mcp [--worktree <path>] [--allow-up \| --allow-ops]` / `wtlane hook <event>`                                    | 既定 8 読み取り専用 MCP サーバー（`--allow-ops` で 12 ツール）と fail-open エージェントフックを実行               |
 
 ## ドキュメント＆サンプル
 

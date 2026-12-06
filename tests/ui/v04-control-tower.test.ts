@@ -592,7 +592,7 @@ setInterval(() => {}, 1000);
     const html = renderControlTowerPage(csrf, nonce);
     const bytes = Buffer.byteLength(html, "utf8");
 
-    expect(bytes).toBeLessThan(35 * 1024);
+    expect(bytes).toBeLessThanOrEqual(45 * 1024);
     expect(html).not.toMatch(/innerHTML/i);
     expect(html).not.toMatch(/\son[a-z]+\s*=/i);
     // Zero arbitrary start/restart command execution endpoints or UI controls.
@@ -997,7 +997,7 @@ setInterval(() => {}, 1000);
 
     // Switch immediately to Stop Lane modal while /api/gc/preview is still pending
     const stopBtn = collectAll(lrRoot as DomNode).find(
-      (n) => n.tagName === "BUTTON" && n.textContent === "Stop Lane",
+      (n) => n.tagName === "BUTTON" && n.textContent === "Stop",
     );
     expect(stopBtn).toBeDefined();
     stopBtn?.listeners.click?.[0]?.({ currentTarget: stopBtn });
@@ -1080,8 +1080,7 @@ setInterval(() => {}, 1000);
     const nonce = generateCspNonce();
     const html = renderControlTowerPage(csrf, nonce);
     const bytes = Buffer.byteLength(html, "utf8");
-    expect(bytes).toBeLessThan(35 * 1024);
-    expect(bytes).toBeLessThanOrEqual(34 * 1024);
+    expect(bytes).toBeLessThanOrEqual(45 * 1024);
 
     const scriptMatch = html.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
     const code = scriptMatch?.[1] ?? "";
@@ -1239,7 +1238,7 @@ setInterval(() => {}, 1000);
     const footerButtons = footerNodes
       .filter((n) => n.tagName === "BUTTON")
       .map((n) => collectText(n));
-    expect(footerButtons).toEqual(["Logs", "Copy Env", "Doctor", "Stop Lane"]);
+    expect(footerButtons).toEqual(["Logs", "Copy path", "Stop", "⋯"]);
 
     // Subtitle renders as a non-flex `.sb` block so CSS text-overflow:ellipsis works properly.
     const subtitle = allNodes.find((n) => n.className.split(" ").includes("sb"));
@@ -1247,6 +1246,6 @@ setInterval(() => {}, 1000);
     expect(subtitle?.className.split(" ")).not.toContain("fr");
     expect(collectText(subtitle as DomNode)).toContain("slot 400");
     expect(collectText(subtitle as DomNode)).toContain("✓ DB fuse");
-    expect(collectText(subtitle as DomNode)).toContain("repo config");
+    expect(collectText(subtitle as DomNode)).not.toContain("repo config");
   });
 });

@@ -1,16 +1,20 @@
 import { type FSWatcher, watch } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { DEFAULT_PROXY_PORT, WTLANE_CONFIG_FILENAME } from "../config/constants.js";
 import { loadGlobalConfig } from "../config/global-schema.js";
 import { loadWtlaneConfig } from "../config/loader.js";
+import { appendWorkspaceAuditEvent, assertSafeWorkspaceAuditTarget } from "../core/audit.js";
 import { type DoctorOptions, type DoctorResult, runDoctor } from "../core/doctor.js";
+import { collectAndCorrelateLaneErrors, type ErrorLogSource } from "../core/error-correlator.js";
 import { type GcOptions, type GcResult, runGc } from "../core/gc.js";
 import {
   type FollowRotatingLogHandle,
   followRotatingLog,
   readTailLines,
 } from "../core/log-rotator.js";
+import { withWorkspaceOpsLock } from "../core/ops-lock.js";
 import {
   type DownOptions,
   type DownResult,
@@ -19,10 +23,27 @@ import {
   type UpOptions,
   type UpResult,
 } from "../core/orchestrator.js";
+import { measurePgidRssBytes } from "../core/pid-guard.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
-import { listWorkspaceLogCandidates } from "../core/process-manager.js";
+import {
+  listManagedProcessesWithStatus,
+  listWorkspaceLogCandidates,
+} from "../core/process-manager.js";
 import { readRegistry } from "../core/registry.js";
 import type { ResourceMetadata, WorkspaceRegistryEntry } from "../core/registry-schema.js";
+import {
+  type DeleteSnapshotOptions,
+  type DeleteSnapshotResult,
+  deleteLaneSnapshot,
+  listWorkspaceSnapshotsReadOnly,
+  type RestoreSnapshotOptions,
+  type RestoreSnapshotResult,
+  restoreLaneSnapshot,
+  type SaveSnapshotOptions,
+  type SaveSnapshotResult,
+  saveLaneSnapshot,
+  toSnapshotSummaryItems,
+} from "../core/snapshot.js";
 import { canonicalizePath, detectWorktree, listGitWorktrees } from "../core/worktree.js";
 import type { DriverRegistry } from "../drivers/index.js";
 import {
@@ -36,12 +57,14 @@ import {
   type ProxyTelemetrySnapshot,
   type ProxyTelemetryStore,
 } from "../proxy/index.js";
-import { isSensitiveEnvKey, redactEnvValue, redactTextLine } from "../utils/redact.js";
+import { isSensitiveEnvKey, redactEnvValue, redactText, redactTextLine } from "../utils/redact.js";
 import {
+  assertValidSnapshotName,
   buildRepoKey,
   PROC_ID_PATTERN,
   resolveGlobalConfigPath,
   resolveRepoSidecarConfigPath,
+  SNAPSHOT_ID_PATTERN,
   WORKSPACE_ID_PATTERN,
   XdgPathSecurityError,
 } from "../utils/xdg.js";
@@ -115,6 +138,9 @@ export interface ControlTowerHandlerDeps {
   readonly runDownFn?: (options?: DownOptions) => Promise<DownResult>;
   readonly runUpFn?: (options?: UpOptions) => Promise<UpResult>;
   readonly runGcFn?: (options?: GcOptions) => Promise<GcResult>;
+  readonly saveSnapshotFn?: (options?: SaveSnapshotOptions) => Promise<SaveSnapshotResult>;
+  readonly restoreSnapshotFn?: (options?: RestoreSnapshotOptions) => Promise<RestoreSnapshotResult>;
+  readonly deleteSnapshotFn?: (options: DeleteSnapshotOptions) => Promise<DeleteSnapshotResult>;
 }
 
 export interface ControlTowerHandler {
@@ -173,6 +199,7 @@ function writeJson(
 }
 
 function writeHtml(
+  req: IncomingMessage,
   res: ServerResponse,
   statusCode: number,
   html: string,
@@ -182,11 +209,17 @@ function writeHtml(
   if (res.headersSent || res.writableEnded || res.destroyed) {
     return;
   }
-  const body = Buffer.from(html, "utf8");
+  const rawBody = Buffer.from(html, "utf8");
+  const acceptEncoding =
+    typeof req.headers["accept-encoding"] === "string" ? req.headers["accept-encoding"] : "";
+  const useGzip = /\bgzip\b/i.test(acceptEncoding);
+  const body = useGzip ? gzipSync(rawBody) : rawBody;
   res.writeHead(statusCode, {
     ...BASE_SECURITY_HEADERS,
     "Content-Security-Policy": buildHtmlCsp(nonce),
     "Content-Type": "text/html; charset=utf-8",
+    Vary: "Accept-Encoding",
+    ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
     "Content-Length": String(body.byteLength),
   });
   if (headOnly) {
@@ -226,32 +259,215 @@ function parseRawPathname(rawUrl: string | undefined): {
   };
 }
 
-type LaneRouteAction = "doctor" | "down" | "reset" | "logs" | "logs_stream" | "env_snippet";
+type LaneRouteAction =
+  | "doctor"
+  | "down"
+  | "reset"
+  | "logs"
+  | "logs_stream"
+  | "env_snippet"
+  | "error_pack"
+  | "snapshots_save"
+  | "snapshots_restore"
+  | "snapshots_delete";
 
-function extractLaneActionRoute(
-  rawPath: string,
-): { readonly action: LaneRouteAction; readonly rawWorkspaceId: string } | null {
+function extractLaneActionRoute(rawPath: string): {
+  readonly action: LaneRouteAction;
+  readonly rawWorkspaceId: string;
+  readonly rawSnapId?: string;
+} | null {
   const prefix = "/api/lanes/";
   if (!rawPath.startsWith(prefix)) {
     return null;
   }
-  const suffixes: ReadonlyArray<readonly [string, LaneRouteAction]> = [
+  const rest = rawPath.slice(prefix.length);
+
+  // Match suffix-first so path-traversal workspace IDs like `../etc/passwd`
+  // are still routed to `isSafeWorkspaceIdSegment()` and rejected with HTTP 400.
+  const simpleSuffixes: ReadonlyArray<readonly [string, LaneRouteAction]> = [
     ["/logs/stream", "logs_stream"],
     ["/env-snippet", "env_snippet"],
+    ["/error-pack", "error_pack"],
     ["/doctor", "doctor"],
     ["/down", "down"],
     ["/reset", "reset"],
     ["/logs", "logs"],
+    ["/snapshots", "snapshots_save"],
   ];
-  for (const [suffix, action] of suffixes) {
-    if (rawPath.endsWith(suffix)) {
-      return {
-        action,
-        rawWorkspaceId: rawPath.slice(prefix.length, rawPath.length - suffix.length),
-      };
+  for (const [suffix, action] of simpleSuffixes) {
+    if (rest.endsWith(suffix) && rest.length > suffix.length) {
+      return { action, rawWorkspaceId: rest.slice(0, -suffix.length) };
+    }
+  }
+
+  const snapMarker = "/snapshots/";
+  const snapIdx = rest.lastIndexOf(snapMarker);
+  if (snapIdx > 0) {
+    const rawWorkspaceId = rest.slice(0, snapIdx);
+    const snapTail = rest.slice(snapIdx + snapMarker.length);
+    if (snapTail.endsWith("/restore")) {
+      const rawSnapId = snapTail.slice(0, -"/restore".length);
+      return { action: "snapshots_restore", rawWorkspaceId, rawSnapId };
+    }
+    if (snapTail.endsWith("/delete")) {
+      const rawSnapId = snapTail.slice(0, -"/delete".length);
+      return { action: "snapshots_delete", rawWorkspaceId, rawSnapId };
+    }
+    if (!snapTail.includes("/") && snapTail.length > 0) {
+      return { action: "snapshots_delete", rawWorkspaceId, rawSnapId: snapTail };
     }
   }
   return null;
+}
+
+const MAX_ERROR_PACK_BYTES = 6 * 1024;
+
+function isSafeSnapIdSegment(raw: string | undefined): raw is string {
+  if (!raw || raw.includes("/") || raw.includes("\\") || raw.includes("..") || raw.includes("%")) {
+    return false;
+  }
+  return SNAPSHOT_ID_PATTERN.test(raw);
+}
+
+function formatErrorPackBytes(bytes: number | null): string {
+  if (bytes === null || bytes <= 0) return "—";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+}
+
+async function buildLaneErrorPack(params: {
+  readonly workspaceId: string;
+  readonly entry: WorkspaceRegistryEntry;
+  readonly stateDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly telemetrySnapshot: ProxyTelemetrySnapshot | null;
+}): Promise<{
+  readonly markdown: string;
+  readonly correlated_errors: Awaited<
+    ReturnType<typeof collectAndCorrelateLaneErrors>
+  >["correlated_errors"];
+}> {
+  const { workspaceId, entry, stateDir, env, telemetrySnapshot } = params;
+  const [candidates, trackedProcs, snapshots] = await Promise.all([
+    listWorkspaceLogCandidates(workspaceId, { stateDir, env }).catch(() => []),
+    listManagedProcessesWithStatus(workspaceId, { stateDir, env }).catch(() => []),
+    listWorkspaceSnapshotsReadOnly(workspaceId, { stateDir, env }).catch(() => []),
+  ]);
+
+  const laneTelemetry = (telemetrySnapshot?.recent ?? []).filter((rec) =>
+    rec.workspace_id.length > 0 ? rec.workspace_id === workspaceId : rec.slug === entry.slug,
+  );
+  const logSources: ErrorLogSource[] = candidates.map((c) => ({
+    proc_id: c.procId,
+    command_display: redactTextLine(c.commandDisplay ?? "(exited process)"),
+    alive: c.alive,
+    log_path: c.logPath,
+    ...(c.startedAt ? { started_at: c.startedAt } : {}),
+    mtime_ms: c.mtimeMs,
+  }));
+
+  const correlated = await collectAndCorrelateLaneErrors({
+    telemetryRecords: laneTelemetry,
+    logSources,
+    windowSec: 300,
+    limit: 10,
+  });
+
+  const latestErr = correlated.correlated_errors[0];
+  const recent5xx = laneTelemetry.filter((r) => r.status >= 500);
+  const primaryRoute = Object.values(entry.routes)[0];
+  const routeUrl = primaryRoute
+    ? formatRouteUrl(
+        primaryRoute.proxy_mode === "off" ? "http" : (primaryRoute.protocol ?? "http"),
+        primaryRoute.proxy_mode === "off" ? "127.0.0.1" : primaryRoute.host,
+        primaryRoute.proxy_mode === "off"
+          ? primaryRoute.port
+          : (primaryRoute.proxy_port ?? DEFAULT_PROXY_PORT),
+        latestErr?.http?.pathname ?? primaryRoute.path,
+      )
+    : null;
+
+  const activeProc = trackedProcs.find((p) => p.alive) ?? trackedProcs[0];
+  const procRss = activeProc?.alive
+    ? await measurePgidRssBytes(activeProc.entry.pgid).catch(() => null)
+    : null;
+
+  const stateSummaries = projectStatesRecord(entry.resources);
+  const latestSnap = snapshots[0];
+
+  const headerLines: string[] = [
+    `## wtlane error pack · ${entry.slug}`,
+    `- lane: ${entry.slug} · ${entry.worktree_path}`,
+  ];
+
+  if (latestErr?.http) {
+    const timeStr = latestErr.ts.slice(11, 19);
+    const count5xx = Math.max(1, recent5xx.length);
+    headerLines.push(
+      `- error: ${latestErr.http.method} ${redactTextLine(latestErr.http.pathname)} -> ${latestErr.http.status} x${count5xx} (latest ${timeStr}, ${latestErr.http.duration_ms} ms)`,
+    );
+  } else if (latestErr?.process) {
+    headerLines.push(
+      `- error: ${redactTextLine(latestErr.process.command_display)} (${latestErr.kind}) at ${latestErr.ts.slice(11, 19)}`,
+    );
+  } else {
+    headerLines.push("- error: no recent 5xx or stderr errors in last 300s");
+  }
+
+  if (routeUrl) {
+    headerLines.push(`- url: ${redactTextLine(routeUrl)}`);
+  }
+  if (activeProc) {
+    headerLines.push(
+      `- process: ${redactTextLine(activeProc.entry.command_display)} · pid ${activeProc.entry.pid} · ${activeProc.alive ? "running" : "exited"} · ${formatErrorPackBytes(procRss)}`,
+    );
+  }
+  if (stateSummaries.length > 0) {
+    const dbPart = stateSummaries.map((s) => s.summary).join(", ");
+    const snapPart = latestSnap
+      ? ` · latest snap ${latestSnap.name} (${latestSnap.created_at.slice(11, 16)})`
+      : "";
+    headerLines.push(`- db: ${dbPart}${snapPart}`);
+  }
+
+  let stderrLines: string[] = [];
+  if (latestErr && latestErr.stack_excerpt.length > 0) {
+    stderrLines = [...latestErr.stack_excerpt];
+  } else if (candidates[0]) {
+    const tail = await readTailLines(candidates[0].logPath, 30).catch(() => ({
+      exists: false,
+      lines: [] as string[],
+      totalBytes: 0,
+    }));
+    stderrLines = tail.lines.slice(-30);
+  }
+  const redactedStderr =
+    stderrLines.length > 0 ? redactText(stderrLines.join("\n")) : "(no stderr excerpt captured)";
+
+  const footerLines = [
+    "### next",
+    "Fix the root cause. Re-check with the wtlane MCP tool `wtlane_recent_errors`.",
+    "Roll back test data with `wtlane snap restore` if needed.",
+  ];
+
+  const assemble = (bodyText: string): string =>
+    `${headerLines.join("\n")}\n\n### stderr +-2s around the error (redacted)\n\`\`\`text\n${bodyText}\n\`\`\`\n\n${footerLines.join("\n")}\n`;
+
+  let markdown = redactText(assemble(redactedStderr));
+  if (Buffer.byteLength(markdown, "utf8") > MAX_ERROR_PACK_BYTES) {
+    const lines = redactedStderr.split("\n");
+    const head = lines.slice(0, 12).join("\n");
+    const tail = lines.slice(-12).join("\n");
+    markdown = redactText(assemble(`${head}\n... [truncated to 6 KB limit] ...\n${tail}`));
+    while (Buffer.byteLength(markdown, "utf8") > MAX_ERROR_PACK_BYTES && markdown.length > 256) {
+      markdown = `${markdown.slice(0, Math.floor(markdown.length * 0.85))}\n`;
+    }
+  }
+
+  return {
+    markdown,
+    correlated_errors: correlated.correlated_errors,
+  };
 }
 
 const SAFE_PORT_ENV_VAR_NAME = /^(?:PORT|[A-Z][A-Z0-9_]*_PORT)$/;
@@ -469,6 +685,9 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
   const runDownFn = deps.runDownFn ?? runDown;
   const runUpFn = deps.runUpFn ?? runUp;
   const runGcFn = deps.runGcFn ?? runGc;
+  const saveSnapshotFn = deps.saveSnapshotFn ?? saveLaneSnapshot;
+  const restoreSnapshotFn = deps.restoreSnapshotFn ?? restoreLaneSnapshot;
+  const deleteSnapshotFn = deps.deleteSnapshotFn ?? deleteLaneSnapshot;
 
   const sseClients = new Set<ServerResponse>();
   const logSseStreams = new Set<{
@@ -769,9 +988,9 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
     const { rawPath, searchParams } = parsedUrl;
     const method = (req.method ?? "GET").toUpperCase();
 
-    // 2. Enforce full 4-layer mutation guardrails on ALL POST requests before
+    // 2. Enforce full 4-layer mutation guardrails on ALL POST/DELETE requests before
     //    evaluating workspace IDs or touching state.
-    if (method === "POST") {
+    if (method === "POST" || method === "DELETE") {
       const mutationCheck = validateMutationRequest(req, hostCheck, allowedPorts, csrfToken);
       if (!mutationCheck.ok) {
         writeJson(res, 403, {
@@ -800,7 +1019,7 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
       }
       const nonce = generateCspNonce();
       const html = renderControlTowerPage(csrfToken, nonce);
-      writeHtml(res, 200, html, nonce, method === "HEAD");
+      writeHtml(req, res, 200, html, nonce, method === "HEAD");
       return;
     }
 
@@ -1036,8 +1255,12 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
 
     const laneAction = extractLaneActionRoute(rawPath);
     if (laneAction) {
-      const { action, rawWorkspaceId } = laneAction;
-      const isGetAction = action === "logs" || action === "logs_stream" || action === "env_snippet";
+      const { action, rawWorkspaceId, rawSnapId } = laneAction;
+      const isGetAction =
+        action === "logs" ||
+        action === "logs_stream" ||
+        action === "env_snippet" ||
+        action === "error_pack";
 
       if (isGetAction) {
         if (method !== "GET") {
@@ -1051,6 +1274,16 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
             error: "forbidden_cross_site",
             message: getCheck.reason,
           });
+          return;
+        }
+      } else if (action === "snapshots_delete") {
+        if (method !== "DELETE" && method !== "POST") {
+          writeJson(
+            res,
+            405,
+            { ok: false, error: "method_not_allowed" },
+            { Allow: "DELETE, POST" },
+          );
           return;
         }
       } else if (method !== "POST") {
@@ -1099,6 +1332,284 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
           error: "workspace_not_found",
           message: "Workspace ID does not exist in registry.json",
         });
+        return;
+      }
+
+      if (action === "error_pack") {
+        try {
+          const telemetrySnapshot: ProxyTelemetrySnapshot | null = deps.telemetryStore
+            ? deps.telemetryStore.getSnapshot()
+            : await getBuiltinProxyTelemetry(
+                { stateDir: deps.stateDir, env: hostEnv },
+                1_000,
+              ).catch(() => null);
+          const pack = await buildLaneErrorPack({
+            workspaceId: rawWorkspaceId,
+            entry,
+            stateDir: deps.stateDir,
+            env: hostEnv,
+            telemetrySnapshot,
+          });
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: entry.slug,
+            markdown: pack.markdown,
+            correlated_errors: pack.correlated_errors,
+          });
+        } catch (error) {
+          writeJson(res, 500, {
+            ok: false,
+            error: "error_pack_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
+        return;
+      }
+
+      if (action === "snapshots_save") {
+        const isPrimary = await resolveIsPrimaryWorkspace(entry);
+        if (isPrimary) {
+          writeJson(res, 403, {
+            ok: false,
+            error: "primary_lane_forbidden",
+            message: "Database snapshots are forbidden on the primary worktree lane.",
+          });
+          return;
+        }
+
+        let snapName: string | undefined;
+        if (body.name !== undefined) {
+          if (typeof body.name !== "string" || body.name.trim().length === 0) {
+            writeJson(res, 400, {
+              ok: false,
+              error: "invalid_snapshot_name",
+              message: "Snapshot name must be a non-empty string",
+            });
+            return;
+          }
+          try {
+            snapName = assertValidSnapshotName(body.name.trim());
+          } catch (err) {
+            writeJson(res, 400, {
+              ok: false,
+              error: "invalid_snapshot_name",
+              message: sanitizeDiagnosticText(err instanceof Error ? err.message : String(err)),
+            });
+            return;
+          }
+        }
+        const force = body.force === undefined ? true : Boolean(body.force);
+
+        try {
+          const result = await withWorkspaceOpsLock(
+            rawWorkspaceId,
+            async () => {
+              await assertSafeWorkspaceAuditTarget(rawWorkspaceId, {
+                stateDir: deps.stateDir,
+                env: hostEnv,
+              });
+              const saved = await saveSnapshotFn({
+                worktreePath: entry.worktree_path,
+                registry: { stateDir: deps.stateDir, env: hostEnv },
+                env: hostEnv,
+                configDir: deps.configDir,
+                homeDir: deps.homeDir,
+                name: snapName,
+                kind: "manual",
+                trigger: "manual",
+                force,
+              });
+              await appendWorkspaceAuditEvent(
+                rawWorkspaceId,
+                {
+                  action: "ui_snapshot_save",
+                  outcome: "allowed",
+                  actor: "ui",
+                  details: {
+                    snapshot_id: saved.snapshot?.id ?? null,
+                    snapshot_name: saved.snapshot?.name ?? null,
+                    duration_ms: saved.durationMs,
+                  },
+                },
+                { stateDir: deps.stateDir, env: hostEnv },
+              );
+              return saved;
+            },
+            { stateDir: deps.stateDir, env: hostEnv },
+          );
+          const allSnaps = await listWorkspaceSnapshotsReadOnly(rawWorkspaceId, {
+            stateDir: deps.stateDir,
+            env: hostEnv,
+          }).catch(() => []);
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: result.slug,
+            snapshot: result.snapshot,
+            snapshots: toSnapshotSummaryItems(allSnaps),
+            duration_ms: result.durationMs,
+            warnings: result.warnings.map(sanitizeDiagnosticText),
+          });
+        } catch (error) {
+          const isSec = error instanceof XdgPathSecurityError;
+          writeJson(res, isSec ? 403 : 500, {
+            ok: false,
+            error: isSec ? "path_security_violation" : "snapshot_save_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
+        return;
+      }
+
+      if (action === "snapshots_restore") {
+        if (!isSafeSnapIdSegment(rawSnapId)) {
+          writeJson(res, 400, {
+            ok: false,
+            error: "invalid_snapshot_id",
+            message: "Invalid snapshot ID",
+          });
+          return;
+        }
+        const isPrimary = await resolveIsPrimaryWorkspace(entry);
+        if (isPrimary) {
+          writeJson(res, 403, {
+            ok: false,
+            error: "primary_lane_forbidden",
+            message: "Restoring database snapshots is forbidden on the primary worktree lane.",
+          });
+          return;
+        }
+
+        try {
+          const result = await withWorkspaceOpsLock(
+            rawWorkspaceId,
+            async () => {
+              await assertSafeWorkspaceAuditTarget(rawWorkspaceId, {
+                stateDir: deps.stateDir,
+                env: hostEnv,
+              });
+              const restored = await restoreSnapshotFn({
+                worktreePath: entry.worktree_path,
+                registry: { stateDir: deps.stateDir, env: hostEnv },
+                env: hostEnv,
+                configDir: deps.configDir,
+                homeDir: deps.homeDir,
+                target: rawSnapId,
+              });
+              await appendWorkspaceAuditEvent(
+                rawWorkspaceId,
+                {
+                  action: "ui_snapshot_restore",
+                  outcome: "allowed",
+                  actor: "ui",
+                  details: {
+                    restored_id: restored.restored.id,
+                    restored_name: restored.restored.name,
+                    safety_snapshot_id: restored.safetySnapshot?.id ?? null,
+                    duration_ms: restored.durationMs,
+                  },
+                },
+                { stateDir: deps.stateDir, env: hostEnv },
+              );
+              return restored;
+            },
+            { stateDir: deps.stateDir, env: hostEnv },
+          );
+          const allSnaps = await listWorkspaceSnapshotsReadOnly(rawWorkspaceId, {
+            stateDir: deps.stateDir,
+            env: hostEnv,
+          }).catch(() => []);
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: result.slug,
+            restored: result.restored,
+            safety_snapshot: result.safetySnapshot,
+            safety_skipped_over_500mb: result.safetySkippedOver500Mb,
+            snapshots: toSnapshotSummaryItems(allSnaps),
+            duration_ms: result.durationMs,
+            warnings: result.warnings.map(sanitizeDiagnosticText),
+          });
+        } catch (error) {
+          const isSec = error instanceof XdgPathSecurityError;
+          writeJson(res, isSec ? 403 : 500, {
+            ok: false,
+            error: isSec ? "path_security_violation" : "snapshot_restore_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
+        return;
+      }
+
+      if (action === "snapshots_delete") {
+        if (!isSafeSnapIdSegment(rawSnapId)) {
+          writeJson(res, 400, {
+            ok: false,
+            error: "invalid_snapshot_id",
+            message: "Invalid snapshot ID",
+          });
+          return;
+        }
+        const isPrimary = await resolveIsPrimaryWorkspace(entry);
+        if (isPrimary) {
+          writeJson(res, 403, {
+            ok: false,
+            error: "primary_lane_forbidden",
+            message: "Deleting database snapshots is forbidden on the primary worktree lane.",
+          });
+          return;
+        }
+
+        try {
+          const result = await withWorkspaceOpsLock(
+            rawWorkspaceId,
+            async () => {
+              await assertSafeWorkspaceAuditTarget(rawWorkspaceId, {
+                stateDir: deps.stateDir,
+                env: hostEnv,
+              });
+              const deleted = await deleteSnapshotFn({
+                worktreePath: entry.worktree_path,
+                registry: { stateDir: deps.stateDir, env: hostEnv },
+                env: hostEnv,
+                configDir: deps.configDir,
+                homeDir: deps.homeDir,
+                target: rawSnapId,
+              });
+              await appendWorkspaceAuditEvent(
+                rawWorkspaceId,
+                {
+                  action: "ui_snapshot_delete",
+                  outcome: "allowed",
+                  actor: "ui",
+                  details: {
+                    deleted_id: deleted.deleted.id,
+                    deleted_name: deleted.deleted.name,
+                  },
+                },
+                { stateDir: deps.stateDir, env: hostEnv },
+              );
+              return deleted;
+            },
+            { stateDir: deps.stateDir, env: hostEnv },
+          );
+          writeJson(res, 200, {
+            ok: true,
+            workspace_id: rawWorkspaceId,
+            slug: result.slug,
+            deleted: result.deleted,
+            snapshots: toSnapshotSummaryItems(result.remaining),
+            warnings: result.warnings.map(sanitizeDiagnosticText),
+          });
+        } catch (error) {
+          const isSec = error instanceof XdgPathSecurityError;
+          writeJson(res, isSec ? 403 : 500, {
+            ok: false,
+            error: isSec ? "path_security_violation" : "snapshot_delete_failed",
+            message: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
+          });
+        }
         return;
       }
 
@@ -1354,10 +1865,42 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
           return;
         }
 
+        const hasSnapshottableDb = Object.values(entry.resources).some(
+          (r) => (r.kind ?? r.driver) === "sqlite" || (r.kind ?? r.driver) === "postgres",
+        );
+        let safetySnapshot: SaveSnapshotResult["snapshot"] = null;
+        let safetySkippedOver500Mb = false;
+        const preResetWarnings: string[] = [];
+
+        if (hasSnapshottableDb) {
+          try {
+            const safetyRes = await saveSnapshotFn({
+              worktreePath: entry.worktree_path,
+              registry: { stateDir: deps.stateDir, env: hostEnv },
+              env: hostEnv,
+              configDir: deps.configDir,
+              homeDir: deps.homeDir,
+              kind: "auto",
+              trigger: "pre_reset",
+              force: false,
+            });
+            safetySnapshot = safetyRes.snapshot;
+            safetySkippedOver500Mb = safetyRes.pgOver500MbSkip;
+            preResetWarnings.push(...safetyRes.warnings);
+          } catch (snapErr) {
+            preResetWarnings.push(
+              `Pre-reset safety snapshot skipped: ${sanitizeDiagnosticText(
+                snapErr instanceof Error ? snapErr.message : String(snapErr),
+              )}`,
+            );
+          }
+        }
+
         try {
           const upResult = await runUpFn({
             worktreePath: entry.worktree_path,
             resetState: true,
+            ...(hasSnapshottableDb ? { skipPreResetSnapshot: true } : {}),
             registry: { stateDir: deps.stateDir, env: hostEnv },
             env: hostEnv,
             configDir: deps.configDir,
@@ -1373,7 +1916,9 @@ export function createControlTowerHandler(deps: ControlTowerHandlerDeps): Contro
             slot: upResult.slot,
             ports: upResult.ports,
             states: projectStatesRecord(upResult.resources),
-            warnings: upResult.warnings.map(sanitizeDiagnosticText),
+            ...(safetySnapshot ? { safety_snapshot: safetySnapshot } : {}),
+            ...(safetySkippedOver500Mb ? { safety_skipped_over_500mb: true } : {}),
+            warnings: [...preResetWarnings, ...upResult.warnings].map(sanitizeDiagnosticText),
           });
         } catch (error) {
           writeJson(res, 500, {

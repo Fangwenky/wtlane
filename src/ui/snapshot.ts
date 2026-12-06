@@ -13,11 +13,31 @@ import { type GlobalConfig, loadGlobalConfig } from "../config/global-schema.js"
 import { loadWtlaneConfig } from "../config/loader.js";
 import { resolveEffectiveConfig } from "../config/resolver.js";
 import type { ProxyConfig } from "../config/schema.js";
+import {
+  type CorrelatedLaneError,
+  collectAndCorrelateLaneErrors,
+  type ErrorLogSource,
+} from "../core/error-correlator.js";
+import { measurePgidRssBytes } from "../core/pid-guard.js";
 import { sanitizeDiagnosticText } from "../core/primary-fuse.js";
 import type { ProcessMode } from "../core/process-ledger.js";
-import { listManagedProcessesWithStatus } from "../core/process-manager.js";
+import {
+  listManagedProcessesWithStatus,
+  listWorkspaceLogCandidates,
+} from "../core/process-manager.js";
 import { readRegistry } from "../core/registry.js";
 import type { ResourceMetadata, WorkspaceRegistryEntry } from "../core/registry-schema.js";
+import {
+  listWorkspaceSnapshotsReadOnly,
+  type SnapshotSummaryItem,
+  toSnapshotSummaryItems,
+} from "../core/snapshot.js";
+import {
+  createEmptyStatsStore,
+  readWtlaneStats,
+  summarizeWtlaneStats,
+  type WtlaneStatsSummary,
+} from "../core/stats.js";
 import {
   canonicalizePath,
   detectWorktree,
@@ -37,12 +57,15 @@ import {
   type ProxyTelemetrySnapshot,
   stripAnsiAndControlChars,
 } from "../proxy/index.js";
+import { redactTextLine } from "../utils/redact.js";
+import { hasControlChars } from "../utils/terminal.js";
 import {
   buildRepoKey,
   type ConfigPathOptions,
   resolveGlobalConfigPath,
   resolveRepoSidecarConfigPath,
   resolveStateDir,
+  WORKSPACE_ID_PATTERN,
 } from "../utils/xdg.js";
 import { type PortProbeResult, probePorts } from "./probe.js";
 
@@ -64,6 +87,7 @@ export interface ControlTowerProcessInfo {
   readonly commandDisplay: string;
   readonly startedAt: string;
   readonly alive: boolean;
+  readonly rss_bytes: number | null;
 }
 
 export interface ControlTowerRouteInfo {
@@ -89,6 +113,15 @@ export interface ControlTowerStateSummary {
   readonly strategy?: string;
 }
 
+export interface ControlTowerEditorTargets {
+  readonly worktree_path: string;
+  readonly repo_root: string;
+}
+
+export interface ControlTowerPrInfo {
+  readonly number: number;
+}
+
 export interface ControlTowerLane {
   readonly workspace_id: string;
   readonly slug: string;
@@ -106,6 +139,12 @@ export interface ControlTowerLane {
   readonly routes: readonly ControlTowerRouteInfo[];
   readonly states: readonly ControlTowerStateSummary[];
   readonly processes?: readonly ControlTowerProcessInfo[];
+  readonly rss_bytes?: number;
+  readonly idle_seconds?: number | null;
+  readonly recent_errors?: readonly CorrelatedLaneError[];
+  readonly snapshots?: readonly SnapshotSummaryItem[];
+  readonly editor_targets?: ControlTowerEditorTargets | null;
+  readonly pr?: ControlTowerPrInfo;
   readonly requests_60s: number;
   readonly primary_fuse_protected: boolean;
   readonly updated_at: string;
@@ -144,6 +183,7 @@ export interface ControlTowerSnapshot {
   readonly repos: readonly ControlTowerRepoGroup[];
   readonly lanes: readonly ControlTowerLane[];
   readonly recent_requests: readonly ProxyTelemetryRecord[];
+  readonly stats?: WtlaneStatsSummary;
 }
 
 export interface ControlTowerSnapshotOptions {
@@ -359,7 +399,7 @@ export async function collectControlTowerSnapshot(
     }
   }
 
-  const [registry, proxyStatus] = await Promise.all([
+  const [registry, proxyStatus, statsStore] = await Promise.all([
     readRegistry({ stateDir: effectiveStateDir, env: hostEnv }),
     options.proxyStatusOverride
       ? Promise.resolve({
@@ -369,6 +409,9 @@ export async function collectControlTowerSnapshot(
           uptimeMs: options.proxyStatusOverride.uptimeMs ?? undefined,
         })
       : proxyManager.status(effectiveProxyConfig, proxyCtx),
+    readWtlaneStats({ stateDir: effectiveStateDir, env: hostEnv }).catch(() =>
+      createEmptyStatsStore(),
+    ),
   ]);
 
   const rawTelemetry =
@@ -553,21 +596,112 @@ export async function collectControlTowerSnapshot(
       currentWorktree !== null && entry.workspace_id === currentWorktree.workspaceId;
 
     const laneConfig = await getLaneConfigInfo(entry, repoRoot, pathPresent);
+    const nowMs = Date.now();
+    const isValidWsId = WORKSPACE_ID_PATTERN.test(entry.workspace_id);
 
-    const trackedProcs = await listManagedProcessesWithStatus(entry.workspace_id, {
-      stateDir: effectiveStateDir,
-      env: hostEnv,
-    });
-    const processes: ControlTowerProcessInfo[] = trackedProcs.map((item) => ({
-      procId: item.entry.proc_id,
-      pid: item.entry.pid,
-      pgid: item.entry.pgid,
-      mode: item.entry.mode,
-      commandDisplay: sanitizeSafeText(item.entry.command_display),
-      startedAt: item.entry.started_at,
-      alive: item.alive,
-    }));
+    const [trackedProcs, logCandidates, rawSnapshots] = await Promise.all([
+      listManagedProcessesWithStatus(entry.workspace_id, {
+        stateDir: effectiveStateDir,
+        env: hostEnv,
+      }),
+      isValidWsId
+        ? listWorkspaceLogCandidates(entry.workspace_id, {
+            stateDir: effectiveStateDir,
+            env: hostEnv,
+          }).catch(() => [])
+        : Promise.resolve([]),
+      isValidWsId
+        ? listWorkspaceSnapshotsReadOnly(entry.workspace_id, {
+            stateDir: effectiveStateDir,
+            env: hostEnv,
+          }).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const processes: ControlTowerProcessInfo[] = await Promise.all(
+      trackedProcs.map(async (item) => ({
+        procId: item.entry.proc_id,
+        pid: item.entry.pid,
+        pgid: item.entry.pgid,
+        mode: item.entry.mode,
+        commandDisplay: sanitizeSafeText(item.entry.command_display),
+        startedAt: item.entry.started_at,
+        alive: item.alive,
+        rss_bytes: item.alive ? await measurePgidRssBytes(item.entry.pgid).catch(() => null) : null,
+      })),
+    );
     const hasAliveManagedProcess = processes.some((p) => p.alive);
+    const laneRssBytes = processes.reduce(
+      (sum, p) =>
+        sum + (p.alive && typeof p.rss_bytes === "number" && p.rss_bytes > 0 ? p.rss_bytes : 0),
+      0,
+    );
+
+    const laneTelemetryRecords = (rawTelemetry?.recent ?? []).filter((rec) =>
+      rec.workspace_id.length > 0
+        ? rec.workspace_id === entry.workspace_id
+        : rec.slug === entry.slug,
+    );
+
+    const logSources: ErrorLogSource[] = logCandidates.map((c) => ({
+      proc_id: c.procId,
+      command_display: redactTextLine(c.commandDisplay ?? "(exited process)"),
+      alive: c.alive,
+      log_path: c.logPath,
+      ...(c.startedAt ? { started_at: c.startedAt } : {}),
+      mtime_ms: c.mtimeMs,
+    }));
+    const correlatedRes =
+      laneTelemetryRecords.some((r) => r.status >= 500) || logSources.length > 0
+        ? await collectAndCorrelateLaneErrors({
+            telemetryRecords: laneTelemetryRecords,
+            logSources,
+            nowMs,
+            windowSec: 300,
+            limit: 5,
+          }).catch(() => ({
+            correlated_errors: [] as readonly CorrelatedLaneError[],
+            next_tool_hints: [],
+          }))
+        : { correlated_errors: [] as readonly CorrelatedLaneError[], next_tool_hints: [] };
+
+    let lastActivityMs = Date.parse(entry.updated_at);
+    if (!Number.isFinite(lastActivityMs)) {
+      lastActivityMs = 0;
+    }
+    for (const rec of laneTelemetryRecords) {
+      const tsMs = Date.parse(rec.ts);
+      if (Number.isFinite(tsMs) && tsMs > lastActivityMs) {
+        lastActivityMs = tsMs;
+      }
+    }
+    for (const c of logCandidates) {
+      if (
+        typeof c.mtimeMs === "number" &&
+        Number.isFinite(c.mtimeMs) &&
+        c.mtimeMs > lastActivityMs
+      ) {
+        lastActivityMs = c.mtimeMs;
+      }
+    }
+    const idleSeconds =
+      lastActivityMs > 0 ? Math.max(0, Math.floor((nowMs - lastActivityMs) / 1_000)) : null;
+
+    const editorTargets: ControlTowerEditorTargets | null =
+      pathPresent &&
+      path.isAbsolute(canonicalWorktreePath) &&
+      path.isAbsolute(canonicalRepoRoot) &&
+      !hasControlChars(canonicalWorktreePath) &&
+      !hasControlChars(canonicalRepoRoot)
+        ? { worktree_path: canonicalWorktreePath, repo_root: canonicalRepoRoot }
+        : null;
+
+    const prMatch = matchedGitWt?.branch
+      ? /^wtlane-pr-([1-9]\d*)$/.exec(matchedGitWt.branch)
+      : null;
+    const prInfo: ControlTowerPrInfo | undefined = prMatch?.[1]
+      ? { number: Number.parseInt(prMatch[1], 10) }
+      : undefined;
 
     const ports: ControlTowerPortInfo[] = Object.entries(entry.ports)
       .sort(([a], [b]) => a.localeCompare(b))
@@ -639,6 +773,12 @@ export async function collectControlTowerSnapshot(
       routes,
       states,
       processes,
+      rss_bytes: laneRssBytes,
+      idle_seconds: idleSeconds,
+      recent_errors: correlatedRes.correlated_errors,
+      snapshots: toSnapshotSummaryItems(rawSnapshots),
+      editor_targets: editorTargets,
+      ...(prInfo ? { pr: prInfo } : {}),
       requests_60s: requests60s,
       primary_fuse_protected: laneConfig.protectMainDb,
       updated_at: entry.updated_at,
@@ -747,5 +887,6 @@ export async function collectControlTowerSnapshot(
     repos,
     lanes,
     recent_requests: recentRequests,
+    stats: summarizeWtlaneStats(statsStore),
   };
 }
