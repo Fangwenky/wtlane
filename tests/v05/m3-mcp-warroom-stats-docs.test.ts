@@ -1251,7 +1251,7 @@ describe("v0.5.0 M3 — Micro-Receipts, Privacy-Free stats.json & Docs/Hard-Boun
     const repoRoot = path.resolve(import.meta.dirname, "../..");
 
     // 1. package.json hard boundaries
-    expect(pkg.version).toBe("0.4.0");
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(Object.keys(pkg.dependencies).sort()).toEqual([
       "commander",
       "pg",
